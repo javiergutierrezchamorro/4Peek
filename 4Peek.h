@@ -67,7 +67,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-#define APP_VERSION     L"1.00"
+#define APP_VERSION     L"1.07"
 #define APP_NAME        L"4Peek"
 #define APP_AUTHOR      L"Javier Guti\u00E9rrez Chamorro"
 #define APP_YEAR        L"2026"
@@ -114,6 +114,7 @@ struct Settings {
     int AutoFitImage;   /* 1 = resize window to the image (Peek) */
     int HoverCards;     /* 1 = preview card when hovering files in Explorer (HoverPeek) */
     int Language;       /* 0=auto 1=en 2=es 3=de 4=fr (Zen-Peek style picker) */
+    int UpdateCheck;    /* 1 = check GitHub continuous releases automatically */
 };
 
 extern Settings  g_settings;
@@ -167,6 +168,9 @@ COLORREF ThemeCodeKw();   /* syntax: keywords / tags */
 COLORREF ThemeCodeStr();  /* syntax: strings */
 COLORREF ThemeCodeCmt();  /* syntax: comments */
 COLORREF ThemeCodeNum();  /* syntax: numbers / ini keys / $vars */
+COLORREF ThemeCodePre();  /* syntax: preprocessor directives */
+COLORREF ThemeCodeAdd();  /* syntax: diff additions */
+COLORREF ThemeCodeDel();  /* syntax: diff deletions */
 COLORREF ThemeFindBg();   /* Ctrl+F match background */
 COLORREF ThemeFindCur();  /* Ctrl+F current match */
 COLORREF ThemeFindBar();  /* Ctrl+F bar background */
@@ -183,9 +187,26 @@ void ListColsLoad(int* w, int n);
 void ListColsSave(const int* w, int n);
 struct FileMeta {
     ULONGLONG size;
-    FILETIME  modified;
+    FILETIME  created, accessed, modified;
+    DWORD     attributes;
     BOOL      valid;
 };
+
+/* Small random-read cache for ZIP/OOXML/CFB parsers. A parser commonly asks
+   for many tiny pieces at unrelated offsets. Four 64 KiB windows coalesce
+   those requests into a handful of sequential ReadFile calls. The cache is
+   per-load and worker-local; it is never shared between threads. */
+struct FileReadCache {
+    HANDLE file;
+    ULONGLONG size, clock;
+    BYTE* data;              /* 4 x 64 KiB, allocated only for structured loads */
+    ULONGLONG start[4];
+    DWORD length[4];
+    ULONGLONG age[4];
+};
+BOOL FileReadCacheInit(FileReadCache* cache, HANDLE file, ULONGLONG size);
+void FileReadCacheDestroy(FileReadCache* cache);
+bool FileReadAtCached(void* ctx, unsigned long long offset, void* dst, size_t bytes);
 Kind DetectKind(const WCHAR* path);
 /* Image by extension only (core decoders + installed WIC codecs): no registry
    handler probe, so it is safe on the UI thread at open time. TRUE is exactly
@@ -210,6 +231,7 @@ void PreviewZoom(int dir);          /* Ctrl+wheel to the handler's window */
    the placeholder paints; posts WM_WARM_READY when done. "path" may be a real
    file or a bare extension (L".pdf") — only its extension is read. */
 void PreviewWarm(const WCHAR* path);
+void PreviewWarmComplete(BOOL success, LONG gen); /* UI-thread completion from WM_WARM_READY */
 BOOL PreviewWarmPending();          /* TRUE while the warm-up worker runs */
 /* maxEdge: decode so the longest side is <= maxEdge (0 = full size) */
 BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
@@ -225,7 +247,7 @@ struct FileDetails {
     int   n;               /* shell properties present */
     struct { const WCHAR* key; WCHAR val[160]; } prop[5];
 };
-void ReadFileDetails(const WCHAR* path, FileDetails* d);
+void ReadFileDetails(const WCHAR* path, FileDetails* d, const FileMeta* meta = nullptr);
 BOOL LoadTextFile(const WCHAR* path, WCHAR** out, size_t* chars,
                   WCHAR* fmtInfo = nullptr, size_t fmtCch = 0);
 /* Spreadsheets (XLSX/XLS/ODS/CSV/TSV): parse into the cell grid the viewer
@@ -274,7 +296,7 @@ BOOL ToLongPath(const WCHAR* in, WCHAR* out, size_t cch);
 
 /* Syntax highlighting (4PeekCode.cpp, languages/keywords from 4More) */
 struct CodeLang;
-struct CodeRun { int start; int len; BYTE kind; }; /* 0 code 1 kw 2 str 3 cmt 4 num */
+struct CodeRun { int start; int len; BYTE kind; }; /* 0 code 1 kw 2 str 3 cmt 4 num 5 preproc 6 add 7 del */
 const CodeLang* CodeLangForPath(const WCHAR* path);
 BYTE CodeStateAfterLine(const CodeLang* lang, const WCHAR* s, int len, BYTE in);
 int  CodeRuns(const CodeLang* lang, const WCHAR* s, int len, BYTE* state,

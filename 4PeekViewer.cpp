@@ -110,6 +110,7 @@ static int     g_idx = -1;
 static BOOL    g_customList = FALSE; /* TRUE: g_files[] hold FULL paths (multi-drop) */
 static WCHAR   g_titleCached[MAX_PATH] = {};
 static volatile LONG g_loadGen = 0;
+static inline LONG LoadGeneration() { return InterlockedCompareExchange(&g_loadGen, 0, 0); }
 static FileVersionInfo g_vinfo = {};  /* exe/dll details for the fallback card */
 static FileMeta g_meta = {};          /* cached size/date for the current file */
 static BOOL  g_privateFontLoaded = FALSE;
@@ -343,6 +344,9 @@ static HBRUSH g_brFindCur = nullptr;
 static HBRUSH g_brFindBar = nullptr;
 static BOOL   g_brDark = -1;
 static HICON  g_ico16 = nullptr;
+/* Current per-file icons are owned by g_previewIconCache (or shared system
+   resources for the lister/default icon); these are non-owning paint handles. */
+static HICON  g_fileIconSmall = nullptr;
 static HWND   g_anchorMon = nullptr; /* Explorer HWND for monitor */
 static HWND   g_tip = nullptr;
 
@@ -421,10 +425,12 @@ static void MetricsUpdate(HWND hwnd)
 
 static BOOL StripVisible()
 {
-    if (!g_settings.FilmStrip) return FALSE;
-    if (g_fs) return FALSE; /* fullscreen shows content only */
-    if (g_kind == K_NONE) return FALSE;
-    return TRUE;
+    if (!g_settings.FilmStrip || g_fs || g_kind == K_NONE) return FALSE;
+    /* Do not reserve an empty 30 px footer. Navigation needs it only when
+       there are neighbours; otherwise images use it for the zoom controls. */
+    if (g_nFiles > 1 && g_kind != K_FOLDER) return TRUE;
+    if (!g_loading && (g_kind == K_IMAGE || g_kind == K_HANDLER)) return TRUE;
+    return FALSE;
 }
 
 static RECT ContentRect(HWND hwnd)
@@ -466,7 +472,7 @@ static void StartHandlerIfNeeded(HWND hwnd)
        CreateInstance + Initialize + DoPreview and reports back through
        WM_HANDLER_READY / WM_HANDLER_FAILED (wp = load tag). While it works,
        Paint keeps showing the shell thumbnail / loading dots. */
-    PreviewStart(hwnd, g_path, &rc, g_loadGen);
+    PreviewStart(hwnd, g_path, &rc, LoadGeneration());
 }
 
 /* ---------- cached GDI objects ---------- */
@@ -692,8 +698,8 @@ static void CollectDirNamed(const WCHAR* dir, const WCHAR* anchor)
     g_customList = FALSE;
     wcsncpy_s(g_dir, dir ? dir : L"", _TRUNCATE);
 
-    WCHAR pat[LONG_PATH + 4];
-    ToLongPath(g_dir, pat, LONG_PATH);
+    WCHAR pat[LONG_PATH + 4] = {};
+    if (!ToLongPath(g_dir, pat, LONG_PATH)) return;
     wcsncat_s(pat, L"\\*", _TRUNCATE);
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileExW(pat, FindExInfoBasic, &fd, FindExSearchNameMatch,
@@ -817,10 +823,13 @@ static BOOL TextScanLines(const CodeLang* lang, const WCHAR* t, size_t txtN,
             if (n >= cap) {
                 if (cap >= LN_CAP) break;
                 int nc = MinVal(LN_CAP, cap * 2);
-                int* no = (int*)HeapReAlloc(GetProcessHeap(), 0, off, nc * sizeof(int));
-                BYTE* ns = (BYTE*)HeapReAlloc(GetProcessHeap(), 0, stt, nc);
-                if (!no || !ns) break;
-                off = no; stt = ns; cap = nc;
+                int* no = (int*)HeapReAlloc(GetProcessHeap(), 0, off, (size_t)nc * sizeof(int));
+                if (!no) break;
+                off = no; /* HeapReAlloc may have moved the block. */
+                BYTE* ns = (BYTE*)HeapReAlloc(GetProcessHeap(), 0, stt, (size_t)nc);
+                if (!ns) break; /* both arrays still have at least the old cap */
+                stt = ns;
+                cap = nc;
             }
             off[n] = start;
             stt[n] = st;
@@ -875,6 +884,32 @@ static void ToPargb(Gdiplus::Bitmap** bmp)
     *bmp = dst;
 }
 
+static bool QueueViewerWorker(LPTHREAD_START_ROUTINE worker, void* param)
+{
+    if (QueueUserWorkItem(worker, param, WT_EXECUTEDEFAULT)) return true;
+    /* QueueUserWorkItem can fail under pool pressure. Never execute a file
+       decoder on the UI thread as a fallback. */
+    HANDLE thread = CreateThread(nullptr, 0, worker, param, 0, nullptr);
+    if (!thread) return false;
+    CloseHandle(thread);
+    return true;
+}
+
+static void FreeLoadResult(LoadResult* r)
+{
+    if (!r) return;
+    if (r->fontAdded) RemoveFontResourceExW(r->path, FR_PRIVATE, nullptr);
+    PdfClose(r->pdf);
+    delete r->bmp;
+    delete r->sheet;
+    if (r->det.icon) DestroyIcon(r->det.icon);
+    if (r->txt) HeapFree(GetProcessHeap(), 0, r->txt);
+    if (r->rtf) HeapFree(GetProcessHeap(), 0, r->rtf);
+    if (r->lnOff) HeapFree(GetProcessHeap(), 0, r->lnOff);
+    if (r->lnState) HeapFree(GetProcessHeap(), 0, r->lnState);
+    HeapFree(GetProcessHeap(), 0, r);
+}
+
 static DWORD WINAPI LoadWorker(LPVOID param)
 {
     LoadResult* r = (LoadResult*)param;
@@ -894,10 +929,10 @@ static DWORD WINAPI LoadWorker(LPVOID param)
         CoUninitialize();
         co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     }
-    if (r->gen != g_loadGen) {
+    if (r->gen != LoadGeneration()) {
         /* superseded while queued (held arrow key): skip every file access */
     } else {
-        GetFileMeta(r->path, &r->meta);
+        if (!r->meta.valid) GetFileMeta(r->path, &r->meta);
         if (want == K_FONT) {
             if (LoadPrivateFont(r->path, r->fontFamily, _countof(r->fontFamily))) {
                 r->fontAdded = TRUE;
@@ -969,25 +1004,16 @@ static DWORD WINAPI LoadWorker(LPVOID param)
             }
         }
     }
-    if (r->gen == g_loadGen && r->kind == K_FALLBACK) {
+    if (r->gen == LoadGeneration() && r->kind == K_FALLBACK) {
         ReadFileVersionInfo(r->path, &r->vinfo);
-        ReadFileDetails(r->path, &r->det);
+        ReadFileDetails(r->path, &r->det, &r->meta);
     }
 
     HWND viewer = g_hwndViewer;
     if (viewer && PostMessageW(viewer, WM_CONTENT_READY, 0, (LPARAM)r)) {
         /* ownership of the result passes to the UI thread */
     } else {
-        if (r->fontAdded) RemoveFontResourceExW(r->path, FR_PRIVATE, nullptr);
-        PdfClose(r->pdf);
-        delete r->bmp;
-        delete r->sheet;
-        if (r->det.icon) DestroyIcon(r->det.icon);
-        if (r->txt) HeapFree(GetProcessHeap(), 0, r->txt);
-        if (r->rtf) HeapFree(GetProcessHeap(), 0, r->rtf);
-        if (r->lnOff) HeapFree(GetProcessHeap(), 0, r->lnOff);
-        if (r->lnState) HeapFree(GetProcessHeap(), 0, r->lnState);
-        HeapFree(GetProcessHeap(), 0, r);
+        FreeLoadResult(r);
     }
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;
@@ -998,14 +1024,18 @@ static void QueueCard(const WCHAR* path)
 {
     LoadResult* r = (LoadResult*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(LoadResult));
     if (!r) return;
-    r->gen = g_loadGen;
+    r->gen = LoadGeneration();
     r->kind = K_FALLBACK;
     delete g_bmp; g_bmp = nullptr; /* the handler's placeholder thumbnail */
     wcsncpy_s(r->path, path, _TRUNCATE);
     g_loading = TRUE;
     g_cardNow = TRUE;
-    if (!QueueUserWorkItem(LoadWorker, r, WT_EXECUTEDEFAULT))
-        LoadWorker(r);
+    if (!QueueViewerWorker(LoadWorker, r)) {
+        FreeLoadResult(r);
+        g_loading = FALSE;
+        g_kind = K_FALLBACK;
+        ContentLoaded(g_hwndViewer);
+    }
 }
 
 /* ---------- Peekie prefetch: pre-decode the next image ---------- */
@@ -1013,17 +1043,17 @@ static void QueueCard(const WCHAR* path)
 static DWORD WINAPI PrefetchWorker(LPVOID param)
 {
     PfJob* j = (PfJob*)param;
-    Kind want = j->gen == g_loadGen ? DetectKind(j->path) : K_NONE;
+    Kind want = j->gen == LoadGeneration() ? DetectKind(j->path) : K_NONE;
     HRESULT co = CoInitializeEx(nullptr, want == K_PDF ? COINIT_MULTITHREADED
                                          : COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
-    if (j->gen == g_loadGen) {
+    if (j->gen == LoadGeneration()) {
         if (want == K_PDF) {
             WIN32_FILE_ATTRIBUTE_DATA fa;
             WCHAR lp[LONG_PATH];
-            ToLongPath(j->path, lp, LONG_PATH);
             /* small ones only: a neighbour must not cost hundreds of MB */
-            if (GetFileAttributesExW(lp, GetFileExInfoStandard, &fa) && !fa.nFileSizeHigh &&
+            if (ToLongPath(j->path, lp, LONG_PATH) &&
+                GetFileAttributesExW(lp, GetFileExInfoStandard, &fa) && !fa.nFileSizeHigh &&
                 fa.nFileSizeLow <= (16u << 20))
                 j->pdf = PdfOpen(j->path, j->pdfW);
         } else if (want == K_IMAGE) {
@@ -1046,15 +1076,14 @@ static DWORD WINAPI PrefetchWorker(LPVOID param)
     }
 
     HWND viewer = g_hwndViewer;
-    if (viewer && (j->bmp || j->txt || j->pdf))
-        PostMessageW(viewer, WM_PREFETCH_READY, 0, (LPARAM)j);
-    else {
+    if (!(viewer && (j->bmp || j->txt || j->pdf) &&
+          PostMessageW(viewer, WM_PREFETCH_READY, 0, (LPARAM)j))) {
         PdfClose(j->pdf);
         delete j->bmp;
         if (j->txt) HeapFree(GetProcessHeap(), 0, j->txt);
         HeapFree(GetProcessHeap(), 0, j);
     }
-    g_pfBusy = 0;
+    InterlockedExchange(&g_pfBusy, 0);
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;
 }
@@ -1074,14 +1103,16 @@ static void KickPrefetch()
 
     PfJob* j = (PfJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(PfJob));
     if (!j) { InterlockedExchange(&g_pfBusy, 0); return; }
-    j->gen = g_loadGen;
+    j->gen = LoadGeneration();
     {
         RECT cr = ContentRect(g_hwndViewer);
         j->pdfW = PdfPageWidth(cr, g_dpi);
     }
     wcsncpy_s(j->path, full, _TRUNCATE);
-    if (!QueueUserWorkItem(PrefetchWorker, j, WT_EXECUTEDEFAULT))
-        PrefetchWorker(j);
+    if (!QueueViewerWorker(PrefetchWorker, j)) {
+        HeapFree(GetProcessHeap(), 0, j);
+        InterlockedExchange(&g_pfBusy, 0);
+    }
 }
 
 /* ---------- GIF frames (QuickPeek yunhuaCN) ---------- */
@@ -1475,10 +1506,15 @@ static void FitToWindow(HWND hwnd)
     }
     if (!g_bmp || g_kind != K_IMAGE) return;
     RECT cr = ContentRect(hwnd);
-    int cw = (cr.right - cr.left) - 20;
-    int ch = (cr.bottom - cr.top) - 20;
+    const int cw = cr.right - cr.left;
+    const int ch = cr.bottom - cr.top;
     if (cw < 1 || ch < 1) return;
-    double z = MinVal((double)cw / g_bmp->GetWidth(), (double)ch / g_bmp->GetHeight());
+    const UINT iw = g_bmp->GetWidth(), ih = g_bmp->GetHeight();
+    /* Do not reserve an arbitrary 20 px that can turn an image which really
+       fits at native size into 99%. ContentRect already excludes the chrome. */
+    double z = (iw <= (UINT)cw && ih <= (UINT)ch) ? 1.0
+        : MinVal((double)cw / iw, (double)ch / ih);
+    if (z > 0.995 && iw <= (UINT)cw && ih <= (UINT)ch) z = 1.0;
     g_zoom = MinVal(1.0, MaxVal(0.05, z)); /* never upscale — '1' = fit */
     g_scrollX = 0; g_scrollY = 0;
 }
@@ -1599,19 +1635,26 @@ static void AutoFitWindow(HWND hwnd)
 
     int availW = (mi.rcWork.right - mi.rcWork.left) * 85 / 100;
     int availH = (mi.rcWork.bottom - mi.rcWork.top) * 85 / 100;
-    int frX = 2 * g_framePad;
-    int frY = frX;
+    const double s = MinVal(1.0, MinVal((double)availW / iw, (double)availH / ih));
+    const int cw = MaxVal(1, (int)(iw * s));
+    const int ch = MaxVal(1, (int)(ih * s));
 
-    double s = MinVal(1.0, MinVal((double)availW / iw, (double)availH / ih));
-    int cw = MaxVal(1, (int)(iw * s));
-    int ch = MaxVal(1, (int)(ih * s));
-    int w = cw + frX;
-    int h = ch + frY + g_tbH + (StripVisible() ? g_stripH : 0);
+    /* Derive the real non-client frame from this HWND. SM_CXFRAME can differ
+       from the custom frame after DPI/theme changes; the previous estimate,
+       combined with a 15 px early-out tolerance, often left the client area
+       a few pixels short and FitToWindow reported 99% instead of 100%. */
+    RECT wr = {}, client = {};
+    GetWindowRect(hwnd, &wr);
+    GetClientRect(hwnd, &client);
+    const int ncW = MaxVal(0, (wr.right - wr.left) - (client.right - client.left));
+    const int ncH = MaxVal(0, (wr.bottom - wr.top) - (client.bottom - client.top));
+    const int footerH = StripVisible() ? g_stripH : 0;
+    int w = cw + ncW;
+    int h = ch + g_tbH + footerH + ncH;
     w = MaxVal(MulDiv(480, g_dpi, 96), w);
     h = MaxVal(MulDiv(320, g_dpi, 96), h);
 
-    RECT rc; GetWindowRect(hwnd, &rc);
-    if (abs((rc.right - rc.left) - w) < 16 && abs((rc.bottom - rc.top) - h) < 16) {
+    if (abs((wr.right - wr.left) - w) <= 1 && abs((wr.bottom - wr.top) - h) <= 1) {
         FitToWindow(hwnd);
         return;
     }
@@ -1900,7 +1943,9 @@ static void DrawTitleBar(HDC dc, HWND hwnd)
 
     /* icon + file name + "i / n" counter (Peek title) */
     int isz = MulDiv(16, g_dpi, 96);
-    DrawIconEx(dc, MulDiv(14, g_dpi, 96), (g_tbH - isz) / 2, g_ico16, isz, isz, 0, nullptr, DI_NORMAL);
+    HICON titleIcon = g_kind == K_FOLDER ? g_ico16 :
+        (g_fileIconSmall ? g_fileIconSmall : LoadIconW(nullptr, IDI_APPLICATION));
+    DrawIconEx(dc, MulDiv(14, g_dpi, 96), (g_tbH - isz) / 2, titleIcon, isz, isz, 0, nullptr, DI_NORMAL);
 
     if (g_path[0]) {
         HFONT of = (HFONT)SelectObject(dc, g_fontTitle);
@@ -1974,7 +2019,8 @@ static void DrawStrip(HDC dc, HWND hwnd)
             if (g_zb[i].id == ZB_OUT) t = L"\x2212";
             else if (g_zb[i].id == ZB_100) {
                 static WCHAR pct[16];
-                swprintf_s(pct, L"%d%%", (int)(g_zoom * 100 + 0.5));
+                const int shown = g_zoom >= 0.995 ? 100 : (int)(g_zoom * 100.0 + 0.5);
+                swprintf_s(pct, L"%d%%", shown);
                 t = pct;
             }
             HFONT of = (HFONT)SelectObject(dc, g_fontStrip);
@@ -2884,6 +2930,9 @@ static void PaintContent(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& 
                     case 2: cc = ThemeCodeStr(); break;
                     case 3: cc = ThemeCodeCmt(); break;
                     case 4: cc = ThemeCodeNum(); break;
+                    case 5: cc = ThemeCodePre(); break;
+                    case 6: cc = ThemeCodeAdd(); break;
+                    case 7: cc = ThemeCodeDel(); break;
                     }
                     SetTextColor(mem, cc);
                     TextOutW(mem, cr.left + 10 - g_scrollX + runs[k].start * g_charW, y,
@@ -3258,10 +3307,11 @@ static void ShowContextMenu(HWND hwnd)
 static void ApplyLoadResult(LoadResult* r)
 {
     if (!r) return;
-    if (r->gen != g_loadGen) {
+    if (r->gen != LoadGeneration()) {
         if (r->fontAdded) RemoveFontResourceExW(r->path, FR_PRIVATE, nullptr);
         PdfClose(r->pdf);
         delete r->bmp;
+        delete r->sheet;
         if (r->det.icon) DestroyIcon(r->det.icon);
         if (r->txt) HeapFree(GetProcessHeap(), 0, r->txt);
         if (r->rtf) HeapFree(GetProcessHeap(), 0, r->rtf);
@@ -3320,11 +3370,56 @@ static void ApplyLoadResult(LoadResult* r)
     ContentLoaded(g_hwndViewer);
 }
 
+/* Cache Shell type icons by extension. SHGFI_USEFILEATTRIBUTES asks only for
+   the registered file-type icon; it does not read the file or wake cloud/AV I/O. */
+struct PreviewIconPair { HICON smallIcon = nullptr; HICON largeIcon = nullptr; };
+static std::unordered_map<std::wstring, PreviewIconPair> g_previewIconCache;
+
+static void SetViewerFileIcon(HWND hwnd, const WCHAR* path, BOOL lister)
+{
+    HICON smallIcon = nullptr, largeIcon = nullptr;
+    if (lister) {
+        /* LoadIcon returns a shared resource handle: theme GDI refreshes may
+           destroy g_ico16, so never use that owned paint icon for WM_SETICON. */
+        smallIcon = LoadIconW(g_hInst, MAKEINTRESOURCEW(IDI_4PEEK));
+        largeIcon = smallIcon;
+    } else if (!path || !*path) {
+        smallIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        largeIcon = smallIcon;
+    } else {
+        const WCHAR* ext = PathFindExtensionW(path);
+        std::wstring key = (ext && *ext) ? ext : L"";
+        for (auto& ch : key) ch = FoldCh(ch);
+        auto it = g_previewIconCache.find(key);
+        if (it == g_previewIconCache.end()) {
+            PreviewIconPair pair;
+            SHFILEINFOW si = {};
+            if (SHGetFileInfoW(path, FILE_ATTRIBUTE_NORMAL, &si, sizeof(si),
+                SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES)) pair.smallIcon = si.hIcon;
+            si = {};
+            if (SHGetFileInfoW(path, FILE_ATTRIBUTE_NORMAL, &si, sizeof(si),
+                SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES)) pair.largeIcon = si.hIcon;
+            it = g_previewIconCache.emplace(key, pair).first;
+        }
+        smallIcon = it->second.smallIcon;
+        largeIcon = it->second.largeIcon;
+        if (!smallIcon) smallIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        if (!largeIcon) largeIcon = smallIcon ? smallIcon : LoadIconW(nullptr, IDI_APPLICATION);
+    }
+    g_fileIconSmall = smallIcon;
+    if (hwnd) {
+        SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)largeIcon);
+        SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)smallIcon);
+        InvalidateRect(hwnd, nullptr, FALSE);
+    }
+}
+
 /* One place for everything that happens once content is on screen. */
 static void ContentLoaded(HWND hwnd)
 {
     if (!hwnd) return;
     g_loading = FALSE;
+    SetViewerFileIcon(hwnd, g_path, g_kind == K_FOLDER);
     SetupAnim(hwnd);
     if (!g_layoutReady)
         TextInvalidateLayout();
@@ -3348,10 +3443,7 @@ static void FreeList()
 
 static bool ReadAtFile(void* ctx, unsigned long long off, void* dst, size_t n)
 {
-    LARGE_INTEGER p; p.QuadPart = (LONGLONG)off;
-    DWORD got = 0;
-    return SetFilePointerEx((HANDLE)ctx, p, nullptr, FILE_BEGIN) &&
-           ReadFile((HANDLE)ctx, dst, (DWORD)n, &got, nullptr) && got == n;
+    return FileReadAtCached(ctx, off, dst, n);
 }
 
 /* Folder card (Zen-Peek / Peek): enumerate up to 256 entries + counts. */
@@ -3411,12 +3503,27 @@ static void LoadZipCard(const WCHAR* path)
     ToLongPath(path, lp, LONG_PATH);
     HANDLE h = CreateFileW(lp, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
     std::vector<OoxZipEntry> v;
     if (h != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER sz;
-        if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0)
-            OoxZipEntries(ReadAtFile, h, (unsigned long long)sz.QuadPart, v);
+        if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
+            FileReadCache cache = {};
+            if (FileReadCacheInit(&cache, h, (unsigned long long)sz.QuadPart)) {
+                OoxZipEntries(ReadAtFile, &cache, (unsigned long long)sz.QuadPart, v);
+                FileReadCacheDestroy(&cache);
+            } else {
+                /* Allocation failure: retain correct behaviour without caching. */
+                OoxZipEntries([](void* c, unsigned long long off, void* dst, size_t n) -> bool {
+                    LARGE_INTEGER p; p.QuadPart = (LONGLONG)off;
+                    if (!SetFilePointerEx((HANDLE)c, p, nullptr, FILE_BEGIN)) return false;
+                    BYTE* b = (BYTE*)dst; size_t done = 0;
+                    while (done < n) { DWORD got = 0; DWORD ask = (DWORD)MinVal(n - done, (size_t)MAXDWORD);
+                        if (!ReadFile((HANDLE)c, b + done, ask, &got, nullptr) || !got) return false; done += got; }
+                    return true;
+                }, h, (unsigned long long)sz.QuadPart, v);
+            }
+        }
         CloseHandle(h);
     }
     if (v.empty()) { g_kind = K_FALLBACK; QueueCard(path); return; }
@@ -3470,14 +3577,32 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
     wcsncpy_s(g_path, path, _TRUNCATE);
 
     WCHAR lpa[LONG_PATH];
-    ToLongPath(path, lpa, LONG_PATH);
-    DWORD attr = GetFileAttributesW(lpa);
-    if (attr == INVALID_FILE_ATTRIBUTES) {
+    if (!ToLongPath(path, lpa, LONG_PATH)) {
         g_kind = K_FALLBACK;
         g_loading = FALSE;
         if (g_hwndViewer) InvalidateRect(g_hwndViewer, nullptr, FALSE);
         return;
     }
+    WIN32_FILE_ATTRIBUTE_DATA fa = {};
+    const BOOL haveMeta = GetFileAttributesExW(lpa, GetFileExInfoStandard, &fa);
+    const DWORD attr = haveMeta ? fa.dwFileAttributes : INVALID_FILE_ATTRIBUTES;
+    if (!haveMeta) {
+        g_kind = K_FALLBACK;
+        g_loading = FALSE;
+        if (g_hwndViewer) InvalidateRect(g_hwndViewer, nullptr, FALSE);
+        return;
+    }
+    FileMeta currentMeta = {};
+    currentMeta.size = ((ULONGLONG)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+    currentMeta.created = fa.ftCreationTime;
+    currentMeta.accessed = fa.ftLastAccessTime;
+    currentMeta.modified = fa.ftLastWriteTime;
+    currentMeta.attributes = fa.dwFileAttributes;
+    currentMeta.valid = TRUE;
+    g_meta = currentMeta;
+
+    const BOOL isLister = (attr & FILE_ATTRIBUTE_DIRECTORY) || IsZipListPath(path);
+    SetViewerFileIcon(g_hwndViewer, path, isLister);
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
         LoadFolderCard(path);
         return;
@@ -3537,7 +3662,7 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
         g_pfTxtN = 0;
         g_pfKind = K_NONE;
         g_pfPath[0] = 0;
-        GetFileMeta(path, &g_meta); /* FreeContent wiped meta — restore for tips/card */
+        g_meta = currentMeta; /* same stat as the file-kind check above */
         ContentLoaded(g_hwndViewer);
         return;
     }
@@ -3548,8 +3673,9 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
         g_loading = FALSE;
         return;
     }
-    r->gen = g_loadGen;
+    r->gen = LoadGeneration();
     r->kind = kind;
+    r->meta = currentMeta;
     if (kind == K_PDF) {
         RECT cr = { 0, 0, 900, 700 };
         if (hv) { MetricsUpdate(hv); cr = ContentRect(hv); }
@@ -3562,12 +3688,15 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
        once and the worker's icon replaces it — never bare loading dots. */
     g_kind = K_FALLBACK;
     if (kind != K_TEXT && kind != K_IMAGE && kind != K_PDF) {
-        GetFileMeta(path, &g_meta); /* name, size, date: one attribute query */
+        g_meta = currentMeta;
         g_cardNow = TRUE;
     }
 
-    if (!QueueUserWorkItem(LoadWorker, r, WT_EXECUTEDEFAULT)) {
-        LoadWorker(r);
+    if (!QueueViewerWorker(LoadWorker, r)) {
+        FreeLoadResult(r);
+        g_loading = FALSE;
+        g_kind = K_FALLBACK;
+        ContentLoaded(g_hwndViewer);
     }
 }
 
@@ -4158,6 +4287,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_WARM_READY:
         /* surrogate warm-up finished: start a handler that was waiting for it */
+        PreviewWarmComplete(wp != 0, (LONG)lp);
         KillTimer(hwnd, IDT_HANDLER); /* the deferred timer must not fire again */
         if (g_kind == K_HANDLER && !PreviewActive()) {
             UpdateWindow(hwnd); /* thumbnail on screen before the slow part */
@@ -4167,7 +4297,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_HANDLER_READY:
-        if ((LONG)wp == g_loadGen) {
+        if ((LONG)wp == LoadGeneration()) {
             PreviewShow(); /* rendered off-thread — shown only for the current file */
             /* resizes posted while DoPreview ran were skipped: re-sync now */
             RECT rc = ContentRect(hwnd);
@@ -4184,7 +4314,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_HANDLER_FAILED:
         /* same fallback as the old synchronous failure path */
-        if ((LONG)wp == g_loadGen && g_kind == K_HANDLER) {
+        if ((LONG)wp == LoadGeneration() && g_kind == K_HANDLER) {
             g_wantHandler = FALSE; /* no retry loop: the card takes over */
             g_kind = K_FALLBACK;
             QueueCard(g_path);
@@ -4197,7 +4327,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_PREFETCH_READY: {
         PfJob* r = (PfJob*)lp;
-        if (r->gen == g_loadGen && (r->bmp || r->txt || r->pdf)) {
+        if (r->gen == LoadGeneration() && (r->bmp || r->txt || r->pdf)) {
             PdfClose(g_pfPdf); g_pfPdf = r->pdf;
             if (g_pfBmp) { delete g_pfBmp; g_pfBmp = nullptr; }
             if (g_pfTxt) { HeapFree(GetProcessHeap(), 0, g_pfTxt); g_pfTxt = nullptr; }
@@ -4311,6 +4441,7 @@ void ViewerShow(const WCHAR* path)
 
     /* Title of the file we are about to open (not the previous one) */
     SetTitleIfChanged(hwnd, PathFindFileNameW(path));
+    SetViewerFileIcon(hwnd, path, FALSE); /* replaced by 4Peek icon if this becomes a lister */
 
     /* Topmost while pinned, else per setting (Peek "always on top") */
     HWND after = (g_pinned || g_settings.TopMost) ? HWND_TOPMOST : HWND_NOTOPMOST;
@@ -4369,6 +4500,7 @@ void ViewerHide()
     g_pfTxtN = 0; g_pfKind = K_NONE;
     g_pfPath[0] = 0;
     g_fullPath[0] = 0;
+    g_fileIconSmall = nullptr;
     /* After 60 s idle, destroy the HWND and trim the working set (Peekie). */
     if (g_hwndTray)
         SetTimer(g_hwndTray, IDT_IDLE_TRIM, 60000, nullptr);
@@ -4392,6 +4524,12 @@ void ViewerDestroy()
         DestroyWindow(g_hwndViewer);
         g_hwndViewer = nullptr;
     }
+    for (auto& entry : g_previewIconCache) {
+        if (entry.second.smallIcon) DestroyIcon(entry.second.smallIcon);
+        if (entry.second.largeIcon && entry.second.largeIcon != entry.second.smallIcon) DestroyIcon(entry.second.largeIcon);
+    }
+    g_previewIconCache.clear();
+    g_fileIconSmall = nullptr;
     /* No GdiplusRelease here — see ViewerHide (process exit reclaims GDI+). */
     TrimWorkingSet();
 }

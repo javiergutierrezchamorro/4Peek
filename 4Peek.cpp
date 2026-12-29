@@ -4,12 +4,15 @@
 
 #include "4Peek.h"
 #include "resource.h"
+#include "4PeekUpdate.h"
+#include <time.h>
 #include <string.h>
 
 Settings  g_settings = {};
 HINSTANCE g_hInst = nullptr;
 HWND      g_hwndTray = nullptr;
 HWND      g_hwndViewer = nullptr;
+static HWND g_hwndOptions = nullptr;
 WCHAR     g_path[LONG_PATH] = {};
 
 static ULONG_PTR g_gdiToken = 0;
@@ -155,6 +158,15 @@ static const Str g_en[] = {
     { L"TipAutoFit",  L"Resize the preview window to the image size when it opens, unless pinned or maximized. Limit: 85% of the screen." },
     { L"TipHover",    L"Hover a file in Explorer for ~0.3 s to see a preview card next to the cursor (thumbnail + details). Hover + Space previews that file even if it is not selected." },
     { L"TipStartup",  L"Start 4Peek automatically when you log into Windows (HKCU Run key)." },
+    { L"CheckUpdates",L"Check for updates..." },
+    { L"UpdateAuto",   L"Check for updates automatically" },
+    { L"UpdateNow",    L"Check now" },
+    { L"UpdateNever",  L"Last check: never" },
+    { L"LastCheck",    L"Last check" },
+    { L"UpdateChecking",L"Checking for updates..." },
+    { L"TipUpdateAuto",L"Check the official 4Peek GitHub continuous release in the background, at most once every seven days. Updates are staged safely and installed on the next launch." },
+    { L"UpdateBusy",   L"An update check is already running." },
+    { L"UpdateStaged", L"An update is ready and will be installed when 4Peek restarts." },
     { nullptr, nullptr }
 };
 
@@ -267,6 +279,15 @@ static void ApplyBuiltinSpanish()
         { L"ConfirmDel",  L"Confirmar antes de eliminar" },
         { L"Language",    L"Idioma" },
         { L"LangAuto",    L"Automático" },
+        { L"CheckUpdates",L"Buscar actualizaciones..." },
+        { L"UpdateAuto",  L"Buscar actualizaciones automáticamente" },
+        { L"UpdateNow",   L"Buscar ahora" },
+        { L"UpdateNever", L"Última comprobación: nunca" },
+        { L"LastCheck",   L"Última comprobación" },
+        { L"UpdateChecking",L"Buscando actualizaciones..." },
+        { L"UpdateBusy",  L"Ya hay una comprobación de actualizaciones en curso." },
+        { L"UpdateStaged",L"Hay una actualización preparada que se instalará al reiniciar 4Peek." },
+        { L"TipUpdateAuto",L"Busca en segundo plano las versiones oficiales de GitHub, como máximo cada siete días. Las actualizaciones se preparan de forma segura y se instalan al reiniciar." },
         { L"Options",     L"Opciones..." },
         { L"Cancel",      L"Cancelar" },
         { L"Theme",       L"Tema" },
@@ -371,8 +392,14 @@ void ApplyLanguage()
     char* raw = (char*)HeapAlloc(GetProcessHeap(), 0, sz + 1);
     if (!raw) { CloseHandle(h); return; }
     DWORD rd = 0;
-    ReadFile(h, raw, sz, &rd, nullptr);
+    BOOL readOk = TRUE;
+    while (rd < sz) {
+        DWORD got = 0;
+        if (!ReadFile(h, raw + rd, sz - rd, &got, nullptr) || !got) { readOk = FALSE; break; }
+        rd += got;
+    }
     CloseHandle(h);
+    if (!readOk) { HeapFree(GetProcessHeap(), 0, raw); return; }
     raw[rd] = 0;
 
     int wlen = MultiByteToWideChar(CP_UTF8, 0, raw, (int)rd, nullptr, 0);
@@ -421,6 +448,7 @@ static const struct { const WCHAR* key; int* val; int def; } g_setKeys[] = {
     { L"AutoFitImage",     &g_settings.AutoFitImage,     1       },
     { L"HoverCards",       &g_settings.HoverCards,       1       },
     { L"Language",         &g_settings.Language,         0       },
+    { L"UpdateCheck",      &g_settings.UpdateCheck,      1       },
 };
 
 void LoadSettings()
@@ -428,6 +456,22 @@ void LoadSettings()
     WCHAR p[MAX_PATH]; IniPath(p);
     for (const auto& s : g_setKeys)
         *s.val = GetPrivateProfileIntW(L"Settings", s.key, s.def, p);
+
+    /* INI files are user-editable: clamp every persisted value before it can
+       influence allocations, window sizes, combo indexes or boolean logic. */
+    g_settings.StartWithWindows = !!g_settings.StartWithWindows;
+    g_settings.Theme = MaxVal(0, MinVal(2, g_settings.Theme));
+    if (g_settings.MaxTextBytes < (64 << 10) || g_settings.MaxTextBytes > (100 << 20))
+        g_settings.MaxTextBytes = 4 << 20;
+    g_settings.TopMost = !!g_settings.TopMost;
+    g_settings.AutoClose = !!g_settings.AutoClose;
+    g_settings.ConfirmDelete = !!g_settings.ConfirmDelete;
+    g_settings.PreviewTooltip = !!g_settings.PreviewTooltip;
+    g_settings.FilmStrip = !!g_settings.FilmStrip;
+    g_settings.AutoFitImage = !!g_settings.AutoFitImage;
+    g_settings.HoverCards = !!g_settings.HoverCards;
+    g_settings.Language = MaxVal(0, MinVal(1 + (int)_countof(g_langs), g_settings.Language));
+    g_settings.UpdateCheck = !!g_settings.UpdateCheck;
 }
 
 /* lister column widths ([List] in 4Peek.ini), 96-dpi pixels */
@@ -456,11 +500,16 @@ BOOL MonitorSizeLoad(const WCHAR* key, int* w, int* h)
     WCHAR p[MAX_PATH], v[32];
     IniPath(p);
     if (!GetPrivateProfileStringW(L"Monitors", key, L"", v, 32, p)) return FALSE;
-    WCHAR* end = nullptr;
-    *w = (int)wcstol(v, &end, 10);
-    if (*end != L'x') return FALSE;
-    *h = (int)wcstol(end + 1, nullptr, 10);
-    return *w >= 200 && *h >= 150;
+    WCHAR* endW = nullptr;
+    const long width = wcstol(v, &endW, 10);
+    if (endW == v || *endW != L'x') return FALSE;
+    WCHAR* endH = nullptr;
+    const long height = wcstol(endW + 1, &endH, 10);
+    if (endH == endW + 1 || *endH || width < 200 || width > 32768 ||
+        height < 150 || height > 32768) return FALSE;
+    *w = (int)width;
+    *h = (int)height;
+    return TRUE;
 }
 
 void MonitorSizeSave(const WCHAR* key, int w, int h)
@@ -621,6 +670,35 @@ static void OptionsAddTip(HWND h, int id, const WCHAR* tipKey)
     if (ti.uId) SendMessageW(g_optTip, TTM_ADDTOOL, 0, (LPARAM)&ti);
 }
 
+static void OptionsUpdateStatus(HWND h)
+{
+    if (!h || !IsWindow(h)) return;
+    if (UpdateIsRunning()) {
+        SetDlgItemTextW(h, IDC_OPT_UPDATE_STATUS, Tr(L"UpdateChecking"));
+        return;
+    }
+    if (UpdateHasStagedUpdate()) {
+        SetDlgItemTextW(h, IDC_OPT_UPDATE_STATUS, Tr(L"UpdateStaged"));
+        return;
+    }
+    const ULONGLONG stamp = UpdateLastCheckTime();
+    if (!stamp) {
+        SetDlgItemTextW(h, IDC_OPT_UPDATE_STATUS, Tr(L"UpdateNever"));
+        return;
+    }
+    time_t when = (time_t)stamp;
+    struct tm local = {};
+    if (localtime_s(&local, &when) != 0) {
+        SetDlgItemTextW(h, IDC_OPT_UPDATE_STATUS, Tr(L"UpdateNever"));
+        return;
+    }
+    WCHAR b[128];
+    swprintf_s(b, L"%s: %04d-%02d-%02d %02d:%02d",
+        Tr(L"LastCheck"), local.tm_year + 1900, local.tm_mon + 1,
+        local.tm_mday, local.tm_hour, local.tm_min);
+    SetDlgItemTextW(h, IDC_OPT_UPDATE_STATUS, b);
+}
+
 static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
 {
     switch (msg) {
@@ -658,6 +736,9 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
         SetDlgItemTextW(h, IDC_OPT_AUTOFIT, Tr(L"AutoFitImage"));
         SetDlgItemTextW(h, IDC_OPT_HOVER, Tr(L"HoverCards"));
         SetDlgItemTextW(h, IDC_OPT_STARTUP, Tr(L"StartupOn"));
+        SetDlgItemTextW(h, IDC_OPT_UPDATE, Tr(L"UpdateAuto"));
+        SetDlgItemTextW(h, IDC_OPT_UPDATE_NOW, Tr(L"UpdateNow"));
+        CheckDlgButton(h, IDC_OPT_UPDATE, g_settings.UpdateCheck ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(h, IDC_OPT_TOPMOST,     g_settings.TopMost ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(h, IDC_OPT_AUTOCLOSE,   g_settings.AutoClose ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(h, IDC_OPT_CONFIRMDEL,  g_settings.ConfirmDelete ? BST_CHECKED : BST_UNCHECKED);
@@ -674,9 +755,9 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
             WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0, h, nullptr, g_hInst, nullptr);
         if (g_optTip) {
             HDC dc = GetDC(h);
-            int dpi = GetDeviceCaps(dc, LOGPIXELSX);
-            ReleaseDC(h, dc);
-            SendMessageW(g_optTip, TTM_SETMAXTIPWIDTH, 0, MulDiv(300, dpi ? dpi : 96, 96));
+            const int dpi = dc ? GetDeviceCaps(dc, LOGPIXELSX) : 96;
+            if (dc) ReleaseDC(h, dc);
+            SendMessageW(g_optTip, TTM_SETMAXTIPWIDTH, 0, MulDiv(300, dpi > 0 ? dpi : 96, 96));
         }
         OptionsAddTip(h, IDC_OPT_THEME,      L"TipTheme");
         OptionsAddTip(h, IDC_OPT_LANG,       L"TipLang");
@@ -689,6 +770,9 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
         OptionsAddTip(h, IDC_OPT_AUTOFIT,    L"TipAutoFit");
         OptionsAddTip(h, IDC_OPT_HOVER,      L"TipHover");
         OptionsAddTip(h, IDC_OPT_STARTUP,    L"TipStartup");
+        OptionsAddTip(h, IDC_OPT_UPDATE,     L"TipUpdateAuto");
+        g_hwndOptions = h;
+        OptionsUpdateStatus(h);
         return TRUE;
     }
     case WM_COMMAND:
@@ -707,9 +791,11 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
             g_settings.FilmStrip      = IsDlgButtonChecked(h, IDC_OPT_STRIP) ? 1 : 0;
             g_settings.AutoFitImage   = IsDlgButtonChecked(h, IDC_OPT_AUTOFIT) ? 1 : 0;
             g_settings.HoverCards     = IsDlgButtonChecked(h, IDC_OPT_HOVER) ? 1 : 0;
+            g_settings.UpdateCheck    = IsDlgButtonChecked(h, IDC_OPT_UPDATE) ? 1 : 0;
             BOOL startup = IsDlgButtonChecked(h, IDC_OPT_STARTUP) ? TRUE : FALSE;
             if (startup != StartupOn()) StartupSet(startup);
             SaveSettings();
+            if (g_settings.UpdateCheck && UpdateAutoDue()) UpdateStart(FALSE);
             HoverSetEnabled(FALSE); /* stop the hover thread while the catalog is rebuilt */
             ApplyLanguage();
             ApplyBuiltinSpanish();
@@ -724,17 +810,28 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
             }
             HoverSetEnabled(g_settings.HoverCards);
             if (g_optTip) { DestroyWindow(g_optTip); g_optTip = nullptr; }
+            g_hwndOptions = nullptr;
             EndDialog(h, IDOK);
             return TRUE;
         }
+        case IDC_OPT_UPDATE_NOW:
+            if (!UpdateStart(TRUE)) {
+                SetDlgItemTextW(h, IDC_OPT_UPDATE_STATUS,
+                    UpdateIsRunning() ? Tr(L"UpdateBusy") : UpdateGetResult());
+            } else {
+                OptionsUpdateStatus(h);
+            }
+            return TRUE;
         case IDCANCEL:
             if (g_optTip) { DestroyWindow(g_optTip); g_optTip = nullptr; }
+            g_hwndOptions = nullptr;
             EndDialog(h, IDCANCEL);
             return TRUE;
         }
         break;
     case WM_CLOSE: /* Alt+F4 on the sysmenu — cancel cleanly */
         if (g_optTip) { DestroyWindow(g_optTip); g_optTip = nullptr; }
+        g_hwndOptions = nullptr;
         EndDialog(h, IDCANCEL);
         return TRUE;
     }
@@ -743,11 +840,15 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
 
 static void TrayMenu(HWND hwnd)
 {
-    POINT pt; GetCursorPos(&pt);
     HMENU m = CreatePopupMenu();
+    if (!m) return;
+    POINT pt = {};
+    GetCursorPos(&pt);
     /* default item: bold, also opened by double-clicking the tray icon */
     AppendMenuW(m, MF_STRING, ID_TRAY_OPTIONS, Tr(L"Options"));
     SetMenuDefaultItem(m, ID_TRAY_OPTIONS, FALSE); /* AppendMenu ignores MF_DEFAULT */
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_TRAY_UPDATE_CHECK, Tr(L"CheckUpdates"));
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_TRAY_ABOUT, Tr(L"About"));
     AppendMenuW(m, MF_STRING, ID_TRAY_QUIT,  Tr(L"Quit"));
@@ -781,11 +882,26 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case ID_TRAY_OPTIONS:
             DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_OPTIONSBOX), hwnd, OptionsProc, 0);
             break;
+        case ID_TRAY_UPDATE_CHECK:
+            if (!UpdateStart(TRUE))
+                MessageBoxW(hwnd, UpdateIsRunning() ? Tr(L"UpdateBusy") : UpdateGetResult(),
+                            APP_NAME, MB_OK | MB_ICONINFORMATION);
+            break;
         case ID_TRAY_ABOUT:
             DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_ABOUTBOX), hwnd, AboutProc, 0);
             break;
         }
         return 0;
+    case WM_APP_UPDATE_DONE: {
+        const BOOL manual = wp ? TRUE : FALSE;
+        const BOOL answered = lp ? TRUE : FALSE;
+        UpdateNoteCheckDone(answered);
+        OptionsUpdateStatus(g_hwndOptions);
+        if (manual || UpdateHasStagedUpdate())
+            MessageBoxW(g_hwndOptions ? g_hwndOptions : hwnd, UpdateGetResult(), APP_NAME,
+                        MB_OK | MB_ICONINFORMATION);
+        return 0;
+    }
     case WM_SHOW_PREVIEW: {
         /* wParam = Explorer HWND at Space time (monitor anchor) */
         ViewerSetAnchor((HWND)wp);
@@ -829,6 +945,7 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         HoverDestroy();
         ViewerDestroy();
         PreviewShutdown();
+        UpdateSetNotifyWindow(nullptr); /* don't post to a destroyed HWND */
         HookUninstall(); TrayDel(); PostQuitMessage(0); return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
@@ -856,10 +973,12 @@ static int PgoTrain()
 {
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     WCHAR tmp[MAX_PATH];
-    if (!GetTempPathW(MAX_PATH, tmp)) return 1;
+    const DWORD tempLen = GetTempPathW(MAX_PATH, tmp);
+    if (!tempLen || tempLen >= MAX_PATH) { if (SUCCEEDED(co)) CoUninitialize(); return 1; }
     WCHAR dir[MAX_PATH];
-    swprintf_s(dir, L"%s4PeekTrain", tmp);
-    CreateDirectoryW(dir, nullptr);
+    if (swprintf_s(dir, L"%s4PeekTrain", tmp) < 0 || !CreateDirectoryW(dir, nullptr)) {
+        if (GetLastError() != ERROR_ALREADY_EXISTS) { if (SUCCEEDED(co)) CoUninitialize(); return 1; }
+    }
 
     /* code samples that exercise keywords, comments, strings, numbers */
     static const char* samples[] = {
@@ -941,7 +1060,7 @@ static int PgoTrain()
                 im->RotateFlip(Gdiplus::Rotate90FlipNone);
                 Gdiplus::Color c(255, 0, 0, 0);
                 HBITMAP hb = nullptr;
-                if (im->GetHBITMAP(c, &hb)) { DeleteObject(hb); }
+                if (im->GetHBITMAP(c, &hb) == Gdiplus::Ok && hb) DeleteObject(hb);
                 delete im;
             }
             Gdiplus::Bitmap* th = nullptr;
@@ -990,13 +1109,17 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
 {
     if (cmdLine && wcsstr(cmdLine, L"--pgo-train")) return PgoTrain();
 
+    UpdateApplyStaged();
+    if (UpdateRestartIfApplied()) return 0;
+
     HANDLE mtx = CreateMutexW(nullptr, TRUE, APP_MUTEX);
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (!mtx) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(mtx); return 0; }
 
     g_hInst = hInst;
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
     InitCommonControlsEx(&icc);
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    const HRESULT mainCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     /* GDI+ starts lazily on first image — keeps idle tray WS low. */
 
     LoadSettings();
@@ -1013,6 +1136,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
     /* hidden top-level, not HWND_MESSAGE: broadcasts (TaskbarCreated, theme) must arrive */
     g_hwndTray = CreateWindowExW(WS_EX_TOOLWINDOW, APP_CLASS_TRAY, APP_NAME,
         WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+    if (!g_hwndTray) {
+        if (SUCCEEDED(mainCo)) CoUninitialize();
+        if (mtx) CloseHandle(mtx);
+        return 1;
+    }
+    UpdateSetNotifyWindow(g_hwndTray);
+    if (UpdateAutoDue()) UpdateStart(FALSE); /* throttled background check; never blocks startup */
     HoverSetEnabled(g_settings.HoverCards); /* starts the Explorer poll */
     /* Prewarm (yunhuaCN/QuickPeek, peekie): boot the PDF preview surrogate in
        the background NOW, so the first PDF peek skips its start-up entirely. */
@@ -1021,14 +1151,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
     TrimWorkingSet();
 
     MSG msg;
-    while (GetMessageW(&msg, nullptr, 0, 0)) {
+    BOOL messageResult = FALSE;
+    while ((messageResult = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
     /* GdiplusRelease is intentionally not called: pool workers may still be
        decoding at quit time — the OS reclaims GDI+ with the process. */
-    CoUninitialize();
+    if (SUCCEEDED(mainCo)) CoUninitialize();
     if (mtx) CloseHandle(mtx);
     return 0;
 }

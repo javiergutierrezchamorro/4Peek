@@ -1,122 +1,146 @@
-# 4Peek — Spacebar File Preview for Windows
+# 4Peek — Instant File Preview for Windows
 
-**Select a file in Explorer, press Space, see it. Press Space again, gone.**
+**Select a file. Press `Space`. Preview it. Press `Space` again to get back to work.**
 
-Native C++23 / Win32. No .NET, no runtime, no installer.  
-One source tree → x86 / x64 / ARM64. Same engineering culture as [4Tab](https://github.com/javiergutierrezchamorro/4Tab).
+4Peek brings fast, native file previews directly to Windows Explorer. It opens a lightweight preview window instead of launching the file's associated application, so you can inspect documents, images, code, spreadsheets, archives and more without breaking your workflow.
 
-## Install
+Built in **C++23 with the Win32 API**, 4Peek is designed to stay lean: a compact native executable, no installer, no .NET or Java runtime, no browser engine and **no third-party runtime dependencies to install**. It uses Windows' own system components where they make sense, and its built-in readers handle many popular formats directly.
 
-1. Extract the ZIP anywhere.
-2. Run `4Peek64.exe` (or the matching binary).
-3. Tray icon appears. Select a file → **Space**.
+[4Peek is open source under the MIT License](LICENSE).
 
-Right-click tray → **Start with Windows** if you want it at login.
+---
 
-## The window (PowerToys Peek style)
+## Why 4Peek?
 
-- Custom title bar: app icon, file name, **3 / 12** position counter, and buttons —
-  **Open with** (Enter), **Pin**, **Delete**, minimize / maximize / close.
-- **Pin** keeps the window size and position for later previews and keeps it on top.
-- The window **auto-sizes to the image** when opened (unless pinned). Min 480×320.
-- Rounded corners (Windows 11), dark/light theme, hover tooltips with file metadata.
-- **Del** moves the file to the Recycle Bin (confirm dialog, "don't ask again" option),
-  then previews the next file.
-- Clickable **film strip** at the bottom (all files in the folder; wheel scrolls it),
-  plus a zoom control **− / % / +** for images.
-- **Drag & drop**: drop one file to preview it (keeping its folder context);
-  drop several and they become the navigation list (film strip shows them all).
-- **Hover cards** (like [HoverPeek](https://github.com/kyosora/HoverPeek)): rest the
-  mouse ~0.3 s on a file in Explorer and a card with thumbnail + details appears
-  next to the cursor. **Hover + Space** previews that file even if it's not selected.
-- **Tray → Options...** (bold, also on double-click): every setting from
-  `4Peek.ini` in one dialog, each with a detailed tooltip.
-- Folder preview: file/folder counts, total size and a name / size / date list.
-- Settings in `4Peek.ini` **and** in tray → Options: `Theme`, `Language`, `MaxTextBytes`,
-  `TopMost`, `AutoClose`, `ConfirmDelete`, `PreviewTooltip`, `FilmStrip`, `AutoFitImage`,
-  `HoverCards`.
+- **Fast by design.** Native code, lazy initialization, asynchronous decoding and rendering paths that do only the work needed for the visible content. Large text files and logs remain responsive because the viewer paints visible rows rather than rebuilding the whole document for every scroll.
+- **Small and portable.** Extract the archive and run the matching executable. No setup wizard, service, background runtime or system-wide codec installation is required for the built-in formats.
+- **Broad format coverage.** Built-in readers cover Office Open XML, legacy Office files, OpenDocument, PDF, email, ebooks, fonts, text/code, spreadsheets, DBF (including GZIP-compressed DBF), tabular NDJSON, GZIP/TAR archives and images. Windows Preview Handlers and WIC codecs extend coverage when they are installed.
+- **A single preview workflow.** Explorer files and files inside supported archives open in the 4Peek window. The associated application is not launched just to inspect a file.
+- **Native on every supported architecture.** Separate x86, x64 and ARM64 builds are produced from the same source tree.
+- **No format-engine bloat.** 4Peek reuses Windows imaging and preview APIs plus its own readers; it does not bundle LibreOffice, Office, a browser or a large document-conversion runtime. The optional ACCDB reader uses the Windows ODBC API and the Microsoft Access ODBC driver if present; that driver is not bundled.
+- **Automatic updates.** The optional updater checks the official GitHub continuous build, stages verified files and applies a newer version on the next launch. Your personal `4Peek.ini` settings are preserved.
 
-## Keys
+## Get started
 
-| Key | Action |
-|-----|--------|
-| Space / Esc / Ctrl+W | Open / close |
-| ← → | Prev / next file in folder |
-| ↑ ↓ | Scroll content |
-| Alt+← → | Prev / next (inside content that uses arrows) |
-| Enter | Open selected item in the lister; otherwise use the default app |
-| Wheel / Ctrl+Wheel | Scroll / zoom at cursor |
-| + / − / 0 / 1 | Zoom in / out / 100 % / fit |
-| Drag (image) | Pan |
-| Double-click (image) | Fit ↔ 100 % |
-| L / R | Rotate image left / right (non-destructive) |
-| Ctrl+C | Copy path — or the image pixels for pictures |
-| Ctrl+L | Show the file in its folder |
-| Ctrl+O | Choose a file manually (dialog opens in the current folder) |
-| F4 | PDF / Word / Excel / PowerPoint: switch to the system preview handler (full layout) and back |
-| Shift+Wheel | Scroll sideways (spreadsheets, zoomed PDF) |
-| F11 | Fullscreen (content only; F11 again to restore) |
-| W | Toggle word-wrap (text) |
-| Ctrl+F | Search in text: type, Enter/F3 next, Shift+Enter prev, Esc close |
-| Del | Move to Recycle Bin |
+**Requirements:** Windows 10 or Windows 11. Native x86, x64 and ARM64 builds are available. No administrator rights are needed when you extract 4Peek to a writable folder.
 
-## What it opens
+1. Download the ZIP for your Windows architecture from the [GitHub Releases](https://github.com/javiergutierrezchamorro/4Peek/releases) page.
+2. Extract it to a folder where you have write permission.
+3. Run `4Peek64.exe`, `4Peek32.exe` or `4PeekA64.exe`, as appropriate.
+4. Select a file in Explorer and press **Space**.
 
-- **Images** — png, jpg, bmp, gif (animated), ico, tif, webp, heic/avif/raw via installed
-  WIC codecs; EXIF orientation is honored
-- **RTF** — styled preview (bold, italic, underline, strike-through) without
-  Word or WordPad
-- **EML / MHT** — e-mail messages: RFC 2047 headers, base64 and
-  quoted-printable bodies, attachments skipped
-- **TAR** — content listing
-- **Text** — txt, log, md, csv, json, xml, ini, 140+ source and data extensions
-  (code, .reg, .url, .vcf, .ics, .diff, .nfo, playlists…) with **syntax
-  highlighting** (23 languages, keyword/comment/string/number colors based on
-  [4More](https://github.com/javiergutierrezchamorro/4More)) rendered
-  visible-rows-only, so multi-MB logs scroll smoothly
-- **Folders and ZIP family** — Windows 11 Explorer "Details" look: breadcrumb
-  path bar, shell icons, sortable and resizable columns (double-click a separator
-  to auto-fit), folder navigation also inside archives (Backspace / Alt+Up).
-  Double-click a file to preview it inside 4Peek; archive members are extracted
-  privately and sent through the same preview pipeline, never launched externally.
-- **Word / ODT / RTF / Markdown / FB2** — page view in the Windows RichEdit:
-  fonts, sizes, colors, alignment, paragraph spacing, line spacing, lists, tables,
-  hyperlinks and pictures; DOCX/DOCM/DOTX/DOTM and ODT/OTT templates; Ctrl+wheel
-  zoom, Ctrl+F. F4 switches to the installed system preview handler for full layout.
-- **OTF / TTF / TTC fonts** — live specimen page rendered with the font loaded
-  privately into 4Peek (it is not installed system-wide); zoomable character samples.
-- **PDF** — rendered natively (Windows.Data.Pdf): continuous scroll, Ctrl+wheel zoom
-- **XLSX / XLSM / XLTX / XLTM / XLAM + XLS / XLT + ODS** — a real Excel-look
-  grid: frozen column letters and row numbers, gray gridlines, sheet tabs,
-  click to select a cell, text overflowing into empty neighbours like Excel;
-  dates detected from the cell formats; first 16 sheets, 2000 rows × 60
-  columns each; Shift+wheel scrolls sideways
-- **CSV / TSV** — the same grid with the field names pinned as the header
-  (comma, semicolon or tab auto-detected, quoted fields supported)
-- **PPTX / PPSX / POTX / PPTM / PPSM / POTM / PPAM + PPT / PPS / POT** — text
-  of every slide (title + bullets), no Office needed
-- **ODF (LibreOffice / OpenDocument)** — ODT/OTT/ODM/OTH, ODS/OTS, ODP/OTP/
-  ODG/OTG and the flat variants FODT/FODS/FODP/FODG
-- **MSG** — Outlook messages: subject, sender, delivery time and body
-- **EPUB** — text of the reading order
-- **Preview handlers** — anything with a registered Windows preview handler;
-  **F4** switches any document to it (full layout) and back
-- **Everything else** — details card: name, type, size, modified date, plus
-  description, organization, product, version and copyright for exe/dll
-  (read from the version resource, like the Explorer Details tab)
-- **Long paths** (>260 chars) work end to end: `\?\` spelling for file I/O,
-  IFileOperation for Recycle-Bin deletes, shell-item thumbnails
+The 4Peek icon appears in the notification area. Right-click it to open **Options**, check for updates, view About information or quit. Enable **Start with Windows** in Options to launch 4Peek automatically when you sign in.
 
-## Build
+4Peek is portable: it stores its settings in `4Peek.ini` beside the executable. It does not need to be installed system-wide.
 
-Visual Studio 2022/2026, C++23, Windows 10 SDK:
+## Preview capabilities
+
+NDJSON and JSONL records are displayed as rows and columns, with object keys mapped to columns and nested values preserved as JSON.
+
+4Peek combines purpose-built readers with Windows-native preview technology. That balance keeps the application light while allowing it to cover a wide range of everyday files.
+
+### Images and fonts
+
+- **Images:** PNG, JPEG/JPG/JFIF, BMP/DIB, GIF (including animation), ICO/CUR, TIFF, WebP, JPEG XR/HD Photo, DDS, EMF and WMF.
+- **Additional image formats:** HEIF/HEIC, AVIF and camera RAW formats are detected when a compatible Windows Imaging Component (WIC) codec is installed. Availability therefore depends on the codecs present on the PC.
+- **Image handling:** EXIF orientation, zoom, fit-to-window, pan, non-destructive rotation, copy image pixels and a folder film strip.
+- **Fonts:** OTF, TTF and TTC font files get a live specimen preview. Fonts are loaded privately into 4Peek; they are not installed into Windows.
+
+### Documents and productivity files
+
+- **Word:** DOCX, DOCM, DOTX and DOTM. The built-in reader extracts document structure and renders text, styles, headings, lists, tables, links and supported images in the Windows RichEdit view. Complex pagination and advanced layout may differ from Microsoft Word; press **F4** to switch to a registered Windows preview handler when one is available.
+- **Rich text and writing:** RTF, Markdown, FB2, ODT, OTT, ODM, OTH and flat OpenDocument text (FODT).
+- **Spreadsheets and tables:** XLSX, XLSM, XLTX, XLTM, XLAM, legacy XLS/XLT, ODS/OTS, flat ODS (FODS), dBase/FoxPro DBF, GZIP-compressed DBF (`.dbf.gz`/`.dbf.gzip`), NDJSON/JSONL and Access ACCDB. DBF and compressed DBF use a built-in reader and the same Excel-style grid (up to 2,000 records and 60 fields per preview; memo/binary payloads are identified but not expanded). NDJSON maps object keys to columns and each record to a row; nested values remain JSON and invalid records are retained in a `$raw` column. ACCDB databases are browsed table by table through the Microsoft Access ODBC driver when that optional, architecture-matched driver is installed; no Access application is launched. The driver is not bundled.
+- **Delimited data:** CSV, TSV, TAB, PSV and DSV. Comma, semicolon, tab and pipe separators are detected automatically; quoted fields are supported.
+- **Presentations:** PPTX, PPTM, PPSX, PPSM, POTX, POTM, PPAM and legacy PPT/PPS/POT. The built-in reader previews slide titles and text content without requiring Office. It is a text-focused preview, not a pixel-perfect slide renderer.
+- **OpenDocument:** ODT/OTT/ODM/OTH, ODS/OTS, ODP/OTP, ODG/OTG and the flat XML variants FODT/FODS/FODP/FODG.
+- **PDF:** native page rendering through Windows PDF APIs, continuous scrolling and zoom.
+- **Email:** MSG, EML, MHT and MHTML, including common encoded headers and message bodies. Attachments are not launched.
+- **Ebooks:** EPUB reading-order text.
+
+### Text, source code and data
+
+Preview plain text, logs, configuration files, markup, structured data and a wide range of programming languages. Examples include TXT, LOG, MD, JSON/JSON5/JSONC, JSON Lines (JSONL/NDJSON), XML, HTML, CSS, YAML, TOML, INI, CFG, CSV, SQL, PowerShell, batch, shell scripts, C/C++, C#, Java, JavaScript/TypeScript, Python, Rust, Go, Kotlin, Swift, PHP, Ruby, Lua, Perl, Visual Basic, and many project, manifest, subtitle, playlist and diff formats.
+
+The built-in syntax highlighter is line-based and optimized for large files: it tokenizes only the visible rows while carrying the state needed for block comments, XML/HTML tags, quoted attributes and continued C-family preprocessor directives. It distinguishes C/C++/C# preprocessor lines, keywords, strings, comments and numbers; highlights YAML/TOML keys, CSS properties, XML/HTML element and attribute names, JSON object keys and values; colours added/removed Diff lines; and preserves fenced Markdown code blocks. Additional language tables cover Lua and Perl alongside the existing C/C++, C#, Java, JavaScript/TypeScript, Python, Rust, Go, Kotlin, Swift, PHP, Ruby, SQL, PowerShell, shell, Visual Basic, Pascal and assembly support.
+
+JSON documents are automatically pretty-printed when they contain valid JSON; object keys, string values, numbers and literals receive distinct syntax colours. NDJSON/JSONL uses the spreadsheet-style grid rather than a plain-text view: object keys become columns, each line becomes a row, nested values are retained as compact JSON, and invalid lines are preserved in `$raw`. JSONC and JSON5 retain their source layout and use comment-aware highlighting. Unknown plain-text extensions can also be inspected through Windows' registered preview support where available.
+
+### Folders and archives
+
+- **Folders:** an Explorer-style listing with breadcrumbs, file/folder counts, sortable and resizable columns, Shell icons and metadata.
+- **ZIP-compatible packages:** ZIP, JAR, APK, VSIX, NUPKG, WHL, XPI, OXT, CBZ, KMZ, WAR, EAR, APPX/MSIX families, AAB, IPA, XAP and other supported ZIP containers.
+- **TAR and GZIP:** TAR archive content listing; standalone GZ/GZIP files are decompressed for text preview. TGZ and TAR.GZ archives are decompressed with the built-in ZIP-family DEFLATE engine and passed directly to the existing TAR lister. Decompression is memory-bounded (64 MiB input/output ceiling for archive previews) and validates the GZIP header and trailer checksum when the full payload fits.
+- **Archive navigation:** move into folders, go back and preview members without extracting the archive to a user-visible location. Selected members are extracted to a private temporary area and passed through the normal 4Peek preview pipeline.
+- **Long paths:** extended-length Windows paths are handled by the file and preview pipeline.
+
+### Windows Preview Handlers
+
+When Windows has a registered `IPreviewHandler` for a file type, 4Peek can host that handler in its preview window. Press **F4** to switch between 4Peek's built-in reader and the system handler where both are available. This can add support for formats supplied by Microsoft Office, PDF products and other installed applications without bundling those products into 4Peek. Handler availability and fidelity depend on the software installed on the PC.
+
+For image formats, Windows Imaging Component (WIC) codecs provide a similar extension point. Optional codecs can add image formats without changing 4Peek itself.
+
+---
+
+## Preview window and workflow
+
+The preview window is designed to feel at home on modern Windows:
+
+- A compact title bar with the file name, position in the folder and familiar window controls.
+- **Open with** to launch the file only when you explicitly choose to.
+- **Pin** to keep the preview's size and position and hold it above other windows.
+- Automatic image sizing with DPI-aware frame measurements, file-type-specific window icons and dark/light theme, Windows 11 rounded corners and metadata tooltips.
+- A clickable film strip for quick navigation through neighbouring files.
+- Drag and drop: one dropped file opens directly; multiple dropped files become a navigation list.
+- Hover cards in Explorer show a thumbnail and file details; hover and press Space to preview even when the file is not selected.
+- Delete moves a file to the Recycle Bin, with an optional confirmation.
+- Folder and archive listers keep browsing inside the preview workflow.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `Space` / `Esc` / `Ctrl+W` | Open or close the preview |
+| `←` / `→` | Previous or next file in the folder |
+| `↑` / `↓` | Scroll the content |
+| `Alt+←` / `Alt+→` | Previous or next file when the content uses arrow keys |
+| `Enter` | Open the selected lister item in 4Peek; otherwise use the default application |
+| Mouse wheel | Scroll content or the film strip |
+| `Ctrl+Wheel` | Zoom at the cursor |
+| `+` / `−` / `0` / `1` | Zoom in, zoom out, 100% or fit |
+| Drag on an image | Pan |
+| Double-click an image | Toggle fit and 100% |
+| `L` / `R` | Rotate an image left or right |
+| `Ctrl+C` | Copy the path or image pixels |
+| `Ctrl+L` | Show the file in its folder |
+| `Ctrl+O` | Choose a file manually |
+| `F4` | Switch to/from a registered Windows Preview Handler |
+| `Shift+Wheel` | Scroll sideways in spreadsheets and zoomed PDFs |
+| `F11` | Toggle fullscreen |
+| `W` | Toggle text wrapping |
+| `Ctrl+F` | Search text; `Enter`/`F3` next, `Shift+Enter` previous |
+| `Del` | Move the file to the Recycle Bin |
+
+## Options and automatic updates
+
+The tray **Options** dialog exposes the main behaviour and appearance settings: theme, language, text buffer size, always-on-top, automatic close, delete confirmation, preview tooltips, film strip, image fitting, hover cards and startup with Windows.
+
+The **Check for updates automatically** option is enabled by default. 4Peek checks the official architecture-specific GitHub continuous release in the background, no more than once every seven days. You can also choose **Check for updates** from the tray menu or press **Check now** in Options.
+
+The updater uses Windows WinHTTP and 4Peek's existing ZIP reader. It checks the executable architecture and Windows version resource, refuses equal or older versions, stages the executable and language catalogues as temporary files, and installs them on the next launch. The user's `4Peek.ini` is not replaced. Network access is only used for an update check; 4Peek does not require an online connection for normal previewing.
+
+## Build from source
+
+- Visual Studio 2022/2026 with the C++ desktop workload and Windows 10 SDK.
+- C++23.
+- Build x86, x64 or ARM64 from `4Peek.sln`:
 
 ```bat
 msbuild 4Peek.sln /p:Configuration=Release /p:Platform=x64
 ```
 
-Release uses the same codegen policy as 4Tab: static CRT, `/O2 /Ob3 /Gw /GL /LTCG`, `/OPT:REF /OPT:ICF=3 /FILEALIGN:512`.
+Release builds use the static Visual C++ runtime and whole-program optimization (`/GL` + `/LTCG`), with profile-guided optimization in GitHub Actions. The CI builds and publishes x86, x64 and ARM64 ZIP packages from the same source tree.
 
 ## License
 
-MIT.
+MIT. See [LICENSE](LICENSE).

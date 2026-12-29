@@ -14,6 +14,7 @@
 #include <wchar.h>
 #include <vector>
 #include <algorithm>
+#include <stdint.h>
 
 namespace {
 
@@ -21,7 +22,7 @@ typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int  u32;
 
-static u32 R16(const u8* p) { return p[0] | p[1] << 8; }
+static u16 R16(const u8* p) { return (u16)((u16)p[0] | (u16)((u16)p[1] << 8)); }
 static u32 R32(const u8* p) { return R16(p) | R16(p + 2) << 16; }
 static unsigned long long R64(const u8* p)
 {
@@ -56,7 +57,8 @@ static void PutCfb(std::wstring& o, u32 c)
 {
     if (c == '\t') { o += L"    "; return; }
     if (c == '\r' || c == '\n') o += L'\n';
-    else if (c >= 0x20 || c == 0) o += (wchar_t)c;
+    else if (c >= 0x20) o += (wchar_t)c;
+    else if (c == 0) o += L' ';
     else o += L' ';
 }
 
@@ -73,26 +75,32 @@ struct Cfb {
     bool ReadSec(u32 s, void* dst) const
     {
         if (s == 0xFFFFFFFEu || s == 0xFFFFFFFFu) return false;
-        return read(ctx, ((unsigned long long)s + 1) * sec, dst, sec);
+        const unsigned long long off = ((unsigned long long)s + 1) * sec;
+        return off <= size && sec <= size - off && read(ctx, off, dst, sec);
     }
 
     /* FAT chain into a byte buffer, exactly "bytes" long (rounded to sectors) */
     bool Chain(u32 start, unsigned long long bytes, std::vector<u8>& out) const
     {
         out.clear();
-        if (bytes && (start == 0xFFFFFFFEu || start == 0xFFFFFFFFu)) return false;
+        if (bytes > size || bytes > (unsigned long long)SIZE_MAX) return false;
+        if (!bytes) return true;
+        if (start == 0xFFFFFFFEu || start == 0xFFFFFFFFu) return false;
         u32 s = start;
-        for (u32 guard = 0; out.size() < bytes; ++guard) {
-            if (guard > (1u << 20)) return false; /* FAT loop / absurd length */
+        const unsigned long long sectorLimit = size / sec;
+        for (unsigned long long guard = 0; out.size() < (size_t)bytes; ++guard) {
+            if (guard >= sectorLimit || s >= fat.size()) return false; /* cycle / invalid FAT link */
             const size_t at = out.size();
+            if (at > SIZE_MAX - sec) return false;
             out.resize(at + sec);
             if (!ReadSec(s, &out[at])) return false;
-            if (s >= fat.size()) return false;
             s = fat[s];
             if (s == 0xFFFFFFFEu) break;
+            if (s == 0xFFFFFFFFu) return false;
         }
+        const bool complete = out.size() >= (size_t)bytes;
         out.resize(std::min<size_t>(out.size(), (size_t)bytes));
-        return true;
+        return complete;
     }
 
     bool ChainAll(u32 start, std::vector<u8>& out) const /* until ENDOFCHAIN */
@@ -100,14 +108,17 @@ struct Cfb {
         out.clear();
         if (start == 0xFFFFFFFEu || start == 0xFFFFFFFFu) return true;
         u32 s = start;
-        for (u32 guard = 0;; ++guard) {
-            if (guard > (1u << 20)) return false;
+        const unsigned long long sectorLimit = size / sec;
+        constexpr size_t MAX_DIRECTORY_BYTES = 64u << 20;
+        for (unsigned long long guard = 0;; ++guard) {
+            if (guard >= sectorLimit || s >= fat.size()) return false;
             const size_t at = out.size();
+            if (at > MAX_DIRECTORY_BYTES - sec) return false;
             out.resize(at + sec);
             if (!ReadSec(s, &out[at])) return false;
-            if (s >= fat.size()) return false;
             s = fat[s];
             if (s == 0xFFFFFFFEu) break;
+            if (s == 0xFFFFFFFFu) return false;
         }
         return true;
     }
@@ -124,25 +135,39 @@ struct Cfb {
         const u32 cFat = R32(h + 0x2C), dirStart = R32(h + 0x30);
         const u32 miniStart = R32(h + 0x3C), cMini = R32(h + 0x40);
         u32 difStart = R32(h + 0x44), cDif = R32(h + 0x48);
+        const unsigned long long fileSectors = size / sec;
+        /* The FAT itself is an attacker-controlled allocation. 64 MiB is far
+           beyond normal Office files while keeping 32-bit builds predictable. */
+        const u32 maxFatSectors = (64u << 20) / sec;
+        if (!cFat || cFat > fileSectors || cFat > maxFatSectors ||
+            cDif > fileSectors || cMini > fileSectors || cMini > ((16u << 20) / sec)) return false;
 
+        auto addFatSector = [&](u32 sid) -> bool {
+            if (fat.size() / (sec / 4) >= cFat) return true;
+            if (sid == 0xFFFFFFFEu || sid == 0xFFFFFFFFu) return false;
+            const size_t at = fat.size();
+            fat.resize(at + sec / 4);
+            return ReadSec(sid, &fat[at]);
+        };
         for (int i = 0; i < 109 && fat.size() / (sec / 4) < cFat; ++i) {
-            const u32 s = R32(h + 0x4C + 4 * i);
-            if (s == 0xFFFFFFFFu) break;
-            fat.resize(fat.size() + sec / 4);
-            if (!ReadSec(s, &fat[fat.size() - sec / 4])) return false;
+            const u32 sid = R32(h + 0x4C + 4 * i);
+            if (sid == 0xFFFFFFFFu) break;
+            if (!addFatSector(sid)) return false;
         }
-        while (difStart != 0xFFFFFFFEu && difStart != 0xFFFFFFFFu && cDif--) {
+        for (u32 difIndex = 0; difIndex < cDif &&
+             difStart != 0xFFFFFFFEu && difStart != 0xFFFFFFFFu; ++difIndex) {
+            if (difIndex >= fileSectors) return false;
             std::vector<u8> d(sec);
             if (!ReadSec(difStart, d.data())) return false;
-            for (u32 i = 0; i + 4 <= sec - 4u; i += 4) {
-                const u32 s = R32(d.data() + i);
-                if (s == 0xFFFFFFFFu || s == 0xFFFFFFFEu) continue;
-                fat.resize(fat.size() + sec / 4);
-                if (!ReadSec(s, &fat[fat.size() - sec / 4])) return false;
+            for (u32 i = 0; i + 4 <= sec - 4u && fat.size() / (sec / 4) < cFat; i += 4) {
+                const u32 sid = R32(d.data() + i);
+                if (sid == 0xFFFFFFFFu) continue;
+                if (!addFatSector(sid)) return false;
             }
             difStart = R32(d.data() + sec - 4);
         }
-        if (fat.empty()) return false;
+        if (cDif && difStart != 0xFFFFFFFEu && difStart != 0xFFFFFFFFu) return false;
+        if (fat.size() / (sec / 4) != cFat) return false;
 
         std::vector<u8> dirc;
         if (!ChainAll(dirStart, dirc) || dirc.empty()) return false;
@@ -158,45 +183,53 @@ struct Cfb {
             ents.push_back(std::move(en));
         }
         if (ents.empty() || ents[0].type != 5) return false; /* root entry */
-        if (ents[0].size) Chain(ents[0].start, ents[0].size, mini);
-        if (cMini && miniStart != 0xFFFFFFFEu) {
+        if (ents[0].size > (128ull << 20)) return false;
+        if (ents[0].size && !Chain(ents[0].start, ents[0].size, mini)) return false;
+        if (cMini) {
+            if (miniStart == 0xFFFFFFFEu || miniStart == 0xFFFFFFFFu) return false;
             std::vector<u8> mf;
-            if (Chain(miniStart, (unsigned long long)cMini * sec, mf))
-                for (size_t i = 0; i + 4 <= mf.size(); i += 4) miniFat.push_back(R32(mf.data() + i));
+            if (!Chain(miniStart, (unsigned long long)cMini * sec, mf)) return false;
+            miniFat.reserve(mf.size() / 4);
+            for (size_t i = 0; i + 4 <= mf.size(); i += 4) miniFat.push_back(R32(mf.data() + i));
         }
         return true;
     }
 
-    bool Stream(const std::wstring& name, std::vector<u8>& out) const
+    bool Stream(const std::wstring& name, std::vector<u8>& out,
+                size_t maxBytes = 128u << 20) const
     {
         for (const auto& e : ents)
-            if (e.type == 2 && e.name == name && e.size) return ReadEnt(e, out);
+            if (e.type == 2 && e.name == name && e.size) return ReadEnt(e, out, maxBytes);
         return false;
     }
 
-    bool ReadEnt(const Ent& e, std::vector<u8>& out) const
+    bool ReadEnt(const Ent& e, std::vector<u8>& out,
+                 size_t maxBytes = 128u << 20) const
     {
-        if (e.size >= 4096) return Chain(e.start, e.size, out);
         out.clear();
+        if (e.size > (unsigned long long)SIZE_MAX || !maxBytes) return false;
+        const size_t want = (size_t)std::min<unsigned long long>(e.size, maxBytes);
+        if (!want) return false;
+        if (e.size >= 4096) return Chain(e.start, want, out);
         u32 s = e.start;
-        for (u32 guard = 0; out.size() < e.size; ++guard) {
-            if (guard > (1u << 20)) return false;
+        for (u32 guard = 0; out.size() < want; ++guard) {
+            if (guard >= ((1u << 21) + 1u) || s >= miniFat.size()) return false;
             const unsigned long long off = (unsigned long long)s * 64;
-            if (s == 0xFFFFFFFEu || off + 64 > mini.size()) return false;
+            if (s == 0xFFFFFFFEu || s == 0xFFFFFFFFu || off + 64 > mini.size()) return false;
             const ptrdiff_t mo = (ptrdiff_t)off; /* bounded by mini.size() above */
             out.insert(out.end(), mini.begin() + mo, mini.begin() + mo + 64);
-            if (s >= miniFat.size()) return false;
             s = miniFat[s];
         }
-        out.resize(std::min<size_t>(out.size(), (size_t)e.size));
+        out.resize(std::min<size_t>(out.size(), want));
         return true;
     }
 };
 
 /* ---------- PowerPoint 97: record tree walk for the text atoms ---------- */
 
-static void PptWalk(const u8* p, size_t n, size_t maxChars, std::wstring& out, bool& first)
+static void PptWalk(const u8* p, size_t n, size_t maxChars, std::wstring& out, bool& first, unsigned depth = 0)
 {
+    if (!p || depth > 64 || out.size() >= maxChars) return;
     size_t i = 0;
     while (i + 8 <= n && out.size() < maxChars) {
         const u16 vi = R16(p + i);
@@ -204,17 +237,20 @@ static void PptWalk(const u8* p, size_t n, size_t maxChars, std::wstring& out, b
         if ((unsigned long long)len > n - i - 8) break;
         const u8* body = p + i + 8;
         if ((vi & 0x000F) == 0x000F) { /* container record: recurse */
-            PptWalk(body, len, maxChars, out, first);
+            PptWalk(body, len, maxChars, out, first, depth + 1);
         } else if (type == 0x0FA0 || type == 0x0FA8) { /* TextChars / TextBytes */
             std::wstring t;
+            const size_t remaining = maxChars - out.size();
+            const size_t take = std::min<size_t>(len, remaining * (type == 0x0FA0 ? 2u : 1u));
             if (type == 0x0FA0)
-                for (u32 k = 0; k + 2 <= len; k += 2) PutCfb(t, R16(body + k));
+                for (size_t k = 0; k + 2 <= take; k += 2) PutCfb(t, R16(body + k));
             else
-                Cp1252(t, body, len);
+                Cp1252(t, body, take);
             while (!t.empty() && (t.back() == L'\n' || t.back() == L' ')) t.pop_back();
             if (!AllSpace(t)) {
-                if (!first) out += L'\n';
-                out += t;
+                if (!first && out.size() < maxChars) out += L'\n';
+                const size_t room = maxChars - out.size();
+                out.append(t, 0, std::min(room, t.size()));
                 first = false;
             }
         }
@@ -251,8 +287,14 @@ struct Sst {
    SST strings carry a 16-bit char count, LABEL/FORMAT strings an 8-bit one. */
 static bool SstStr(Sst& s, std::wstring& o, bool sst16)
 {
-    u16 cch; u8 fl;
-    if (sst16 ? !s.U16(cch) : !s.U8((u8&)cch)) return false;
+    u16 cch = 0; u8 fl = 0;
+    if (sst16) {
+        if (!s.U16(cch)) return false;
+    } else {
+        u8 count = 0;
+        if (!s.U8(count)) return false;
+        cch = count;
+    }
     if (!s.U8(fl)) return false;
     cch &= sst16 ? 0xFFFF : 0x00FF;
     bool wide = (fl & 1) != 0;
@@ -267,7 +309,9 @@ static bool SstStr(Sst& s, std::wstring& o, bool sst16)
     }
     s.inChars = false;
     s.fresh = false;
-    return s.Skip((size_t)rich * 4 + ext);
+    const unsigned long long tail = (unsigned long long)rich * 4ull + ext;
+    if (tail > SIZE_MAX) return false;
+    return s.Skip((size_t)tail);
 }
 
 /* serial day -> y/m/d (days_from_civil inverse; 1900 Excel epoch) */
@@ -275,7 +319,7 @@ static void Date(double v, std::wstring& o)
 {
     wchar_t b[40];
     const long days = (long)v;
-    const int mins = (int)((v - days) * 1440 + 0.5);
+    const int mins = (int)((v - (double)days) * 1440.0 + 0.5);
     if (days > 0) {
         const long a = days - 25569 + 719468;
         const long era = a / 146097, doe = a - era * 146097;
@@ -348,6 +392,8 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
     std::vector<std::pair<int, std::string>> fmts;
     bool biff8 = true, d1904 = false, inSheet = false, more = false;
     size_t named = 0;
+    size_t formulaRow = 0, formulaCol = 0;
+    bool formulaStringPending = false;
     std::wstring curName;
     OoxGrid g;
 
@@ -394,16 +440,20 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
         const u16 id = R16(s.data() + i), len = R16(s.data() + i + 2);
         if ((unsigned long long)len > s.size() - i - 4) break;
         const u8* b = s.data() + i + 4;
+        if (id != 0x0207 && id != 0x0006) formulaStringPending = false;
         switch (id) {
         case 0x0809: { /* BOF: workbook globals vs a sheet substream */
             if (len < 4) break;
+            biff8 = R16(b) >= 0x0600;
             const u16 dt = R16(b + 2);
             if (dt == 0x0005) break; /* globals */
-            if (out.grids.size() >= 16) { more = true; break; } /* sheet cap */
             if (inSheet) FlushSheet();
-            inSheet = true;
-            if (dt == 0x0010) curName = named < names.size() ? names[named] : std::wstring();
-            ++named; /* charts / macro sheets also take a BOUNDSHEET slot */
+            inSheet = dt == 0x0010; /* only worksheet substreams form grids */
+            curName.clear();
+            if (inSheet && named < names.size()) curName = names[named];
+            ++named; /* chart / macro sheets also consume a BOUNDSHEET slot */
+            if (out.grids.size() >= 16) { more = true; inSheet = false; }
+            formulaStringPending = false;
             break;
         }
         case 0x000A: /* EOF */
@@ -413,11 +463,14 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
             if (len >= 2) d1904 = R16(b) != 0;
             break;
         case 0x0085: /* BOUNDSHEET: sheet name in stream order */
-            if (len >= 8) { /* lbPlyPos(4) grbit(1) st(1) cch(1) flags(1) name */
-                const u8 cch = std::min<u8>(b[6], (u8)(len - 8));
+            if (len >= (biff8 ? 8u : 7u)) {
+                const size_t nameAt = biff8 ? 8u : 7u;
+                const bool wide = biff8 && (b[7] & 1) != 0;
+                const size_t avail = (size_t)len - nameAt;
+                const size_t cch = std::min<size_t>(b[6], wide ? avail / 2 : avail);
                 std::wstring nm;
-                if (b[7] & 1) for (u8 k = 0; k < cch; ++k) nm += (wchar_t)R16(b + 8 + 2 * k);
-                else Cp1252(nm, b + 8, cch);
+                if (wide) for (size_t k = 0; k < cch; ++k) nm += (wchar_t)R16(b + nameAt + 2 * k);
+                else Cp1252(nm, b + nameAt, cch);
                 names.push_back(nm);
             }
             break;
@@ -425,6 +478,7 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
             if (len >= 4) xfmt.push_back((int)R16(b + 2));
             break;
         case 0x041E: /* FORMAT: custom number format code */
+        case 0x001E: /* older BIFF versions */
             if (len >= 3) {
                 std::string code;
                 SstStr2Code(b + 2, len - 2, code, biff8);
@@ -488,15 +542,34 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
             if (len >= 8 && !b[7])
                 SetCell(R16(b), R16(b + 2), b[6] ? L"TRUE" : L"FALSE");
             break;
-        case 0x0006: /* FORMULA: cached constant result */
-            if (len >= 14 && b[12] == 0xFF && b[13] == 0xFF && b[6] == 1)
-                SetCell(R16(b), R16(b + 2), b[8] ? L"TRUE" : L"FALSE");
+        case 0x0006: /* FORMULA: cached numeric / special result */
+            formulaStringPending = false;
+            if (len >= 14) {
+                const size_t rw = R16(b), col = R16(b + 2);
+                if (b[6] == 0xFF && b[7] == 0xFF) {
+                    switch (b[8]) { /* special cached result type */
+                    case 0: formulaRow = rw; formulaCol = col; formulaStringPending = true; break; /* next STRING */
+                    case 1: SetCell(rw, col, b[9] ? L"TRUE" : L"FALSE"); break;
+                    case 2: SetCell(rw, col, L"#VALUE!"); break;
+                    case 3: SetCell(rw, col, L""); break;
+                    }
+                } else {
+                    double value = 0;
+                    memcpy(&value, b + 6, sizeof(value));
+                    SetCell(rw, col, NumStr(value, R16(b + 4)));
+                }
+            }
             break;
-        case 0x0207: /* STRING: cached result of the last string formula */
-            if (len >= 3) {
+        case 0x0207: /* STRING: XLUnicodeRichExtendedString for the preceding formula */
+            if (formulaStringPending && len >= (biff8 ? 2u : 1u)) {
                 std::wstring v;
-                BiffStr(b, len, v);
-                SetCell(R16(b), R16(b + 2), v);
+                if (biff8) {
+                    Sst one;
+                    one.p.emplace_back(b, len);
+                    SstStr(one, v, true); /* STRING uses a 16-bit character count */
+                } else BiffStr(b, len, v);
+                SetCell(formulaRow, formulaCol, v);
+                formulaStringPending = false;
             }
             break;
         }
@@ -509,11 +582,14 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
 /* ---------- Outlook .msg ---------- */
 
 /* property text stream (UTF-16 or CP1252) with \r\n collapsed to \n */
-static void MsgText(std::wstring& v, const u8* s, size_t n, bool wide)
+static void MsgText(std::wstring& v, const u8* s, size_t n, bool wide, size_t maxChars)
 {
-    auto put = [&v](u32 c) {
-        if (c == '\r') return;
-        if (c == '\t') { v += L"    "; return; }
+    auto put = [&v, maxChars](u32 c) {
+        if (v.size() >= maxChars || c == '\r') return;
+        if (c == '\t') {
+            const size_t add = std::min<size_t>(4, maxChars - v.size());
+            v.append(add, L' '); return;
+        }
         if (c < 0x20 && c != '\n') c = ' ';
         v += (wchar_t)c;
     };
@@ -527,6 +603,8 @@ static void MsgText(std::wstring& v, const u8* s, size_t n, bool wide)
 static void FtDate(unsigned long long t, std::wstring& o)
 {
     const unsigned long long secs = t / 10000000ull;
+    /* FILETIME outside years 1601..9999 is malformed; long is 32-bit on Win32. */
+    if (secs > 253402300799ull) return;
     const long days = (long)(secs / 86400ull) - 134774; /* -> 1970 epoch */
     const int mins = (int)(secs % 86400ull) / 60;
     const long a = days + 719468;
@@ -544,14 +622,15 @@ static void FtDate(unsigned long long t, std::wstring& o)
 static bool Msg(const Cfb& c, size_t maxChars, std::wstring& out)
 {
     bool ok = false;
-    auto prop = [&](const char* tag) -> std::wstring {
+    auto prop = [&](const char* tag, size_t charCap) -> std::wstring {
         wchar_t nm[40];
+        const size_t byteCap = charCap > (SIZE_MAX - 2) / 2 ? SIZE_MAX : charCap * 2 + 2;
         for (int wide = 1; wide >= 0; --wide) {
             swprintf(nm, 40, L"__substg1.0_%hs%04X", tag, wide ? 0x001F : 0x001E);
             std::vector<u8> s;
-            if (!c.Stream(nm, s)) continue;
+            if (!c.Stream(nm, s, byteCap)) continue;
             std::wstring v;
-            MsgText(v, s.data(), s.size(), wide != 0);
+            MsgText(v, s.data(), s.size(), wide != 0, charCap);
             while (!v.empty() && (v.back() == L'\n' || v.back() == L' ')) v.pop_back();
             if (!AllSpace(v)) return v;
         }
@@ -565,35 +644,39 @@ static bool Msg(const Cfb& c, size_t maxChars, std::wstring& out)
         return R64(s.data());
     };
 
-    const std::wstring subj = prop("0037"); /* subject as the title line */
+    const std::wstring subj = prop("0037", maxChars); /* subject as the title line */
+    auto append = [&](const std::wstring& value, size_t reserveTail) {
+        if (out.size() >= maxChars || reserveTail >= maxChars - out.size()) return;
+        out.append(value, 0, std::min(value.size(), maxChars - out.size() - reserveTail));
+    };
     if (!subj.empty()) {
-        out += L'\x0B';
-        out += L'\x01';
-        out += subj;
-        out += L'\x02';
-        out += L'\x0C';
-        out += L'\n';
+        append(std::wstring(1, L'\x0B'), 1);
+        append(std::wstring(1, L'\x01'), 1);
+        append(subj, 3);
+        append(std::wstring(1, L'\x02'), 2);
+        append(std::wstring(1, L'\x0C'), 1);
+        append(std::wstring(1, L'\n'), 0);
         ok = true;
     }
     if (out.size() < maxChars) {
-        const std::wstring from = prop("0C1A"); /* sender name */
-        if (!from.empty()) { out += from; out += L'\n'; ok = true; }
+        const std::wstring from = prop("0C1A", maxChars - out.size()); /* sender name */
+        if (!from.empty()) { append(from, 1); append(std::wstring(1, L'\n'), 0); ok = true; }
     }
     if (out.size() < maxChars) {
         const unsigned long long ft = propBin("0E06"); /* delivery time */
         if (ft) {
             std::wstring d;
             FtDate(ft, d);
-            out += d;
-            out += L'\n';
+            append(d, 1);
+            append(std::wstring(1, L'\n'), 0);
             ok = true;
         }
     }
     if (out.size() < maxChars) {
-        const std::wstring body = prop("1000");
+        const std::wstring body = prop("1000", maxChars - out.size());
         if (!body.empty()) {
-            out += L'\n';
-            out += body;
+            append(std::wstring(1, L'\n'), body.size());
+            append(body, 0);
             ok = true;
         }
     }

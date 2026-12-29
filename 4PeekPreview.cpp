@@ -29,14 +29,23 @@ static int     s_clsNext = 0;
 
 static BOOL ReadDefaultSz(HKEY root, const WCHAR* sub, WCHAR* out, size_t cch)
 {
+    if (!out || cch < 2 || cch > (MAXDWORD / sizeof(WCHAR))) return FALSE;
+    out[0] = 0;
     HKEY k = nullptr;
     if (RegOpenKeyExW(root, sub, 0, KEY_READ, &k) != ERROR_SUCCESS)
         return FALSE;
     DWORD type = 0, cb = (DWORD)(cch * sizeof(WCHAR));
     LONG er = RegQueryValueExW(k, nullptr, nullptr, &type, (LPBYTE)out, &cb);
     RegCloseKey(k);
-    if (er != ERROR_SUCCESS) return FALSE;
-    if (type != REG_SZ && type != REG_EXPAND_SZ) return FALSE;
+    if (er != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ) ||
+        cb < sizeof(WCHAR) || (cb % sizeof(WCHAR)) != 0 || cb > cch * sizeof(WCHAR)) {
+        out[0] = 0;
+        return FALSE;
+    }
+    /* Registry strings are not guaranteed to include the terminating NUL. */
+    size_t chars = cb / sizeof(WCHAR);
+    if (chars >= cch) chars = cch - 1;
+    out[chars] = 0;
     return out[0] != 0;
 }
 
@@ -44,7 +53,7 @@ static BOOL GetPreviewHandlerClsidUncached(const WCHAR* path, WCHAR* clsid, size
 {
     clsid[0] = 0;
     const WCHAR* ext = PathFindExtensionW(path);
-    if (!ext || ext[0] != L'.') return FALSE;
+    if (!ext || ext[0] != L'.' || wcslen(ext) >= 240) return FALSE;
 
     /* 1) Official API — most reliable on Win10/11 */
     DWORD n = (DWORD)cch;
@@ -93,10 +102,14 @@ static BOOL GetPreviewHandlerClsidUncached(const WCHAR* path, WCHAR* clsid, size
 
 BOOL GetPreviewHandlerClsid(const WCHAR* path, WCHAR* clsid, size_t cch)
 {
+    if (!path || !clsid || cch < 2) return FALSE;
     const WCHAR* ext = PathFindExtensionW(path);
     if (!ext || ext[0] != L'.') return FALSE;
+    const size_t extLen = wcslen(ext);
+    /* Do not cache truncated extensions: two long suffixes must not alias. */
+    if (extLen >= 24) return GetPreviewHandlerClsidUncached(path, clsid, cch);
     WCHAR low[24] = {}; /* folded: .PDF and .pdf share one entry */
-    for (int i = 0; i < 23 && ext[i]; ++i) low[i] = FoldCh(ext[i]);
+    for (size_t i = 0; i < extLen; ++i) low[i] = FoldCh(ext[i]);
 
     AcquireSRWLockShared(&s_clsLock);
     for (auto& c : s_clsCache) {
@@ -114,6 +127,7 @@ BOOL GetPreviewHandlerClsid(const WCHAR* path, WCHAR* clsid, size_t cch)
     auto& slot = s_clsCache[s_clsNext++ % 16];
     wcscpy_s(slot.ext, low);
     slot.ok = ok;
+    slot.clsid[0] = 0;
     if (ok) wcsncpy_s(slot.clsid, clsid, _TRUNCATE);
     ReleaseSRWLockExclusive(&s_clsLock);
     return ok;
@@ -136,41 +150,44 @@ BOOL HasPreviewHandler(const WCHAR* path)
 
 struct WarmJob {
     CLSID clsid;
+    LONG gen;
 };
 
 static volatile LONG g_warmBusy = 0;
+static volatile LONG g_warmGen = 0;
 static CLSID g_warmClsid = {};      /* UI thread only (PreviewWarm) */
 static BOOL  g_warmClsidOk = FALSE; /* UI thread only (PreviewWarm) */
 
 static DWORD WINAPI WarmWorker(LPVOID param)
 {
     WarmJob* j = (WarmJob*)param;
+    const LONG gen = j->gen;
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
-    /* LOCAL_SERVER only: success proves the object lives in a surrogate, so
-       its proxies die with this thread and nothing is shared with the host
-       thread. In-proc DLLs start in microseconds and need no warm-up. */
+    /* LOCAL_SERVER only: success proves the object lives in a surrogate. We
+       instantiate and release it to trigger startup, but deliberately do NOT
+       leave LockServer(TRUE) behind: that is an external prevhost.exe lock
+       with no reliable process-exit callback to balance it. */
+    BOOL warmed = FALSE;
     IClassFactory* cf = nullptr;
-    if (SUCCEEDED(CoGetClassObject(j->clsid, CLSCTX_LOCAL_SERVER, nullptr,
+    if (SUCCEEDED(co) &&
+        SUCCEEDED(CoGetClassObject(j->clsid, CLSCTX_LOCAL_SERVER, nullptr,
                                    IID_IClassFactory, (void**)&cf)) && cf) {
-        /* Server-side lock: keeps prevhost.exe alive even though this thread
-           and its proxies go away (same policy as FactoryFor on the host side). */
-        cf->LockServer(TRUE);
-        /* CreateInstance loads the handler DLL into the surrogate — that is
-           the whole point. NO Initialize here: it parses the document, and
-           the real instance would parse the SAME document again (large
-           PDF/Office files paid the full parse twice). DoPreview stays the
-           only pass over the file. */
+        /* CreateInstance loads the handler DLL into the surrogate. NO
+           Initialize here: it parses the document, and the real instance
+           would parse the same document again. */
         IPreviewHandler* ph = nullptr;
-        if (SUCCEEDED(cf->CreateInstance(nullptr, IID_IPreviewHandler, (void**)&ph)) && ph)
+        if (SUCCEEDED(cf->CreateInstance(nullptr, IID_IPreviewHandler, (void**)&ph)) && ph) {
+            warmed = TRUE;
             ph->Release();
-        cf->Release(); /* the server-side lock stays — surrogate stays warm */
+        }
+        cf->Release();
     }
 
     HeapFree(GetProcessHeap(), 0, j);
     InterlockedExchange(&g_warmBusy, 0);
     HWND viewer = g_hwndViewer;
-    if (viewer) PostMessageW(viewer, WM_WARM_READY, 0, 0);
+    if (viewer) PostMessageW(viewer, WM_WARM_READY, (WPARAM)warmed, (LPARAM)gen);
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;
 }
@@ -182,21 +199,30 @@ void PreviewWarm(const WCHAR* path)
     if (!GetPreviewHandlerClsid(path, clsidStr, _countof(clsidStr))) return;
     CLSID clsid;
     if (FAILED(CLSIDFromString(clsidStr, &clsid))) return;
-    /* the surrogate is kept alive once warmed (server-side factory lock):
-       one warm-up per handler type is enough for the whole session */
+    /* One successful activation per handler type is enough for the session.
+       Do not hold an unbalanced out-of-process server lock to keep it alive. */
     if (g_warmClsidOk && IsEqualCLSID(g_warmClsid, clsid)) return;
     if (InterlockedCompareExchange(&g_warmBusy, 1, 0) != 0)
         return; /* one warm-up running: the next navigation retries */
-    g_warmClsid = clsid;
-    g_warmClsidOk = TRUE;
-
     WarmJob* j = (WarmJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(WarmJob));
     if (!j) { InterlockedExchange(&g_warmBusy, 0); return; }
     j->clsid = clsid;
+    j->gen = InterlockedIncrement(&g_warmGen);
     if (!QueueUserWorkItem(WarmWorker, j, WT_EXECUTEDEFAULT)) {
         HeapFree(GetProcessHeap(), 0, j);
         InterlockedExchange(&g_warmBusy, 0); /* never run it here — UI thread */
+        return;
     }
+    /* Completion is reported to the UI thread. A failed surrogate activation
+       must remain retryable; merely queueing this work is not success. */
+    g_warmClsid = clsid;
+    g_warmClsidOk = FALSE;
+}
+
+void PreviewWarmComplete(BOOL success, LONG gen)
+{
+    if (gen != InterlockedCompareExchange(&g_warmGen, 0, 0)) return;
+    g_warmClsidOk = success ? TRUE : FALSE;
 }
 
 BOOL PreviewWarmPending()
@@ -225,10 +251,16 @@ static HWND             g_host    = nullptr;   /* host thread only */
 static HANDLE           g_hstThread = nullptr; /* UI thread only */
 static DWORD            g_hstTid  = 0;         /* UI thread only */
 static volatile LONG    g_hstState = HST_IDLE; /* both sides, LONG-sized writes */
+static volatile LONG    g_hstCoInit = E_PENDING; /* written by STA before ready event */
 
 #define PVM_OPEN   (WM_APP + 20)
 #define PVM_RESIZE (WM_APP + 21)
 #define PVM_CLOSE  (WM_APP + 22)
+#define PVM_SHOW   (WM_APP + 23)
+#define PVM_ZOOM   (WM_APP + 24)
+
+static void HstSetState(LONG state) { InterlockedExchange(&g_hstState, state); }
+static LONG HstGetState() { return InterlockedCompareExchange(&g_hstState, 0, 0); }
 
 static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -242,15 +274,16 @@ static LRESULT CALLBACK HostProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
 static HWND CreateHost(HWND parent, const RECT* pr)
 {
-    static BOOL reg = FALSE;
-    if (!reg) {
+    static BOOL registered = FALSE;
+    if (!registered) {
         WNDCLASSEXW wc = { sizeof(wc) };
         wc.lpfnWndProc   = HostProc;
         wc.hInstance     = g_hInst;
         wc.lpszClassName = L"4PeekPreviewHost";
         wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
-        RegisterClassExW(&wc);
-        reg = TRUE;
+        registered = RegisterClassExW(&wc) != 0 ||
+            GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+        if (!registered) return nullptr;
     }
     /* No WS_VISIBLE: shown only after DoPreview() succeeded, so a blank or
        half-rendered handler never covers the placeholder thumbnail. */
@@ -264,28 +297,53 @@ static HWND CreateHost(HWND parent, const RECT* pr)
 
 /* Holding the class factory keeps the surrogate (prevhost.exe) and its loaded
    libraries alive, so only the first preview of a type pays the start-up.
-   Used exclusively by the host thread — no locking needed. */
+   The cache belongs to the host STA and is drained before CoUninitialize. */
+struct PreviewFactoryEntry { CLSID id = {}; IClassFactory* cf = nullptr; };
+static PreviewFactoryEntry s_factoryCache[4];
+static unsigned s_factoryNext = 0;
+
 static IClassFactory* FactoryFor(REFCLSID clsid, BOOL drop = FALSE)
 {
-    static struct { CLSID id; IClassFactory* cf; } cache[4];
-    static int next = 0;
-    for (auto& c : cache)
-        if (c.cf && IsEqualCLSID(c.id, clsid)) {
-            if (!drop) return c.cf;
-            c.cf->Release(); /* the surrogate died: forget the dead proxy */
-            c.cf = nullptr;
-            return nullptr;
-        }
-    if (drop) return nullptr;
-    IClassFactory* cf = nullptr;
-    if (FAILED(CoGetClassObject(clsid, CLSCTX_LOCAL_SERVER, nullptr, IID_IClassFactory, (void**)&cf)) || !cf)
+    for (auto& c : s_factoryCache) {
+        if (!c.cf || !IsEqualCLSID(c.id, clsid)) continue;
+        if (!drop) return c.cf;
+        /* The surrogate may already have exited; Release is still required,
+           while LockServer(FALSE) is only a best-effort balancing call. */
+        c.cf->LockServer(FALSE);
+        c.cf->Release();
+        c.cf = nullptr;
         return nullptr;
-    cf->LockServer(TRUE); /* a bare reference does not keep the process alive */
-    auto& slot = cache[next++ % 4];
-    if (slot.cf) { slot.cf->LockServer(FALSE); slot.cf->Release(); }
+    }
+    if (drop) return nullptr;
+
+    IClassFactory* cf = nullptr;
+    if (FAILED(CoGetClassObject(clsid, CLSCTX_LOCAL_SERVER, nullptr,
+                                IID_IClassFactory, (void**)&cf)) || !cf)
+        return nullptr;
+    if (FAILED(cf->LockServer(TRUE))) {
+        cf->Release();
+        return nullptr;
+    }
+    PreviewFactoryEntry& slot = s_factoryCache[s_factoryNext++ % _countof(s_factoryCache)];
+    if (slot.cf) {
+        slot.cf->LockServer(FALSE);
+        slot.cf->Release();
+    }
     slot.id = clsid;
     slot.cf = cf;
     return cf;
+}
+
+static void FactoryCacheClear()
+{
+    for (auto& entry : s_factoryCache) {
+        if (!entry.cf) continue;
+        entry.cf->LockServer(FALSE);
+        entry.cf->Release();
+        entry.cf = nullptr;
+        entry.id = CLSID{};
+    }
+    s_factoryNext = 0;
 }
 
 static BOOL InitHandler(IPreviewHandler* ph, const WCHAR* path)
@@ -352,7 +410,7 @@ static void HstTearDown()
 static void HstClose()
 {
     HstTearDown();
-    g_hstState = HST_IDLE;
+    HstSetState(HST_IDLE);
 }
 
 static void HstResize(int w, int h)
@@ -367,7 +425,7 @@ static void HstOpen(OpenJob* j)
 {
     HWND viewer = g_hwndViewer;
     HstTearDown(); /* replaces any running handler (serialized on this thread) */
-    g_hstState = HST_STARTING;
+    HstSetState(HST_STARTING);
     for (;;) { /* break = fail */
         WCHAR clsidStr[64];
         if (!GetPreviewHandlerClsid(j->path, clsidStr, _countof(clsidStr)))
@@ -410,10 +468,9 @@ static void HstOpen(OpenJob* j)
         }
 
         RECT site = { 0, 0, area.right - area.left, area.bottom - area.top };
-        ph->SetWindow(g_host, &site);
-        ph->SetRect(&site);
-
-        hr = ph->DoPreview();
+        hr = ph->SetWindow(g_host, &site);
+        if (SUCCEEDED(hr)) hr = ph->SetRect(&site);
+        if (SUCCEEDED(hr)) hr = ph->DoPreview();
         if (FAILED(hr)) {
             ph->Unload();
             ph->Release();
@@ -424,12 +481,13 @@ static void HstOpen(OpenJob* j)
         /* NOT shown here: the viewer calls PreviewShow() when it accepts this
            READY — a handler that finished while another file is current is
            never visible, so old content cannot flash over the placeholder. */
-        g_hstState = HST_READY;
+        HstSetState(HST_READY);
         if (viewer) PostMessageW(viewer, WM_HANDLER_READY, (WPARAM)j->gen, 0);
         HeapFree(GetProcessHeap(), 0, j);
         return;
     }
-    g_hstState = HST_FAILED;
+    HstTearDown(); /* failures must not leave a hidden child host window */
+    HstSetState(HST_FAILED);
     if (viewer) PostMessageW(viewer, WM_HANDLER_FAILED, (WPARAM)j->gen, 0);
     HeapFree(GetProcessHeap(), 0, j);
 }
@@ -438,9 +496,14 @@ static DWORD WINAPI HstThread(LPVOID param)
 {
     HANDLE ready = (HANDLE)param;
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    InterlockedExchange(&g_hstCoInit, (LONG)co);
     MSG msg;
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); /* create the queue */
     SetEvent(ready);
+    if (FAILED(co)) {
+        HstSetState(HST_FAILED);
+        return 1;
+    }
 
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (msg.hwnd) { DispatchMessageW(&msg); continue; }
@@ -448,25 +511,70 @@ static DWORD WINAPI HstThread(LPVOID param)
         case PVM_OPEN:   HstOpen((OpenJob*)msg.lParam); break;
         case PVM_RESIZE: HstResize((int)msg.wParam, (int)msg.lParam); break;
         case PVM_CLOSE:  HstClose(); break;
+        case PVM_SHOW:
+            if (g_host && IsWindow(g_host)) ShowWindow(g_host, SW_SHOWNOACTIVATE);
+            break;
+        case PVM_ZOOM: {
+            if (!g_host || !g_handler) break;
+            RECT r;
+            if (!GetWindowRect(g_host, &r)) break;
+            const POINT center = { (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
+            HWND target = g_host;
+            for (;;) {
+                POINT client = center;
+                if (!ScreenToClient(target, &client)) break;
+                HWND child = ChildWindowFromPointEx(target, client, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
+                if (!child || child == target) break;
+                target = child;
+            }
+            PostMessageW(target, WM_MOUSEWHEEL,
+                MAKEWPARAM(MK_CONTROL, msg.wParam ? WHEEL_DELTA : (WORD)-WHEEL_DELTA),
+                MAKELPARAM(center.x, center.y));
+            break;
+        }
         }
     }
 
     HstClose();
+    FactoryCacheClear(); /* release COM proxies and LockServer refs on their STA */
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;
 }
 
 static BOOL HstEnsureThread() /* UI thread */
 {
-    if (g_hstThread && WaitForSingleObject(g_hstThread, 0) != WAIT_OBJECT_0)
-        return TRUE;
+    if (g_hstThread) {
+        const DWORD state = WaitForSingleObject(g_hstThread, 0);
+        if (state == WAIT_TIMEOUT) return TRUE;
+        /* A host thread that exited unexpectedly must not leak its handle. */
+        CloseHandle(g_hstThread);
+        g_hstThread = nullptr;
+        g_hstTid = 0;
+    }
     HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!ready) return FALSE;
+    InterlockedExchange(&g_hstCoInit, E_PENDING);
     HANDLE t = CreateThread(nullptr, 0, HstThread, ready, 0, &g_hstTid);
     if (!t) { CloseHandle(ready); return FALSE; }
-    g_hstThread = t;
-    WaitForSingleObject(ready, 3000);
+    /* The worker creates its message queue and signals before it can process
+       commands. Waiting for that signal prevents a lost first PostThreadMessage. */
+    const DWORD wr = WaitForSingleObject(ready, INFINITE);
     CloseHandle(ready);
+    if (wr != WAIT_OBJECT_0) {
+        PostThreadMessageW(g_hstTid, WM_QUIT, 0, 0);
+        WaitForSingleObject(t, 2000);
+        CloseHandle(t);
+        g_hstTid = 0;
+        return FALSE;
+    }
+    const HRESULT initHr = (HRESULT)InterlockedCompareExchange(&g_hstCoInit, 0, 0);
+    if (FAILED(initHr)) {
+        WaitForSingleObject(t, INFINITE); /* the thread exits immediately on COM failure */
+        CloseHandle(t);
+        g_hstTid = 0;
+        return FALSE;
+    }
+    g_hstThread = t;
     return TRUE;
 }
 
@@ -478,35 +586,48 @@ static BOOL HstEnsureThread() /* UI thread */
 void PreviewStart(HWND parent, const WCHAR* path, const RECT* clientAboveBar, LONG tag)
 {
     if (!parent || !path || !path[0] || !clientAboveBar) return;
-    if (g_hstState == HST_STARTING || g_hstState == HST_READY) return;
+    /* Recover if the STA host died while its state mirror still said READY. */
+    if (g_hstThread && WaitForSingleObject(g_hstThread, 0) == WAIT_OBJECT_0) {
+        CloseHandle(g_hstThread);
+        g_hstThread = nullptr;
+        g_hstTid = 0;
+        HstSetState(HST_IDLE);
+    }
+    if (HstGetState() == HST_STARTING || HstGetState() == HST_READY) return;
     if (!HstEnsureThread()) {
-        g_hstState = HST_FAILED;
+        HstSetState(HST_FAILED);
         PostMessageW(parent, WM_HANDLER_FAILED, (WPARAM)tag, 0);
         return;
     }
     OpenJob* j = (OpenJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(OpenJob));
     if (!j) {
-        g_hstState = HST_FAILED;
+        HstSetState(HST_FAILED);
         PostMessageW(parent, WM_HANDLER_FAILED, (WPARAM)tag, 0);
         return;
     }
     j->parent = parent;
     j->gen = tag;
     j->area = *clientAboveBar;
-    wcsncpy_s(j->path, path, _TRUNCATE);
-    g_hstState = HST_STARTING;
+    if (wcslen(path) >= _countof(j->path)) {
+        HeapFree(GetProcessHeap(), 0, j);
+        HstSetState(HST_FAILED);
+        PostMessageW(parent, WM_HANDLER_FAILED, (WPARAM)tag, 0);
+        return;
+    }
+    wcscpy_s(j->path, path);
+    HstSetState(HST_STARTING);
     if (!PostThreadMessageW(g_hstTid, PVM_OPEN, 0, (LPARAM)j)) {
         HeapFree(GetProcessHeap(), 0, j);
-        g_hstState = HST_FAILED;
+        HstSetState(HST_FAILED);
         PostMessageW(parent, WM_HANDLER_FAILED, (WPARAM)tag, 0);
     }
 }
 
 void PreviewStop()
 {
-    if (g_hstState == HST_IDLE) return;
-    g_hstState = HST_IDLE;
-    PostThreadMessageW(g_hstTid, PVM_CLOSE, 0, 0);
+    if (HstGetState() == HST_IDLE) return;
+    HstSetState(HST_IDLE);
+    if (g_hstThread && g_hstTid) PostThreadMessageW(g_hstTid, PVM_CLOSE, 0, 0);
 }
 
 void PreviewShutdown()
@@ -527,42 +648,31 @@ void PreviewResize(const RECT* clientAboveBar)
     int h = clientAboveBar->bottom - clientAboveBar->top;
     if (w < 1 || h < 1) return;
     /* FIFO behind any in-flight OPEN: applied right after it completes */
-    PostThreadMessageW(g_hstTid, PVM_RESIZE, (WPARAM)w, (LPARAM)h);
+    if (g_hstThread && g_hstTid && HstGetState() != HST_IDLE)
+        PostThreadMessageW(g_hstTid, PVM_RESIZE, (WPARAM)w, (LPARAM)h);
 }
 
 /* IPreviewHandler has no zoom method: send what the mouse would send. */
 void PreviewZoom(int dir)
 {
-    if (!g_host) return;
-    RECT r;
-    GetWindowRect(g_host, &r);
-    const POINT c = { (r.left + r.right) / 2, (r.top + r.bottom) / 2 };
-    HWND target = g_host;
-    for (;;) { /* deepest window under the centre (other process) */
-        POINT p = c;
-        ScreenToClient(target, &p);
-        HWND child = ChildWindowFromPointEx(target, p, CWP_SKIPINVISIBLE | CWP_SKIPDISABLED);
-        if (!child || child == target) break;
-        target = child;
-    }
-    PostMessageW(target, WM_MOUSEWHEEL, MAKEWPARAM(MK_CONTROL, dir > 0 ? WHEEL_DELTA : -WHEEL_DELTA),
-                 MAKELPARAM(c.x, c.y));
+    if (g_hstThread && g_hstTid && HstGetState() == HST_READY)
+        PostThreadMessageW(g_hstTid, PVM_ZOOM, (WPARAM)(dir > 0), 0);
 }
 
 BOOL PreviewActive()
 {
-    return g_hstState == HST_READY;
+    return HstGetState() == HST_READY;
 }
 
 BOOL PreviewStarting()
 {
-    return g_hstState == HST_STARTING;
+    return HstGetState() == HST_STARTING;
 }
 
 /* Show the rendered host window (viewer, on WM_HANDLER_READY). Safe across
    threads: the window lives on the host thread, ShowWindow just flips visibility. */
 void PreviewShow()
 {
-    if (g_host && IsWindow(g_host))
-        ShowWindow(g_host, SW_SHOWNOACTIVATE);
+    if (g_hstThread && g_hstTid && HstGetState() == HST_READY)
+        PostThreadMessageW(g_hstTid, PVM_SHOW, 0, 0);
 }

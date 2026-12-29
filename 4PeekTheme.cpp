@@ -35,6 +35,9 @@ COLORREF ThemeCodeKw()  { return g_dark ? RGB(86,156,214)  : RGB(0,0,255); }
 COLORREF ThemeCodeStr() { return g_dark ? RGB(206,145,120) : RGB(163,21,21); }
 COLORREF ThemeCodeCmt() { return g_dark ? RGB(106,153,85)  : RGB(0,128,0); }
 COLORREF ThemeCodeNum() { return g_dark ? RGB(181,206,168) : RGB(9,134,88); }
+COLORREF ThemeCodePre() { return g_dark ? RGB(197,134,192) : RGB(128,0,128); }
+COLORREF ThemeCodeAdd() { return g_dark ? RGB(118,190,130) : RGB(0,128,64); }
+COLORREF ThemeCodeDel() { return g_dark ? RGB(231,112,112) : RGB(190,35,35); }
 COLORREF ThemeFindBg()  { return g_dark ? RGB(128,116,26)  : RGB(255,238,88); }
 COLORREF ThemeFindCur() { return g_dark ? RGB(190,110,40)  : RGB(255,150,60); }
 COLORREF ThemeFindBar() { return g_dark ? RGB(45,45,45)    : RGB(245,245,245); }

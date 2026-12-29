@@ -1,7 +1,7 @@
 # 4Peek — CI: three Windows targets (x86 / x64 / ARM64), all Profile-Guided.
-# Flow per target: Release + /LTCG:PGInstrument → run the app with --pgo-train
+# Flow per target: Release + /GENPROFILE → --pgo-train → /USEPROFILE.
 # (exercises text decode/layout/tokenize, image decode/scale/rotate, shell
-# thumbnails, folder enumeration, metadata) → relink with /LTCG:PGOptimize.
+# thumbnails, folder enumeration, metadata) → relink with /LTCG + /USEPROFILE.
 name: build
 
 on:
@@ -19,14 +19,17 @@ jobs:
         include:
           - platform: Win32
             exe: 4Peek32.exe
+            asset: x86
             outdir: Release
             runner: windows-latest
           - platform: x64
             exe: 4Peek64.exe
+            asset: x64
             outdir: x64\Release
             runner: windows-latest
           - platform: ARM64
             exe: 4PeekA64.exe
+            asset: ARM64
             outdir: ARM64\Release
             runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
@@ -41,40 +44,86 @@ jobs:
       - name: Sanity-check sources
         shell: pwsh
         run: |
-          $need = @('4Peek.cpp','4PeekHook.cpp','4PeekViewer.cpp','4PeekFormats.cpp',
+          $need = @('4Peek.cpp','4PeekHook.cpp','4PeekViewer.cpp','4PeekFormats.cpp','4PeekUpdate.cpp',
                     '4PeekCode.cpp','4PeekOoxml.cpp','4PeekPdf.cpp','4PeekHover.cpp','4PeekPreview.cpp','4PeekTheme.cpp',
-                    '4Peek.h','4Peek.vcxproj','.github/workflows/build.yml')
+                    '4Peek.h','4PeekUpdate.h','4Peek.vcxproj','.github/workflows/build.yml')
           foreach ($f in $need) {
             if (-not (Test-Path $f)) { throw "missing source: $f" }
           }
           Write-Host "sources OK (C++23)"
 
+      - name: Prepare the PGO profile directory
+        shell: pwsh
+        run: |
+          $outDir = [IO.Path]::GetFullPath('${{ matrix.outdir }}')
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          # Never let a stale profile from a previous build satisfy this run.
+          Get-ChildItem -LiteralPath $outDir -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Extension -in @('.pgd', '.pgc') } |
+            Remove-Item -Force
+
       - name: Build ${{ matrix.platform }} (Release, PGO instrument)
         shell: pwsh
         run: |
           $plat = '${{ matrix.platform }}'
+          $outDir = [IO.Path]::GetFullPath('${{ matrix.outdir }}')
+          $pgd = Join-Path $outDir '4Peek.pgd'
           msbuild 4Peek.sln /m /p:Configuration=Release "/p:Platform=$plat" /t:Rebuild `
-                 "/p:LinkTimeCodeGeneration=PGInstrument"
+                 "/p:LinkTimeCodeGeneration=UseLinkTimeCodeGeneration" "/p:PGOMode=Instrument" "/p:PGDFile=$pgd"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Train with --pgo-train (writes the .pgd next to the exe)
+      - name: Train with --pgo-train (write profiles beside the PGD)
         shell: pwsh
         run: |
-          $exe = Join-Path '${{ matrix.outdir }}' '4Peek.exe'
-          if (-not (Test-Path $exe)) { throw "instrumented exe missing: $exe" }
-          $p = Start-Process -FilePath $exe -ArgumentList '--pgo-train' -PassThru -Wait
-          if ($p.ExitCode -ne 0) { throw "pgo training exited $($p.ExitCode)" }
-          $pgd = Join-Path '${{ matrix.outdir }}' '4Peek.pgd'
-          if (-not (Test-Path $pgd)) { throw "PGD missing: $pgd" }
-          Get-Item $pgd | Format-List Name, Length
+          $outDir = (Resolve-Path -LiteralPath '${{ matrix.outdir }}').Path
+          $exe = Join-Path $outDir '4Peek.exe'
+          $pgd = Join-Path $outDir '4Peek.pgd'
+          if (-not (Test-Path -LiteralPath $exe)) { throw "Instrumented exe missing: $exe" }
+          # The compiler's profile data is emitted relative to the process working
+          # directory. Keeping it beside the explicit PGD makes /USEPROFILE deterministic.
+          $p = Start-Process -FilePath $exe -ArgumentList '--pgo-train' `
+                             -WorkingDirectory $outDir -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "PGO training exited $($p.ExitCode)" }
+
+          # PGD= pins the expected path. Keep a defensive recovery for toolset
+          # versions that still emit the PGD in the linker/current directory.
+          if (-not (Test-Path -LiteralPath $pgd)) {
+            $candidate = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter '4Peek.pgd' `
+                         -File -Recurse -ErrorAction SilentlyContinue |
+                         Select-Object -First 1
+            if ($candidate) { Copy-Item -LiteralPath $candidate.FullName -Destination $pgd -Force }
+          }
+          if (-not (Test-Path -LiteralPath $pgd) -or (Get-Item -LiteralPath $pgd).Length -eq 0) {
+            throw "PGD missing or empty: $pgd. The instrumented linker did not create its profile database."
+          }
+
+          $pgcs = @(Get-ChildItem -LiteralPath $outDir -Filter '4Peek*.pgc' -File -ErrorAction SilentlyContinue)
+          if ($pgcs.Count -eq 0) {
+            # Some toolset/runtime combinations put the per-process PGC in the
+            # current workspace. Bring it beside the PGD; LTCG merges profiles there.
+            $found = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter '4Peek*.pgc' `
+                     -File -Recurse -ErrorAction SilentlyContinue |
+                     Where-Object { $_.DirectoryName -ne $outDir } 
+            foreach ($f in $found) { Copy-Item -LiteralPath $f.FullName -Destination $outDir -Force }
+            $pgcs = @(Get-ChildItem -LiteralPath $outDir -Filter '4Peek*.pgc' -File -ErrorAction SilentlyContinue)
+          }
+          $pgcs = @($pgcs | Where-Object { $_.Length -gt 0 })
+          if ($pgcs.Count -eq 0) { throw "PGC profile missing or empty in $outDir; the training run produced no profile data." }
+          Write-Host "PGD: $pgd"
+          Get-Item -LiteralPath $pgd | Format-List Name, Length, FullName
+          Write-Host "PGC profiles: $($pgcs.Count)"
+          $pgcs | Format-Table Name, Length
 
       - name: Relink ${{ matrix.platform }} (Release, PGO optimize)
         shell: pwsh
         run: |
           $plat = '${{ matrix.platform }}'
-          # incremental: objects survive, the linker re-runs LTCG with the PGD
+          $outDir = [IO.Path]::GetFullPath('${{ matrix.outdir }}')
+          $pgd = Join-Path $outDir '4Peek.pgd'
+          if (-not (Test-Path -LiteralPath $pgd)) { throw "Cannot optimize without PGD: $pgd" }
+          # /USEPROFILE merges matching PGC training runs located beside this PGD.
           msbuild 4Peek.sln /m /p:Configuration=Release "/p:Platform=$plat" /t:Build `
-                 "/p:LinkTimeCodeGeneration=PGOptimize"
+                 "/p:LinkTimeCodeGeneration=UseLinkTimeCodeGeneration" "/p:PGOMode=Optimize" "/p:PGDFile=$pgd"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage the executable
@@ -88,7 +137,7 @@ jobs:
         id: pack
         shell: pwsh
         run: |
-          $name = '4Peek-${{ matrix.platform }}.zip'
+          $name = '4Peek-${{ matrix.asset }}.zip'
           $files = @('${{ matrix.exe }}', '4Peek.ini', 'README.md', 'LICENSE') + (Get-ChildItem '4Peek-*.ini' -ErrorAction SilentlyContinue | ForEach-Object Name)
           7z a -tzip -mx=9 -mfb=258 -mm=Deflate $name @files
           if ($LASTEXITCODE -ne 0) { throw "7z failed" }

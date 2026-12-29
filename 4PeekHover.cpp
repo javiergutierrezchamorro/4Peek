@@ -1,4 +1,4 @@
-/*
+﻿/*
  * 4PeekHover.cpp — Explorer hover cards (kyosora/HoverPeek style)
  *
  * Hover a file in Explorer: after ~250 ms of stillness (100 ms poll, 8 px
@@ -43,6 +43,7 @@ static WCHAR  g_hvPath[LONG_PATH] = {};
 static WCHAR  g_hvLine1[192], g_hvLine2[192]; /* type + size, date: read once, not per paint */
 static Gdiplus::Bitmap* g_hvBmp = nullptr;
 static volatile LONG g_hvGen = 0;
+static inline LONG HvGeneration() { return InterlockedCompareExchange(&g_hvGen, 0, 0); }
 static int    g_hvTicks = 0;
 
 static HANDLE  g_hvThread = nullptr;
@@ -68,9 +69,10 @@ static void HvPublish(const WCHAR* path)
 static int HvDpi()
 {
     HDC dc = GetDC(nullptr);
-    int dpi = GetDeviceCaps(dc, LOGPIXELSY);
+    if (!dc) return 96;
+    const int dpi = GetDeviceCaps(dc, LOGPIXELSY);
     ReleaseDC(nullptr, dc);
-    return dpi ? dpi : 96;
+    return dpi > 0 ? dpi : 96;
 }
 
 /* Mirror of the viewer's FreeDib: deselect the bitmap before it can die. */
@@ -99,10 +101,11 @@ static void HvEnsureGdi()
         HvFreeGdi();
         g_hvDark = dark;
     }
-    if (g_hvDpi != HvDpi()) {
+    const int dpi = HvDpi();
+    if (g_hvDpi != dpi) {
         if (g_hvFontUi)  { DeleteObject(g_hvFontUi);  g_hvFontUi = nullptr; }
         if (g_hvFontDim) { DeleteObject(g_hvFontDim); g_hvFontDim = nullptr; }
-        g_hvDpi = HvDpi();
+        g_hvDpi = dpi;
     }
     if (!g_hvBrushBg)     g_hvBrushBg     = CreateSolidBrush(ThemeBg());
     if (!g_hvBrushBorder) g_hvBrushBorder = CreateSolidBrush(ThemeBorder());
@@ -185,6 +188,7 @@ static IFolderView2* HvViewOfWindow(HWND root)
 /* item `i` of the view, if its display name is `name`: full file system path */
 static BOOL HvMatchItem(IFolderView2* view, int i, const WCHAR* name, WCHAR* out, size_t cch)
 {
+    if (!view || !name || !out || cch == 0) return FALSE;
     IShellItem* psi = nullptr;
     if (FAILED(view->GetItem(i, IID_PPV_ARGS(&psi))) || !psi) return FALSE;
     BOOL ok = FALSE;
@@ -193,9 +197,8 @@ static BOOL HvMatchItem(IFolderView2* view, int i, const WCHAR* name, WCHAR* out
         if (!_wcsicmp(disp, name)) {
             PWSTR path = nullptr;
             if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                wcsncpy_s(out, cch, path, _TRUNCATE);
+                ok = wcsncpy_s(out, cch, path, _TRUNCATE) == 0;
                 CoTaskMemFree(path);
-                ok = TRUE;
             }
         }
         CoTaskMemFree(disp);
@@ -225,6 +228,8 @@ static BOOL HvResolve(HWND root, const WCHAR* name, int index, WCHAR* out, size_
 
 static BOOL HvItemAt(POINT pt, WCHAR* item, size_t icch, int* index)
 {
+    if (!item || icch == 0 || !index) return FALSE;
+    item[0] = 0;
     *index = -1;
     if (!g_hvUia && FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
                                             IID_IUIAutomation, (void**)&g_hvUia)))
@@ -241,10 +246,8 @@ static BOOL HvItemAt(POINT pt, WCHAR* item, size_t icch, int* index)
         el->get_CurrentControlType(&type);
         if (type == UIA_ListItemControlTypeId || type == UIA_DataItemControlTypeId) {
             BSTR name = nullptr;
-            if (SUCCEEDED(el->get_CurrentName(&name)) && name && name[0]) {
-                wcsncpy_s(item, icch, name, _TRUNCATE);
-                ok = TRUE;
-            }
+            if (SUCCEEDED(el->get_CurrentName(&name)) && name && name[0])
+                ok = wcsncpy_s(item, icch, name, _TRUNCATE) == 0;
             SysFreeString(name);
             BSTR aid = nullptr;
             if (SUCCEEDED(el->get_CurrentAutomationId(&aid)) && aid && aid[0] >= L'0' && aid[0] <= L'9')
@@ -279,7 +282,7 @@ static DWORD WINAPI HvWorker(LPVOID param)
     const LONG gen0 = r->gen;
     BOOL fresh = FALSE; /* cache miss: the fresh-thumbnail job is still pending */
 
-    if (gen0 == g_hvGen) {
+    if (SUCCEEDED(co) && gen0 == HvGeneration()) {
         if (r->stage == 0) {
             LoadShellThumbnail(r->path, &r->bmp, 320, TRUE, TRUE);
             if (r->bmp && !(r->bmp->GetWidth() < 256 && r->bmp->GetHeight() < 256)) {
@@ -294,27 +297,30 @@ static DWORD WINAPI HvWorker(LPVOID param)
         }
     }
 
+    /* Keep a private path copy: a successful PostMessage transfers r to the
+       UI thread, while a failed/no-result path frees it. Never touch r after
+       either ownership transfer. */
+    WCHAR nextPath[LONG_PATH] = {};
+    if (fresh) wcsncpy_s(nextPath, r->path, _TRUNCATE);
     HWND card = g_hvCard;
+    BOOL transferred = FALSE;
     if (card && r->bmp)
-        PostMessageW(card, WM_HOVER_READY, 0, (LPARAM)r);
-    else {
+        transferred = PostMessageW(card, WM_HOVER_READY, 0, (LPARAM)r);
+    if (!transferred) {
         delete r->bmp;
         HeapFree(GetProcessHeap(), 0, r);
     }
 
-    /* the slow fresh-thumbnail build goes out as its own job: the fast
-       result above is already posted and paints first (same split the
-       viewer uses). Skipped when the item changed or the card went away
-       while stage 0 ran. */
-    if (fresh && gen0 == g_hvGen) {
+    /* The slower provider-backed thumbnail is independent of the first paint. */
+    if (fresh && nextPath[0] && gen0 == HvGeneration()) {
         HoverResult* u = (HoverResult*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                                                  sizeof(HoverResult));
         if (u) {
             u->gen = gen0;
             u->stage = 1;
-            wcsncpy_s(u->path, r->path, _TRUNCATE);
+            wcscpy_s(u->path, nextPath);
             if (!QueueUserWorkItem(HvWorker, u, WT_EXECUTEDEFAULT))
-                HvWorker(u); /* thread pool full: same worker, still off-thread */
+                HvWorker(u); /* still on a worker thread, never the UI thread */
         }
     }
 
@@ -329,6 +335,10 @@ static void HvPaint(HWND hwnd)
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hwnd, &ps);
     HvEnsureGdi();
+    if (!g_hvBrushBg || !g_hvBrushBorder || !g_hvFontUi || !g_hvFontDim) {
+        EndPaint(hwnd, &ps);
+        return;
+    }
     RECT rc; GetClientRect(hwnd, &rc);
     if (rc.right <= 0 || rc.bottom <= 0) { EndPaint(hwnd, &ps); return; }
 
@@ -338,9 +348,18 @@ static void HvPaint(HWND hwnd)
         HvFreeMem();
         g_hvMem = CreateCompatibleDC(hdc);
         if (g_hvMem) {
-            g_hvMemBmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-            g_hvMemOld = (HBITMAP)SelectObject(g_hvMem, g_hvMemBmp);
-            g_hvMemW = rc.right; g_hvMemH = rc.bottom;
+            HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+            if (bmp) {
+                HGDIOBJ old = SelectObject(g_hvMem, bmp);
+                if (old && old != HGDI_ERROR) {
+                    g_hvMemBmp = bmp;
+                    g_hvMemOld = (HBITMAP)old;
+                    g_hvMemW = rc.right;
+                    g_hvMemH = rc.bottom;
+                } else {
+                    DeleteObject(bmp);
+                }
+            }
         }
     }
     if (!g_hvMem || !g_hvMemBmp) { EndPaint(hwnd, &ps); return; } /* GDI exhausted */
@@ -416,7 +435,7 @@ static LRESULT CALLBACK HvProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_ERASEBKGND: return 1;
     case WM_HOVER_READY: {
         HoverResult* r = (HoverResult*)lp;
-        if (r->gen == g_hvGen && r->bmp) {
+        if (r->gen == HvGeneration() && r->bmp) {
             if (g_hvBmp) delete g_hvBmp;
             g_hvBmp = r->bmp;
             InvalidateRect(hwnd, nullptr, FALSE);
@@ -447,8 +466,8 @@ static void HvShow(int x, int y, const WCHAR* path)
         wc.hInstance     = g_hInst;
         wc.lpszClassName = HV_CLASS;
         wc.hCursor       = LoadCursor(nullptr, IDC_ARROW);
-        RegisterClassExW(&wc);
-        registered = TRUE;
+        registered = RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+        if (!registered) return;
     }
     if (!g_hvCard || !IsWindow(g_hvCard)) {
         g_hvCard = CreateWindowExW(
@@ -462,7 +481,7 @@ static void HvShow(int x, int y, const WCHAR* path)
     }
     if (!g_hvCard) return;
 
-    g_hvGen++;
+    InterlockedIncrement(&g_hvGen);
     if (g_hvBmp) { delete g_hvBmp; g_hvBmp = nullptr; }
     wcsncpy_s(g_hvPath, path, _TRUNCATE);
     WCHAR tyS[128] = L"?", szS[64] = L"?";
@@ -483,10 +502,12 @@ static void HvShow(int x, int y, const WCHAR* path)
 
     HoverResult* j = (HoverResult*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(HoverResult));
     if (!j) return;
-    j->gen = g_hvGen;
+    j->gen = HvGeneration();
     wcsncpy_s(j->path, path, _TRUNCATE);
-    if (!QueueUserWorkItem(HvWorker, j, WT_EXECUTEDEFAULT))
-        HvWorker(j);
+    if (!QueueUserWorkItem(HvWorker, j, WT_EXECUTEDEFAULT)) {
+        /* Keep the Explorer poll responsive under thread-pool pressure. */
+        HeapFree(GetProcessHeap(), 0, j);
+    }
 }
 
 /* ---------- hover thread ---------- */
@@ -501,7 +522,7 @@ static void HvHideNow()
     if (g_hvCard && IsWindowVisible(g_hvCard))
         ShowWindow(g_hvCard, SW_HIDE);
     if (g_hvBmp) { delete g_hvBmp; g_hvBmp = nullptr; }
-    g_hvGen++;
+    InterlockedIncrement(&g_hvGen);
 }
 
 /* The window under the cursor, not the foreground one: hovering an inactive
@@ -562,7 +583,7 @@ static void HvPoll()
 
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = { sizeof(mi) };
-    GetMonitorInfoW(mon, &mi);
+    if (!mon || !GetMonitorInfoW(mon, &mi)) return;
     HvEnsureGdi();
     int w = MulDiv(300, g_hvDpi, 96), h = MulDiv(246, g_hvDpi, 96);
     int x = pt.x + MulDiv(18, g_hvDpi, 96);
@@ -580,6 +601,7 @@ static DWORD WINAPI HvThread(LPVOID ready)
     MSG msg;
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); /* create the queue */
     SetEvent((HANDLE)ready);
+    if (FAILED(co)) return 1; /* COM is required by UIA and ShellWindows */
     const UINT_PTR timer = SetTimer(nullptr, 0, 100, nullptr);
     BOOL busy = FALSE; /* COM calls pump messages: never nest a poll */
 
@@ -614,9 +636,13 @@ void HoverDestroy()
 {
     if (!g_hvThread) return;
     PostThreadMessageW(g_hvTid, WM_QUIT, 0, 0);
-    WaitForSingleObject(g_hvThread, 2000);
-    CloseHandle(g_hvThread);
-    g_hvThread = nullptr;
+    if (WaitForSingleObject(g_hvThread, 3000) == WAIT_OBJECT_0) {
+        CloseHandle(g_hvThread);
+        g_hvThread = nullptr;
+        g_hvTid = 0;
+    }
+    /* On timeout keep the handle: HoverSetEnabled can reap it once the COM
+       call returns, instead of orphaning a live thread. */
 }
 
 /* Pure thread toggle — settings belong to the caller (Options dialog).
@@ -625,19 +651,37 @@ void HoverDestroy()
 void HoverSetEnabled(BOOL on)
 {
     if (!on) { HoverDestroy(); return; }
-    if (g_hvThread) return;
+    if (g_hvThread) {
+        if (WaitForSingleObject(g_hvThread, 0) == WAIT_TIMEOUT) return;
+        CloseHandle(g_hvThread);
+        g_hvThread = nullptr;
+        g_hvTid = 0;
+    }
     HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     if (!ready) return;
     g_hvThread = CreateThread(nullptr, 0, HvThread, ready, 0, &g_hvTid);
-    if (g_hvThread) WaitForSingleObject(ready, 3000);
-    CloseHandle(ready);
+    if (g_hvThread) {
+        WaitForSingleObject(ready, INFINITE);
+        CloseHandle(ready);
+        if (WaitForSingleObject(g_hvThread, 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_hvThread);
+            g_hvThread = nullptr;
+            g_hvTid = 0;
+        }
+    } else {
+        CloseHandle(ready);
+    }
 }
 
 BOOL HoverGetPath(WCHAR* out, size_t cch)
 {
+    if (!out || cch == 0) return FALSE;
     AcquireSRWLockShared(&g_hvLock);
-    const BOOL ok = g_hvShared[0] != 0;
-    if (ok) wcsncpy_s(out, cch, g_hvShared, _TRUNCATE);
+    BOOL ok = g_hvShared[0] != 0;
+    if (ok && wcsncpy_s(out, cch, g_hvShared, _TRUNCATE) != 0) {
+        out[0] = 0;
+        ok = FALSE;
+    }
     ReleaseSRWLockShared(&g_hvLock);
     return ok;
 }

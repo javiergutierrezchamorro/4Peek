@@ -254,43 +254,14 @@ static const WCHAR* const kKwSql[] = {
     L"where",L"with",L"year"
 };
 static const WCHAR* const kKwPython[] = {
-    L"and",
-    L"as",
-    L"assert",
-    L"async",
-    L"await",
-    L"break",
-    L"class",
-    L"continue",
-    L"def",
-    L"del",
-    L"elif",
-    L"else",
-    L"except",
-    L"False",
-    L"finally",
-    L"for",
-    L"from",
-    L"global",
-    L"if",
-    L"import",
-    L"in",
-    L"is",
-    L"lambda",
-    L"match",
-    L"None",
-    L"nonlocal",
-    L"not",
-    L"or",
-    L"pass",
-    L"raise",
-    L"return",
-    L"True",
-    L"try",
-    L"type",
-    L"while",
-    L"with",
-    L"yield"
+    L"False", L"None", L"True", L"and", L"as",
+    L"assert", L"async", L"await", L"break", L"class",
+    L"continue", L"def", L"del", L"elif", L"else",
+    L"except", L"finally", L"for", L"from", L"global",
+    L"if", L"import", L"in", L"is", L"lambda",
+    L"match", L"nonlocal", L"not", L"or", L"pass",
+    L"raise", L"return", L"try", L"type", L"while",
+    L"with", L"yield"
 };
 static const WCHAR* const kKwJs[] = {
     L"as",L"async",L"await",L"break",L"case",L"catch",L"class",L"const",L"continue",
@@ -317,98 +288,27 @@ static const WCHAR* const kKwGo[] = {
     L"package",L"range",L"return",L"select",L"struct",L"switch",L"true",L"type",L"var"
 };
 static const WCHAR* const kKwRust[] = {
-    L"as",
-    L"async",
-    L"await",
-    L"become",
-    L"box",
-    L"break",
-    L"const",
-    L"continue",
-    L"crate",
-    L"dyn",
-    L"else",
-    L"enum",
-    L"extern",
-    L"false",
-    L"final",
-    L"fn",
-    L"for",
-    L"gen",
-    L"if",
-    L"impl",
-    L"in",
-    L"let",
-    L"loop",
-    L"macro",
-    L"match",
-    L"mod",
-    L"move",
-    L"mut",
-    L"override",
-    L"priv",
-    L"pub",
-    L"raw",
-    L"ref",
-    L"return",
-    L"Self",
-    L"self",
-    L"static",
-    L"struct",
-    L"super",
-    L"trait",
-    L"true",
-    L"try",
-    L"type",
-    L"typeof",
-    L"union",
-    L"unsafe",
-    L"unsized",
-    L"use",
-    L"virtual",
-    L"where",
-    L"while",
-    L"yield"
+    L"Self", L"as", L"async", L"await", L"become",
+    L"box", L"break", L"const", L"continue", L"crate",
+    L"dyn", L"else", L"enum", L"extern", L"false",
+    L"final", L"fn", L"for", L"gen", L"if",
+    L"impl", L"in", L"let", L"loop", L"macro",
+    L"match", L"mod", L"move", L"mut", L"override",
+    L"priv", L"pub", L"raw", L"ref", L"return",
+    L"self", L"static", L"struct", L"super", L"trait",
+    L"true", L"try", L"type", L"typeof", L"union",
+    L"unsafe", L"unsized", L"use", L"virtual", L"where",
+    L"while", L"yield"
 };
 static const WCHAR* const kKwRuby[] = {
-    L"alias",
-    L"and",
-    L"BEGIN",
-    L"begin",
-    L"break",
-    L"case",
-    L"class",
-    L"def",
-    L"defined?",
-    L"do",
-    L"else",
-    L"elsif",
-    L"END",
-    L"end",
-    L"ensure",
-    L"false",
-    L"for",
-    L"if",
-    L"in",
-    L"module",
-    L"next",
-    L"nil",
-    L"not",
-    L"or",
-    L"redo",
-    L"rescue",
-    L"retry",
-    L"return",
-    L"self",
-    L"super",
-    L"then",
-    L"true",
-    L"undef",
-    L"unless",
-    L"until",
-    L"when",
-    L"while",
-    L"yield"
+    L"BEGIN", L"END", L"alias", L"and", L"begin",
+    L"break", L"case", L"class", L"def", L"defined?",
+    L"do", L"else", L"elsif", L"end", L"ensure",
+    L"false", L"for", L"if", L"in", L"module",
+    L"next", L"nil", L"not", L"or", L"redo",
+    L"rescue", L"retry", L"return", L"self", L"super",
+    L"then", L"true", L"undef", L"unless", L"until",
+    L"when", L"while", L"yield"
 };
 static const WCHAR* const kKwLog[] = {
     L"ALERT",
@@ -633,81 +533,21 @@ static const WCHAR* const kKwJson[] = {
     L"false",L"null",L"true"
 };
 static const WCHAR* const kKwSwift[] = {
-    L"actor",
-    L"Any",
-    L"as",
-    L"associatedtype",
-    L"async",
-    L"await",
-    L"break",
-    L"case",
-    L"catch",
-    L"class",
-    L"continue",
-    L"convenience",
-    L"default",
-    L"defer",
-    L"deinit",
-    L"didSet",
-    L"do",
-    L"else",
-    L"enum",
-    L"extension",
-    L"fallthrough",
-    L"false",
-    L"fileprivate",
-    L"final",
-    L"for",
-    L"func",
-    L"guard",
-    L"if",
-    L"import",
-    L"in",
-    L"infix",
-    L"init",
-    L"inout",
-    L"internal",
-    L"is",
-    L"lazy",
-    L"left",
-    L"let",
-    L"mutating",
-    L"nil",
-    L"none",
-    L"nonisolated",
-    L"open",
-    L"operator",
-    L"optional",
-    L"override",
-    L"postfix",
-    L"precedencegroup",
-    L"prefix",
-    L"private",
-    L"protocol",
-    L"public",
-    L"repeat",
-    L"required",
-    L"rethrows",
-    L"return",
-    L"right",
-    L"Self",
-    L"self",
-    L"some",
-    L"static",
-    L"struct",
-    L"subscript",
-    L"super",
-    L"switch",
-    L"throw",
-    L"throws",
-    L"true",
-    L"try",
-    L"typealias",
-    L"unowned",
-    L"var",
-    L"weak",
-    L"where",
-    L"while",
+    L"Any", L"Self", L"actor", L"as", L"associatedtype",
+    L"async", L"await", L"break", L"case", L"catch",
+    L"class", L"continue", L"convenience", L"default", L"defer",
+    L"deinit", L"didSet", L"do", L"else", L"enum",
+    L"extension", L"fallthrough", L"false", L"fileprivate", L"final",
+    L"for", L"func", L"guard", L"if", L"import",
+    L"in", L"infix", L"init", L"inout", L"internal",
+    L"is", L"lazy", L"left", L"let", L"mutating",
+    L"nil", L"none", L"nonisolated", L"open", L"operator",
+    L"optional", L"override", L"postfix", L"precedencegroup", L"prefix",
+    L"private", L"protocol", L"public", L"repeat", L"required",
+    L"rethrows", L"return", L"right", L"self", L"some",
+    L"static", L"struct", L"subscript", L"super", L"switch",
+    L"throw", L"throws", L"true", L"try", L"typealias",
+    L"unowned", L"var", L"weak", L"where", L"while",
     L"willSet"
 };
 static const WCHAR* const kKwKotlin[] = {
@@ -719,6 +559,33 @@ static const WCHAR* const kKwKotlin[] = {
     L"property",L"protected",L"public",L"receiver",L"reified",L"return",L"sealed",L"set",L"setparam",L"super",
     L"suspend",L"tailrec",L"this",L"throw",L"true",L"try",L"typealias",L"typeof",L"val",
     L"value",L"var",L"vararg",L"when",L"where",L"while"
+};
+
+/* Additional compact keyword sets for common data/configuration languages. */
+static const WCHAR* const kKwCss[] = {
+    L"align-content",L"align-items",L"align-self",L"animation",L"background",L"border",
+    L"bottom",L"box-shadow",L"box-sizing",L"color",L"content",L"cursor",L"display",
+    L"filter",L"flex",L"flex-basis",L"flex-direction",L"flex-grow",L"flex-shrink",
+    L"float",L"font",L"font-family",L"font-size",L"font-style",L"font-weight",
+    L"gap",L"grid",L"grid-area",L"grid-template-columns",L"height",L"justify-content",
+    L"left",L"letter-spacing",L"line-height",L"margin",L"max-height",L"max-width",
+    L"min-height",L"min-width",L"opacity",L"order",L"overflow",L"padding",L"position",
+    L"right",L"text-align",L"text-decoration",L"text-overflow",L"top",L"transform",
+    L"transition",L"vertical-align",L"visibility",L"white-space",L"width",L"z-index"
+};
+static const WCHAR* const kKwYaml[] = {
+    L"false",L"no",L"null",L"off",L"on",L"true",L"yes"
+};
+static const WCHAR* const kKwLua[] = {
+    L"and",L"break",L"do",L"else",L"elseif",L"end",L"false",L"for",L"function",
+    L"goto",L"if",L"in",L"local",L"nil",L"not",L"or",L"repeat",L"return",
+    L"then",L"true",L"until",L"while"
+};
+static const WCHAR* const kKwPerl[] = {
+    L"BEGIN",L"END",L"and",L"cmp",L"continue",L"default",L"do",L"else",L"elsif",
+    L"eq",L"for",L"foreach",L"ge",L"given",L"goto",L"gt",L"if",L"le",L"local",
+    L"lt",L"my",L"ne",L"no",L"not",L"or",L"our",L"package",L"require",L"return",
+    L"state",L"sub",L"unless",L"until",L"use",L"when",L"while",L"xor"
 };
 
 /* ---------- language descriptors ---------- */
@@ -735,31 +602,39 @@ struct CodeLang {
     BOOL esc;                      /* backslash escapes inside strings */
     BYTE mode;                     /* 0 = plain, 1 = ini, 2 = html, 3 = markdown, 4 = json */
     BOOL dollar;                   /* $identifier is a keyword (PS/shell) */
+    BOOL preproc;                  /* # directive at the start of a C-family line */
 };
 /* SL = slash-block languages (same set as 4More) */
-static const CodeLang g_cpp   = { kKwCpp,   NKW(kKwCpp), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE };
-static const CodeLang g_csh   = { kKwCSharp,NKW(kKwCSharp), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE };
-static const CodeLang g_java  = { kKwJava,  NKW(kKwJava), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE };
-static const CodeLang g_js    = { kKwJs,    NKW(kKwJs), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE };
-static const CodeLang g_go    = { kKwGo,    NKW(kKwGo), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE };
-static const CodeLang g_rust  = { kKwRust,  NKW(kKwRust), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE };
-static const CodeLang g_swift = { kKwSwift, NKW(kKwSwift), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE };
-static const CodeLang g_kot   = { kKwKotlin,NKW(kKwKotlin), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE };
-static const CodeLang g_sql   = { kKwSql,   NKW(kKwSql), TRUE,  L"--", 2, nullptr,0, L"/*",2, L"*/",2, FALSE, 0, FALSE };
-static const CodeLang g_php   = { kKwPhp,   NKW(kKwPhp), FALSE, L"//", 2, L"#",   1, L"/*",2, L"*/",2, TRUE,  0, FALSE };
-static const CodeLang g_asm   = { kKwAsm,   NKW(kKwAsm), TRUE,  L";",  1, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE };
-static const CodeLang g_basic = { kKwBasic, NKW(kKwBasic), TRUE,  L"'",  1, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE };
-static const CodeLang g_pas   = { kKwPascal,NKW(kKwPascal), TRUE,  L"//", 2, nullptr,0, L"{",  1, L"}",  1, FALSE, 0, FALSE };
-static const CodeLang g_html  = { nullptr,    0, FALSE, nullptr,0, nullptr,0, L"<!--",4, L"-->",3, FALSE, 2, FALSE };
-static const CodeLang g_ini   = { kKwIni,   NKW(kKwIni), TRUE,  L";",  1, L"#",   1, nullptr,0, nullptr,0, FALSE, 1, FALSE };
-static const CodeLang g_log   = { kKwLog,   NKW(kKwLog), TRUE,  nullptr,0, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE };
-static const CodeLang g_md    = { kKwMarkdown,NKW(kKwMarkdown), TRUE, nullptr,0, nullptr,0, nullptr,0, nullptr,0, FALSE, 3, FALSE };
-static const CodeLang g_json  = { kKwJson,  NKW(kKwJson), FALSE, nullptr,0, nullptr,0, nullptr,0, nullptr,0, FALSE, 4, FALSE };
-static const CodeLang g_ps    = { kKwPowershell,NKW(kKwPowershell), FALSE, L"#", 1, nullptr,0, L"<#",2, L"#>",2, FALSE, 0, TRUE };
-static const CodeLang g_py    = { kKwPython, NKW(kKwPython), FALSE, L"#",  1, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE };
-static const CodeLang g_ruby  = { kKwRuby,  NKW(kKwRuby), FALSE, L"#",  1, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE };
-static const CodeLang g_sh    = { kKwShell, NKW(kKwShell), TRUE,  L"#",  1, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, TRUE };
-static const CodeLang g_plain = { nullptr,   0, FALSE, nullptr,0, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE };
+static const CodeLang g_cpp   = { kKwCpp,   NKW(kKwCpp), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE, TRUE };
+static const CodeLang g_csh   = { kKwCSharp,NKW(kKwCSharp), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE, TRUE };
+static const CodeLang g_java  = { kKwJava,  NKW(kKwJava), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE, FALSE };
+static const CodeLang g_js    = { kKwJs,    NKW(kKwJs), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE, FALSE };
+static const CodeLang g_go    = { kKwGo,    NKW(kKwGo), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE, FALSE };
+static const CodeLang g_rust  = { kKwRust,  NKW(kKwRust), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE, FALSE };
+static const CodeLang g_swift = { kKwSwift, NKW(kKwSwift), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE, FALSE };
+static const CodeLang g_kot   = { kKwKotlin,NKW(kKwKotlin), FALSE, L"//", 2, nullptr,0, L"/*",2, L"*/",2, TRUE,  0, FALSE, FALSE };
+static const CodeLang g_sql   = { kKwSql,   NKW(kKwSql), TRUE,  L"--", 2, nullptr,0, L"/*",2, L"*/",2, FALSE, 0, FALSE, FALSE };
+static const CodeLang g_php   = { kKwPhp,   NKW(kKwPhp), FALSE, L"//", 2, L"#",   1, L"/*",2, L"*/",2, TRUE,  0, FALSE, FALSE };
+static const CodeLang g_asm   = { kKwAsm,   NKW(kKwAsm), TRUE,  L";",  1, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE, FALSE };
+static const CodeLang g_basic = { kKwBasic, NKW(kKwBasic), TRUE,  L"'",  1, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE, FALSE };
+static const CodeLang g_pas   = { kKwPascal,NKW(kKwPascal), TRUE,  L"//", 2, nullptr,0, L"{",  1, L"}",  1, FALSE, 0, FALSE, FALSE };
+static const CodeLang g_html  = { nullptr,    0, FALSE, nullptr,0, nullptr,0, L"<!--",4, L"-->",3, FALSE, 2, FALSE, FALSE };
+static const CodeLang g_ini   = { kKwIni,   NKW(kKwIni), TRUE,  L";",  1, L"#",   1, nullptr,0, nullptr,0, FALSE, 1, FALSE, FALSE };
+static const CodeLang g_log   = { kKwLog,   NKW(kKwLog), TRUE,  nullptr,0, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE, FALSE };
+static const CodeLang g_md    = { kKwMarkdown,NKW(kKwMarkdown), TRUE, nullptr,0, nullptr,0, nullptr,0, nullptr,0, FALSE, 3, FALSE, FALSE };
+static const CodeLang g_json  = { kKwJson,  NKW(kKwJson), FALSE, nullptr,0, nullptr,0, nullptr,0, nullptr,0, FALSE, 4, FALSE, FALSE };
+static const CodeLang g_jsonc = { kKwJson,  NKW(kKwJson), FALSE, L"//",2, nullptr,0, L"/*",2, L"*/",2, TRUE, 4, FALSE, FALSE };
+static const CodeLang g_ps    = { kKwPowershell,NKW(kKwPowershell), FALSE, L"#", 1, nullptr,0, L"<#",2, L"#>",2, FALSE, 0, TRUE, FALSE };
+static const CodeLang g_py    = { kKwPython, NKW(kKwPython), FALSE, L"#",  1, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE, FALSE };
+static const CodeLang g_ruby  = { kKwRuby,  NKW(kKwRuby), FALSE, L"#",  1, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE, FALSE };
+static const CodeLang g_sh    = { kKwShell, NKW(kKwShell), TRUE,  L"#",  1, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, TRUE, FALSE };
+static const CodeLang g_css   = { kKwCss,   NKW(kKwCss), TRUE,  nullptr,0, nullptr,0, L"/*",2, L"*/",2, TRUE,  7, FALSE, FALSE };
+static const CodeLang g_yaml  = { kKwYaml,  NKW(kKwYaml), FALSE, L"#",1, nullptr,0, nullptr,0, nullptr,0, TRUE,  5, FALSE, FALSE };
+static const CodeLang g_toml  = { kKwIni,   NKW(kKwIni), TRUE,  L"#",1, nullptr,0, nullptr,0, nullptr,0, TRUE,  1, FALSE, FALSE };
+static const CodeLang g_lua   = { kKwLua,   NKW(kKwLua), FALSE, L"--",2, nullptr,0, L"--[[",4, L"]]",2, TRUE,  0, FALSE, FALSE };
+static const CodeLang g_perl  = { kKwPerl,  NKW(kKwPerl), FALSE, L"#",1, nullptr,0, nullptr,0, nullptr,0, TRUE,  0, TRUE, FALSE };
+static const CodeLang g_diff  = { nullptr, 0, FALSE, nullptr,0, nullptr,0, nullptr,0, nullptr,0, FALSE, 6, FALSE, FALSE };
+static const CodeLang g_plain = { nullptr,   0, FALSE, nullptr,0, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE, FALSE };
 
 /* extension mapping (same extensions as 4More's SynLangFromExt) */
 static BOOL ExtIs(const WCHAR* e, const WCHAR* list)
@@ -788,19 +663,25 @@ static BOOL ExtIs(const WCHAR* e, const WCHAR* list)
 const CodeLang* CodeLangForPath(const WCHAR* path)
 {
     if (!path || !path[0]) return &g_plain;
+    const WCHAR* file = PathFindFileNameW(path);
+    if (file && (!_wcsicmp(file, L"Dockerfile") || !_wcsicmp(file, L"Containerfile"))) return &g_sh;
+    if (file && (!_wcsicmp(file, L"Makefile") || !_wcsicmp(file, L"GNUmakefile"))) return &g_sh;
+    if (file && (!_wcsicmp(file, L"CMakeLists.txt"))) return &g_sh;
     const WCHAR* e = PathFindExtensionW(path);
     if (!e || !e[0]) return &g_plain;
-    ++e; /* skip the dot */
+    ++e;
 
-    /* Ordered by frequency + specificity; ExtIs is cheap for short needles */
-    if (ExtIs(e, L"c,h,cpp,cxx,cc,hpp,hxx,hh")) return &g_cpp;
+    if (ExtIs(e, L"c,h,cpp,cxx,cc,hpp,hxx,hh,ipp,inl,tpp,ixx,mm,m,cu,cuh,hlsl,hlsli,glsl,vert,frag,geom,tesc,tese,comp")) return &g_cpp;
     if (ExtIs(e, L"cs")) return &g_csh;
     if (ExtIs(e, L"js,mjs,cjs,ts,tsx,jsx")) return &g_js;
-    if (ExtIs(e, L"py,pyw")) return &g_py;
-    if (ExtIs(e, L"json")) return &g_json;
-    if (ExtIs(e, L"md,markdown,mdown,mkd,mdx")) return &g_md;
-    if (ExtIs(e, L"log,out,err")) return &g_log;
-    if (ExtIs(e, L"ini,inf,cfg,conf,properties")) return &g_ini;
+    if (ExtIs(e, L"py,pyw,pyi")) return &g_py;
+    if (ExtIs(e, L"json,geojson,jsonl,ndjson")) return &g_json;
+    if (ExtIs(e, L"jsonc,json5")) return &g_jsonc;
+    if (ExtIs(e, L"md,markdown,mdown,mkd,mdx,rst,adoc")) return &g_md;
+    if (ExtIs(e, L"log,out,err,trace")) return &g_log;
+    if (ExtIs(e, L"ini,inf,cfg,conf,properties,editorconfig")) return &g_ini;
+    if (ExtIs(e, L"toml")) return &g_toml;
+    if (ExtIs(e, L"yaml,yml")) return &g_yaml;
     if (ExtIs(e, L"ps1,ps1xml,psd1,psm1")) return &g_ps;
     if (ExtIs(e, L"sh,bash,zsh,ksh,bat,cmd")) return &g_sh;
     if (ExtIs(e, L"java")) return &g_java;
@@ -808,16 +689,20 @@ const CodeLang* CodeLangForPath(const WCHAR* path)
     if (ExtIs(e, L"rs")) return &g_rust;
     if (ExtIs(e, L"rb")) return &g_ruby;
     if (ExtIs(e, L"php,phtml")) return &g_php;
+    if (ExtIs(e, L"pl,pm,t,perl")) return &g_perl;
+    if (ExtIs(e, L"lua")) return &g_lua;
     if (ExtIs(e, L"sql")) return &g_sql;
     if (ExtIs(e, L"kt,kts")) return &g_kot;
     if (ExtIs(e, L"swift")) return &g_swift;
     if (ExtIs(e, L"pas,pp,dpr,lpr")) return &g_pas;
     if (ExtIs(e, L"bas,vb,vbs,frm,cls,bi")) return &g_basic;
     if (ExtIs(e, L"asm,s,inc")) return &g_asm;
+    if (ExtIs(e, L"css,scss,sass,less")) return &g_css;
+    if (ExtIs(e, L"diff,patch")) return &g_diff;
     if (ExtIs(e, L"html,htm,xhtml,xml,xsl,xslt,xsd,dtd,svg,xaml,axaml,fxml,csproj,"
                  L"vbproj,fsproj,vcxproj,props,targets,resx,plist,storyboard,xib,"
                  L"wsdl,rss,atom,rdf,nuspec,config,iml,gpx,kml,musicxml,opf,ncx,"
-                 L"ui,glade,policy,manifest")) return &g_html;
+                 L"ui,glade,policy,manifest,mdx,vue,svelte,astro")) return &g_html;
     return &g_plain;
 }
 
@@ -856,8 +741,10 @@ static BOOL CodeIsKeyword(const CodeLang* L, const WCHAR* p, int n)
 
 /* ---------- tokenizer ----------
  * Slice-based: runs for one visible slice with carried state.
- * State: 0 = code, 1 = string, 2 = block comment.
- * Run kinds: 0 code, 1 keyword, 2 string, 3 comment, 4 number. */
+ * State: 0 = code, 1 = string, 2 = block comment, 3 = continued preprocessor,
+ *        4 = HTML/XML tag body, 5 = quoted attribute value.
+ * Run kinds: 0 code, 1 keyword/tag, 2 string, 3 comment, 4 number,
+ *            5 preprocessor/diff hunk, 6 added diff line, 7 removed diff line. */
 
 static BOOL IsIdentStart(WCHAR c)
 {
@@ -879,30 +766,94 @@ static BOOL HasStrings(const CodeLang* L)
     return L != &g_plain && L != &g_log && L != &g_md; /* apostrophes are prose there */
 }
 
+static BOOL IsPreprocessorLine(const WCHAR* s, int len)
+{
+    int i = 0;
+    while (i < len && (s[i] == L' ' || s[i] == L'\t')) ++i;
+    return i < len && s[i] == L'#';
+}
+
+static BOOL PreprocessorContinues(const WCHAR* s, int len)
+{
+    while (len > 0 && (s[len - 1] == L' ' || s[len - 1] == L'\t' || s[len - 1] == L'\r')) --len;
+    if (!len || s[len - 1] != L'\\') return FALSE;
+    int slashes = 0;
+    while (len > 0 && s[len - 1] == L'\\') { --len; ++slashes; }
+    return (slashes & 1) != 0;
+}
+
+/* Markdown fenced blocks are carried across lines so code samples are not
+   mistaken for prose (the renderer deliberately leaves their code unparsed). */
+static BOOL MarkdownFenceLine(const WCHAR* s, int len, BOOL closing)
+{
+    int i = 0;
+    while (i < len && (s[i] == L' ' || s[i] == L'\t')) ++i;
+    if (i + 2 >= len || (s[i] != L'`' && s[i] != L'~')) return FALSE;
+    const WCHAR marker = s[i];
+    int j = i;
+    while (j < len && s[j] == marker) ++j;
+    if (j - i < 3) return FALSE;
+    if (!closing) return TRUE;
+    while (j < len && (s[j] == L' ' || s[j] == L'\t' || s[j] == L'\r')) ++j;
+    return j == len;
+}
+
 /* state after one line — carried to the next (strings/block comments) */
 BYTE CodeStateAfterLine(const CodeLang* L, const WCHAR* s, int len, BYTE in)
 {
+    if (!L || !s) return 0;
+    if (len <= 0) {
+        if (L->mode == 3) return in == 6 ? 6 : 0; /* blank line inside a Markdown fence */
+        if (L->preproc && in == 3) return 0;       /* empty line ends a continued directive */
+        return in == 1 ? 0 : in;                  /* preserve block comments / XML tags */
+    }
+    if (L->mode == 6) return 0; /* diff runs are line-local */
+    if (L->mode == 3) {
+        if (in == 6) return MarkdownFenceLine(s, len, TRUE) ? 0 : 6;
+        if (MarkdownFenceLine(s, len, FALSE)) return 6;
+    }
+    if (L->preproc && (in == 3 || (in == 0 && IsPreprocessorLine(s, len))))
+        return PreprocessorContinues(s, len) ? 3 : 0;
+
     int i = 0;
     while (i < len) {
         WCHAR c = s[i];
         if (in == 2) {
             if (L->beN && i + L->beN <= len && !wmemcmp(s + i, L->be, L->beN)) { i += L->beN; in = 0; }
-            else i++;
+            else ++i;
             continue;
         }
         if (in == 1) {
             if (c == L'\\' && L->esc) { i += 2; continue; }
             if (c == L'"' || c == L'\'' || c == L'`') in = 0;
-            i++;
+            ++i;
             continue;
         }
+        if (in == 4) { /* inside an HTML/XML opening tag */
+            if (c == L'"' || c == L'\'') { in = 5; ++i; continue; }
+            if (c == L'>') in = 0;
+            ++i;
+            continue;
+        }
+        if (in == 5) { /* quoted HTML/XML attribute value */
+            if (c == L'"' || c == L'\'') in = 4;
+            ++i;
+            continue;
+        }
+        /* Check block openers first: Lua's --[[ also begins with its -- line comment. */
+        if (L->bsN && i + L->bsN <= len && !wmemcmp(s + i, L->bs, L->bsN)) { i += L->bsN; in = 2; continue; }
         if (L->lc1N && i + L->lc1N <= len && !wmemcmp(s + i, L->lc1, L->lc1N)) return 0;
         if (L->lc2N && i + L->lc2N <= len && !wmemcmp(s + i, L->lc2, L->lc2N)) return 0;
-        if (L->bsN && i + L->bsN <= len && !wmemcmp(s + i, L->bs, L->bsN)) { i += L->bsN; in = 2; continue; }
-        if (HasStrings(L) && (c == L'"' || c == L'\'' || c == L'`')) { in = 1; i++; continue; }
-        i++;
+        if (L->mode == 2 && c == L'<') {
+            int j = i + 1;
+            if (j < len && (s[j] == L'/' || s[j] == L'!' || s[j] == L'?')) ++j;
+            while (j < len && (IsIdentCh(s[j]) || s[j] == L':' || s[j] == L'-')) ++j;
+            if (j > i + 1) { i = j; in = 4; continue; }
+        }
+        if (HasStrings(L) && (c == L'"' || c == L'\'' || c == L'`')) { in = 1; ++i; continue; }
+        ++i;
     }
-    return in == 1 ? 0 : in; /* an unmatched quote must not color the rest of the file */
+    return in == 1 ? 0 : in;
 }
 
 int CodeRuns(const CodeLang* L, const WCHAR* s, int len, BYTE* pstate, CodeRun* out, int maxOut)
@@ -922,10 +873,61 @@ int CodeRuns(const CodeLang* L, const WCHAR* s, int len, BYTE* pstate, CodeRun* 
         if (k != cur) { flush(i); runA = i; cur = k; }
     };
 
+    /* C-family directives and their backslash-continued lines are one token. */
+    if (L->preproc && (st == 3 || (st == 0 && IsPreprocessorLine(s, len)))) {
+        setk(0, 5);
+        flush(len);
+        *pstate = PreprocessorContinues(s, len) ? 3 : 0;
+        return n;
+    }
+    if (L->mode == 6) {
+        BYTE kind = 0;
+        if (len >= 1 && s[0] == L'+') kind = 6;
+        else if (len >= 1 && s[0] == L'-') kind = 7;
+        else if (len >= 2 && s[0] == L'@' && s[1] == L'@') kind = 5;
+        else if (len >= 2 && s[0] == L'=' && s[1] == L'=') kind = 5;
+        if (kind) setk(0, kind);
+        flush(len);
+        *pstate = 0;
+        return n;
+    }
+    if (L->mode == 3) {
+        if ((st == 0 && MarkdownFenceLine(s, len, FALSE)) ||
+            (st == 6 && MarkdownFenceLine(s, len, TRUE))) {
+            setk(0, 5);
+            flush(len);
+            *pstate = st == 6 ? 0 : 6;
+            return n;
+        }
+        if (st == 6) {
+            flush(len); /* opaque fenced code line */
+            *pstate = 6;
+            return n;
+        }
+    }
+
     int i = 0;
     while (i < len) {
         WCHAR c = s[i];
 
+        if (st == 4) { /* HTML/XML tag body: attribute names and values */
+            if (c == L'>') { setk(i + 1, 1); ++i; st = 0; continue; }
+            if (c == L'"' || c == L'\'') { setk(i, 2); ++i; st = 5; continue; }
+            if (IsIdentStart(c)) {
+                int a = i++;
+                while (i < len && (IsIdentCh(s[i]) || s[i] == L'-' || s[i] == L':')) ++i;
+                int j = i;
+                while (j < len && (s[j] == L' ' || s[j] == L'\t')) ++j;
+                setk(a, (j < len && s[j] == L'=') ? 1 : 0);
+                continue;
+            }
+            ++i;
+            continue;
+        }
+        if (st == 5) { /* quoted HTML/XML attribute value */
+            if (c == L'"' || c == L'\'') { setk(i + 1, 2); ++i; st = 4; continue; }
+            setk(i + 1, 2); ++i; continue;
+        }
         if (st == 2) { /* inside block comment */
             if (L->beN && i + L->beN <= len && !wmemcmp(s + i, L->be, L->beN)) {
                 setk(i + L->beN, 3); i += L->beN; st = 0; continue;
@@ -938,13 +940,27 @@ int CodeRuns(const CodeLang* L, const WCHAR* s, int len, BYTE* pstate, CodeRun* 
             setk(i + 1, 2); i++; continue;
         }
 
+        /* Block openers precede line comments (Lua: --[[ ... ]]). */
+        if (L->bsN && i + L->bsN <= len && !wmemcmp(s + i, L->bs, L->bsN)) {
+            setk(i, 3); i += L->bsN; st = 2; continue;
+        }
         /* line comments end the visible run at EOL */
         if ((L->lc1N && i + L->lc1N <= len && !wmemcmp(s + i, L->lc1, L->lc1N))
             || (L->lc2N && i + L->lc2N <= len && !wmemcmp(s + i, L->lc2, L->lc2N))) {
             flush(i); runA = i; cur = 3; i = len; break;
         }
-        if (L->bsN && i + L->bsN <= len && !wmemcmp(s + i, L->bs, L->bsN)) {
-            setk(i, 3); i += L->bsN; st = 2; continue;
+        if (L->mode == 4 && c == L'"') { /* JSON property names differ from string values */
+            int j = i + 1;
+            while (j < len) {
+                if (s[j] == L'\\' && j + 1 < len) { j += 2; continue; }
+                if (s[j++] == L'"') break;
+            }
+            if (j <= len && j > i + 1 && s[j - 1] == L'"') {
+                int k = j;
+                while (k < len && (s[k] == L' ' || s[k] == L'\t')) ++k;
+                setk(i, k < len && s[k] == L':' ? 1 : 2);
+                i = j; setk(i, 0); continue;
+            }
         }
         if (HasStrings(L) && (c == L'"' || c == L'\'' || c == L'`')) { st = 1; setk(i, 2); i++; continue; }
 
@@ -971,11 +987,12 @@ int CodeRuns(const CodeLang* L, const WCHAR* s, int len, BYTE* pstate, CodeRun* 
             }
             int a = i;
             while (i < len && IsIdentCh(s[i])) i++;
-            /* INI: key= → number color; [section] handled at line starts below */
-            if (L->mode == 1) {
+            /* INI/TOML keys and YAML mapping keys are highlighted independently. */
+            if (L->mode == 1 || L->mode == 5) {
                 int j = i;
-                while (j < len && (s[j] == L' ' || s[j] == L'\t')) j++;
-                setk(a, (j < len && s[j] == L'=') ? 4 : 0);
+                while (j < len && (s[j] == L' ' || s[j] == L'\t')) ++j;
+                const WCHAR delim = L->mode == 5 ? L':' : L'=';
+                setk(a, (j < len && s[j] == delim) ? 4 : (CodeIsKeyword(L, s + a, i - a) ? 1 : 0));
                 continue;
             }
             setk(a, CodeIsKeyword(L, s + a, i - a) ? 1 : 0);
@@ -989,12 +1006,14 @@ int CodeRuns(const CodeLang* L, const WCHAR* s, int len, BYTE* pstate, CodeRun* 
             if (i < len) i++;
             setk(a, 1); continue;
         }
-        if (L->mode == 2 && c == L'<') { /* HTML tag / declaration → keyword */
+        if (L->mode == 2 && c == L'<') { /* HTML/XML element name */
             int a = i;
             ++i;
             if (i < len && (s[i] == L'/' || s[i] == L'!' || s[i] == L'?')) ++i;
             while (i < len && (IsIdentCh(s[i]) || s[i] == L':' || s[i] == L'-')) i++;
-            setk(a, 1); continue;
+            setk(a, 1);
+            st = 4;
+            continue;
         }
         if (L->mode == 2 && c == L'>') { setk(i + 1, 1); i++; continue; }
         if (L->mode == 3 && c == L'#') { /* markdown heading → keyword to EOL */

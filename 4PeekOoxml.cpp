@@ -1,9 +1,10 @@
 /*
  * 4PeekOoxml.cpp — structured documents -> styled text (Peekie approach: never
  * start Office, read the file). ZIP-based packages: OOXML (Word/Excel/
- * PowerPoint), ODF (OpenDocument), EPUB and plain ZIP listings. Every part is
- * inflated up to a cap, so a million-row workbook opens as fast as a small
- * one. Text carries inline style markers (see 4PeekOoxml.h); the viewer's
+ * PowerPoint), ODF (OpenDocument), EPUB and plain ZIP listings. The same raw
+ * DEFLATE core also handles GZIP/TGZ; TAR and DBF are parsed natively. Every
+ * part is bounded, so large files cannot consume unbounded preview memory.
+ * Text carries inline style markers (see 4PeekOoxml.h); the viewer's
  * styled painter restarts marker state at every line, so nothing leaks.
  */
 #include "4PeekOoxml.h"
@@ -20,11 +21,13 @@
 #include <vector>
 #include <algorithm>
 #include <map>
+#include <array>
 #include <unordered_map>
 
 namespace {
 
 typedef unsigned char u8;
+typedef unsigned short u16;
 typedef unsigned int  u32;
 
 /* ---------- style markers + run flags ---------- */
@@ -58,7 +61,19 @@ static size_t PlainLen(const std::wstring& s)
 struct Bits {
     const u8* p; const u8* e; unsigned long long b = 0; int n = 0;
     void Fill() { while (n <= 56 && p < e) { b |= (unsigned long long)*p++ << n; n += 8; } }
-    u32 Take(int k) { Fill(); const u32 v = (u32)(b & ((1ull << k) - 1)); b >>= k; n -= k; return v; }
+    bool Take(int k, u32& value) {
+        if (k < 0 || k > 24) return false;
+        Fill();
+        if (n < k) return false;
+        value = k ? (u32)(b & ((1ull << k) - 1)) : 0;
+        b >>= k; n -= k;
+        return true;
+    }
+    bool Align() {
+        const int skip = n & 7;
+        u32 ignored = 0;
+        return Take(skip, ignored);
+    }
 };
 
 struct Huff {
@@ -86,6 +101,7 @@ struct Huff {
     }
     int Get(Bits& in) const {
         in.Fill();
+        if (!in.n) return -1;
         const unsigned short v = t[in.b & (((u32)1 << max) - 1)];
         const int l = v & 15;
         if (!l || l > in.n) return -1;
@@ -102,16 +118,21 @@ static bool Inflate(const u8* src, size_t n, std::string& out, size_t cap)
     static const unsigned short db[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
     static const u8 de[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
     static const u8 order[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+    if ((!src && n) || !cap) return false;
     Bits in{ src, src + n };
     Huff lit, dist;
     for (;;) {
-        const u32 last = in.Take(1), type = in.Take(2);
+        u32 last = 0, type = 0;
+        if (!in.Take(1, last) || !in.Take(2, type)) return false;
         if (type == 0) {
-            in.Take(in.n & 7);
-            u32 len = in.Take(16); in.Take(16);
+            if (!in.Align()) return false;
+            u32 len = 0, nlen = 0;
+            if (!in.Take(16, len) || !in.Take(16, nlen) || (len ^ 0xFFFFu) != nlen)
+                return false;
             while (len-- && out.size() < cap) {
-                if (in.n < 8 && in.p >= in.e) return false;
-                out.push_back((char)in.Take(8));
+                u32 byte = 0;
+                if (!in.Take(8, byte)) return false;
+                out.push_back((char)byte);
             }
         } else if (type == 1 || type == 2) {
             u8 l[320] = {};
@@ -120,39 +141,58 @@ static bool Inflate(const u8* src, size_t n, std::string& out, size_t cap)
                 for (int i = 0; i < 288; ++i) l[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
                 for (int i = 0; i < 30; ++i) l[288 + i] = 5;
             } else {
-                nl = in.Take(5) + 257; nd = in.Take(5) + 1;
-                const int nc = in.Take(4) + 4;
+                u32 value = 0;
+                if (!in.Take(5, value)) return false;
+                nl = (int)value + 257;
+                if (!in.Take(5, value)) return false;
+                nd = (int)value + 1;
+                if (!in.Take(4, value)) return false;
+                const int nc = (int)value + 4;
                 u8 cl[19] = {};
-                for (int i = 0; i < nc; ++i) cl[order[i]] = (u8)in.Take(3);
+                for (int i = 0; i < nc; ++i) {
+                    if (!in.Take(3, value)) return false;
+                    cl[order[i]] = (u8)value;
+                }
                 Huff h;
                 if (nl > 286 || nd > 30 || !h.Build(cl, 19)) return false;
                 for (int i = 0; i < nl + nd;) {
-                    const int s = h.Get(in);
-                    if (s < 0) return false;
-                    if (s < 16) { l[i++] = (u8)s; continue; }
-                    if (s == 16 && !i) return false;
-                    const u8 v = s == 16 ? l[i - 1] : 0;
-                    int rep = s == 16 ? 3 + in.Take(2) : s == 17 ? 3 + in.Take(3) : 11 + in.Take(7);
+                    const int sym = h.Get(in);
+                    if (sym < 0) return false;
+                    if (sym < 16) { l[i++] = (u8)sym; continue; }
+                    if (sym == 16 && !i) return false;
+                    const u8 v = sym == 16 ? l[i - 1] : 0;
+                    int rep = 0;
+                    if (sym == 16) { if (!in.Take(2, value)) return false; rep = 3 + (int)value; }
+                    else if (sym == 17) { if (!in.Take(3, value)) return false; rep = 3 + (int)value; }
+                    else if (sym == 18) { if (!in.Take(7, value)) return false; rep = 11 + (int)value; }
+                    else return false;
                     if (i + rep > nl + nd) return false;
                     while (rep--) l[i++] = v;
                 }
             }
             if (!lit.Build(l, nl) || !dist.Build(l + nl, nd)) return false;
             while (out.size() < cap) {
-                int s = lit.Get(in);
-                if (s < 0) return false;
-                if (s < 256) { out.push_back((char)s); continue; }
-                if (s == 256) break;
-                if ((s -= 257) >= 29) return false;
-                int len = lb[s] + in.Take(le[s]);
-                const int d = dist.Get(in);
-                if (d < 0 || d >= 30) return false;
-                const size_t back = db[d] + in.Take(de[d]);
+                int sym = lit.Get(in);
+                if (sym < 0) return false;
+                if (sym < 256) { out.push_back((char)sym); continue; }
+                if (sym == 256) break;
+                if ((sym -= 257) >= 29) return false;
+                u32 extra = 0;
+                if (!in.Take(le[sym], extra)) return false;
+                const size_t len = lb[sym] + extra;
+                const int dsym = dist.Get(in);
+                if (dsym < 0 || dsym >= 30) return false;
+                if (!in.Take(de[dsym], extra)) return false;
+                const size_t back = db[dsym] + extra;
                 if (back > out.size()) return false;
-                for (size_t from = out.size() - back; len--; ++from) out.push_back(out[from]);
+                const size_t copy = std::min(len, cap - out.size());
+                size_t from = out.size() - back;
+                for (size_t j = 0; j < copy; ++j, ++from) out.push_back(out[from]);
+                if (copy != len) return true; /* exact output cap reached mid-match */
             }
-        } else
+        } else {
             return false;
+        }
         if (last || out.size() >= cap) return true;
     }
 }
@@ -567,7 +607,7 @@ static void Date(double v, std::wstring& o)
 {
     wchar_t b[40];
     const long days = (long)v;
-    const int mins = (int)((v - days) * 1440 + 0.5);
+    const int mins = (int)((v - (double)days) * 1440.0 + 0.5);
     if (days > 0) {
         const long a = days - 25569 + 719468;
         const long era = a / 146097, doe = a - era * 146097;
@@ -949,21 +989,274 @@ static bool OdfSheet(const std::string& doc, OoxSheet& s)
     return sheets > 0;
 }
 
+/* ---------- NDJSON / JSONL ---------- */
+
+class JsonLineParser {
+    const WCHAR* s;
+    size_t n, i = 0;
+    bool clipped = false;
+
+    void Ws() { while (i < n && (s[i] == L' ' || s[i] == L'\t' || s[i] == L'\r' || s[i] == L'\n')) ++i; }
+    bool Hex4(u32& v)
+    {
+        if (n - i < 4) return false;
+        v = 0;
+        for (int k = 0; k < 4; ++k) {
+            const WCHAR c = s[i++];
+            v <<= 4;
+            if (c >= L'0' && c <= L'9') v |= (u32)(c - L'0');
+            else if (c >= L'a' && c <= L'f') v |= (u32)(c - L'a' + 10);
+            else if (c >= L'A' && c <= L'F') v |= (u32)(c - L'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+    static void AppendCodePoint(std::wstring& out, u32 cp)
+    {
+        if (sizeof(wchar_t) == 2 && cp > 0xFFFF) {
+            cp -= 0x10000;
+            out += (wchar_t)(0xD800 + (cp >> 10));
+            out += (wchar_t)(0xDC00 + (cp & 0x3FF));
+        } else out += (wchar_t)cp;
+    }
+    bool String(std::wstring& out)
+    {
+        if (i >= n || s[i++] != L'"') return false;
+        out.clear();
+        while (i < n) {
+            WCHAR c = s[i++];
+            if (c == L'"') return true;
+            if (c < 0x20) return false;
+            if (c != L'\\') { if (out.size() < 1024) out += c; else clipped = true; continue; }
+            if (i >= n) return false;
+            c = s[i++];
+            switch (c) {
+            case L'"': case L'\\': case L'/': if (out.size() < 1024) out += c; else clipped = true; break;
+            case L'b': if (out.size() < 1024) out += L'\b'; else clipped = true; break;
+            case L'f': if (out.size() < 1024) out += L'\f'; else clipped = true; break;
+            case L'n': if (out.size() < 1024) out += L'\n'; else clipped = true; break;
+            case L'r': if (out.size() < 1024) out += L'\r'; else clipped = true; break;
+            case L't': if (out.size() < 1024) out += L'\t'; else clipped = true; break;
+            case L'u': {
+                u32 cp = 0;
+                if (!Hex4(cp)) return false;
+                if (cp >= 0xD800 && cp <= 0xDBFF) {
+                    if (n - i < 6 || s[i] != L'\\' || s[i + 1] != L'u') return false;
+                    i += 2;
+                    u32 lo = 0;
+                    if (!Hex4(lo) || lo < 0xDC00 || lo > 0xDFFF) return false;
+                    cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                } else if (cp >= 0xDC00 && cp <= 0xDFFF) return false;
+                if (out.size() < 1024) AppendCodePoint(out, cp); else clipped = true;
+                break;
+            }
+            default: return false;
+            }
+        }
+        return false;
+    }
+    bool Number()
+    {
+        if (i < n && s[i] == L'-') ++i;
+        if (i >= n) return false;
+        if (s[i] == L'0') ++i;
+        else {
+            if (s[i] < L'1' || s[i] > L'9') return false;
+            while (i < n && s[i] >= L'0' && s[i] <= L'9') ++i;
+        }
+        if (i < n && s[i] == L'.') {
+            ++i; const size_t a = i;
+            while (i < n && s[i] >= L'0' && s[i] <= L'9') ++i;
+            if (i == a) return false;
+        }
+        if (i < n && (s[i] == L'e' || s[i] == L'E')) {
+            ++i;
+            if (i < n && (s[i] == L'+' || s[i] == L'-')) ++i;
+            const size_t a = i;
+            while (i < n && s[i] >= L'0' && s[i] <= L'9') ++i;
+            if (i == a) return false;
+        }
+        return true;
+    }
+    bool Literal(const WCHAR* p, size_t count)
+    {
+        if (count > n - i || wmemcmp(s + i, p, count)) return false;
+        i += count; return true;
+    }
+    bool Value(std::wstring& out, int depth)
+    {
+        Ws();
+        if (i >= n || depth > 64) return false;
+        const size_t a = i;
+        const WCHAR c = s[i];
+        if (c == L'"') return String(out);
+        if (c == L'{' || c == L'[') {
+            if (!Composite(depth)) return false;
+            const size_t take = std::min<size_t>(i - a, 1024);
+            out.assign(s + a, take); /* keep nested JSON intact as a compact cell value */
+            if (take != i - a) clipped = true;
+            return true;
+        }
+        bool ok = false;
+        if (c == L't') ok = Literal(L"true", 4);
+        else if (c == L'f') ok = Literal(L"false", 5);
+        else if (c == L'n') ok = Literal(L"null", 4);
+        else ok = Number();
+        if (!ok) return false;
+        const size_t take = std::min<size_t>(i - a, 1024);
+        out.assign(s + a, take);
+        if (take != i - a) clipped = true;
+        return true;
+    }
+    bool Composite(int depth)
+    {
+        if (depth > 64 || i >= n) return false;
+        const WCHAR open = s[i++];
+        const WCHAR close = open == L'{' ? L'}' : L']';
+        Ws();
+        if (i < n && s[i] == close) { ++i; return true; }
+        if (open == L'{') {
+            for (;;) {
+                std::wstring key, value;
+                Ws(); if (!String(key)) return false;
+                Ws(); if (i >= n || s[i++] != L':') return false;
+                if (!Value(value, depth + 1)) return false;
+                Ws(); if (i >= n) return false;
+                if (s[i] == close) { ++i; return true; }
+                if (s[i++] != L',') return false;
+            }
+        }
+        for (;;) {
+            std::wstring value;
+            if (!Value(value, depth + 1)) return false;
+            Ws(); if (i >= n) return false;
+            if (s[i] == close) { ++i; return true; }
+            if (s[i++] != L',') return false;
+        }
+    }
+public:
+    JsonLineParser(const WCHAR* text, size_t chars) : s(text), n(chars) {}
+
+    bool Parse(std::vector<std::pair<std::wstring, std::wstring>>& fields, bool& truncated)
+    {
+        truncated = false;
+        Ws();
+        if (i >= n) return false;
+        if (s[i] == L'{') {
+            ++i; Ws();
+            if (i < n && s[i] == L'}') { ++i; fields.emplace_back(L"$value", L"{}"); }
+            else for (;;) {
+                std::wstring key, value;
+                Ws(); if (!String(key)) return false;
+                Ws(); if (i >= n || s[i++] != L':') return false;
+                if (!Value(value, 1)) return false;
+                if (key.empty()) key = L"(empty key)";
+                bool replaced = false;
+                for (auto& f : fields) if (f.first == key) { f.second = std::move(value); replaced = true; break; }
+                if (!replaced) {
+                    if (fields.size() < MAX_COLS) fields.emplace_back(std::move(key), std::move(value));
+                    else truncated = true;
+                }
+                Ws(); if (i >= n) return false;
+                if (s[i] == L'}') { ++i; break; }
+                if (s[i++] != L',') return false;
+            }
+        } else {
+            std::wstring value;
+            if (!Value(value, 0)) return false;
+            fields.emplace_back(L"$value", std::move(value));
+        }
+        Ws();
+        if (i != n) return false;
+        truncated = truncated || clipped;
+        return true;
+    }
+};
+
+static bool NdjsonToGrid(const WCHAR* text, size_t chars, OoxSheet& sheet)
+{
+    if (!text || !chars) return false;
+    struct Record {
+        std::vector<std::pair<std::wstring, std::wstring>> fields;
+    };
+    std::vector<Record> records;
+    records.reserve(std::min<size_t>(MAX_ROWS, 256));
+    std::vector<std::wstring> headers;
+    std::unordered_map<std::wstring, size_t> column;
+    column.reserve(MAX_COLS);
+    bool more = false;
+    size_t pos = 0;
+    while (pos < chars && records.size() < MAX_ROWS) {
+        size_t end = pos;
+        while (end < chars && text[end] != L'\n') ++end;
+        size_t a = pos, b = end;
+        if (b > a && text[b - 1] == L'\r') --b;
+        while (a < b && (text[a] == L' ' || text[a] == L'\t')) ++a;
+        while (b > a && (text[b - 1] == L' ' || text[b - 1] == L'\t')) --b;
+        if (a < b) {
+            Record record;
+            bool recordTruncated = false;
+            JsonLineParser parser(text + a, b - a);
+            if (!parser.Parse(record.fields, recordTruncated)) {
+                record.fields.clear();
+                const size_t rawChars = b - a;
+                const size_t keepChars = std::min<size_t>(rawChars, 1024);
+                std::wstring raw(text + a, keepChars);
+                if (keepChars < rawChars) recordTruncated = true;
+                record.fields.emplace_back(L"$raw", std::move(raw));
+            }
+            more = more || recordTruncated;
+            for (const auto& f : record.fields) {
+                auto it = column.find(f.first);
+                if (it == column.end()) {
+                    if (headers.size() >= MAX_COLS) { more = true; continue; }
+                    const size_t index = headers.size();
+                    headers.push_back(f.first);
+                    column.emplace(headers.back(), index);
+                }
+            }
+            records.push_back(std::move(record));
+        }
+        pos = end < chars ? end + 1 : end;
+    }
+    if (pos < chars) more = true;
+    if (records.empty()) return false;
+    if (headers.empty()) { headers.push_back(L"$value"); column.emplace(headers.back(), 0); }
+
+    Grid grid;
+    grid.reserve(records.size() + 1);
+    grid.push_back(std::move(headers));
+    const size_t columnCount = grid.front().size();
+    for (Record& rec : records) {
+        Grid::value_type row(columnCount);
+        for (auto& f : rec.fields) {
+            const auto it = column.find(f.first);
+            if (it != column.end()) row[it->second] = std::move(f.second);
+        }
+        grid.push_back(std::move(row));
+    }
+    sheet.firstRowNames = true;
+    AddSheet(sheet, L"NDJSON", grid, more);
+    return !sheet.grids.empty();
+}
+
 /* ---------- CSV / TSV ---------- */
 
 static bool CsvToGrid(const WCHAR* t, size_t n, OoxSheet& s)
 {
     if (!t || !n) return false;
-    /* separator sniff on the first line: the most frequent of , ; \t */
-    int commas = 0, semis = 0, tabs = 0;
+    /* separator sniff on the first line: comma, semicolon, tab or pipe. */
+    int commas = 0, semis = 0, tabs = 0, pipes = 0;
     for (size_t i = 0; i < n && t[i] != L'\n' && t[i] != L'\r'; ++i) {
         if (t[i] == L',') ++commas;
         else if (t[i] == L';') ++semis;
         else if (t[i] == L'\t') ++tabs;
+        else if (t[i] == L'|') ++pipes;
     }
     WCHAR sep = L',';
-    if (tabs > commas && tabs >= semis) sep = L'\t';
-    else if (semis > commas && semis >= tabs) sep = L';';
+    if (tabs > commas && tabs >= semis && tabs >= pipes) sep = L'\t';
+    else if (semis > commas && semis >= tabs && semis >= pipes) sep = L';';
+    else if (pipes > commas && pipes >= tabs && pipes >= semis) sep = L'|';
 
     Grid g;
     g.emplace_back();
@@ -1450,7 +1743,9 @@ static bool TarList(OoxRead read, void* ctx, unsigned long long size,
         unsigned long long sz = 0;
         for (int k = 0; k < 12 && h[124 + k] >= '0' && h[124 + k] <= '7'; ++k)
             sz = sz * 8 + (unsigned long long)(h[124 + k] - '0');
-        const unsigned long long data = (sz + 511) / 512 * 512;
+        if (sz > ~0ull - 511) return false;
+        const unsigned long long data = ((sz + 511) / 512) * 512;
+        if (data > size - off) break; /* truncated member / corrupt size */
         if (type == 'L') {                /* GNU long name: data holds the name */
             std::vector<u8> d((size_t)std::min<unsigned long long>(sz, 4096));
             if (read(ctx, off, d.data(), (unsigned)d.size())) {
@@ -1484,15 +1779,196 @@ static bool TarList(OoxRead read, void* ctx, unsigned long long size,
     return n > 0;
 }
 
+/* ---------- GZIP (RFC 1952) — reuse the ZIP raw-DEFLATE decoder ---------- */
+
+struct MemBytes { const char* p; size_t n; };
+static bool MemRead(void* ctx, unsigned long long off, void* dst, size_t n)
+{
+    const MemBytes* m = (const MemBytes*)ctx;
+    if (!m || off > m->n || n > m->n - (size_t)off) return false;
+    if (n) memcpy(dst, m->p + (size_t)off, n);
+    return true;
+}
+
+static u32 GzCrc32(const char* p, size_t n)
+{
+    static const std::array<u32, 256> table = [] {
+        std::array<u32, 256> t{};
+        for (u32 i = 0; i < 256; ++i) {
+            u32 c = i;
+            for (int k = 0; k < 8; ++k) c = (c & 1) ? (c >> 1) ^ 0xEDB88320u : c >> 1;
+            t[i] = c;
+        }
+        return t;
+    }();
+    u32 c = 0xFFFFFFFFu;
+    for (size_t i = 0; i < n; ++i) c = table[(c ^ (u8)p[i]) & 255] ^ (c >> 8);
+    return c ^ 0xFFFFFFFFu;
+}
+
+static u32 Gz32(const u8* p) { return R32(p); }
+static u32 Gz16(const u8* p) { return R16(p); }
+
+/* One RFC 1952 member. Output is bounded; when capped, the preview is a
+   deliberate prefix and the trailer checksum cannot be checked. */
+static bool GzipInflate(OoxRead read, void* ctx, unsigned long long size,
+                        size_t cap, std::string& out, bool* wasTruncated = nullptr)
+{
+    out.clear();
+    if (wasTruncated) *wasTruncated = false;
+    if (!read || size < 18 || size > (64ull << 20) || !cap) return false;
+    std::vector<u8> in((size_t)size);
+    if (!read(ctx, 0, in.data(), in.size())) return false;
+    if (in[0] != 0x1F || in[1] != 0x8B || in[2] != 8 || (in[3] & 0xE0)) return false;
+    const u8 flags = in[3];
+    size_t at = 10;
+    if (flags & 4) {
+        if (at + 2 > in.size() - 8) return false;
+        const size_t extra = Gz16(in.data() + at); at += 2;
+        if (extra > in.size() - 8 - at) return false;
+        at += extra;
+    }
+    auto skipString = [&]() {
+        while (at < in.size() - 8 && in[at]) ++at;
+        if (at >= in.size() - 8) return false;
+        ++at;
+        return true;
+    };
+    if ((flags & 8) && !skipString()) return false;
+    if ((flags & 16) && !skipString()) return false;
+    if (flags & 2) {
+        if (at + 2 > in.size() - 8 || (u16)GzCrc32((const char*)in.data(), at) != Gz16(in.data() + at)) return false;
+        at += 2;
+    }
+    if (at >= in.size() - 8) return false;
+    const size_t deflateBytes = in.size() - 8 - at;
+    if (!Inflate(in.data() + at, deflateBytes, out, cap + 1)) return false;
+    const bool truncated = out.size() > cap;
+    if (wasTruncated) *wasTruncated = truncated;
+    if (truncated) out.resize(cap);
+    else {
+        const u32 crc = Gz32(in.data() + in.size() - 8);
+        const u32 isize = Gz32(in.data() + in.size() - 4);
+        if ((u32)out.size() != isize || GzCrc32(out.data(), out.size()) != crc) return false;
+    }
+    return true;
+}
+
+static bool IsTarBytes(const std::string& s)
+{
+    return s.size() >= 512 && !memcmp(s.data() + 257, "ustar", 5);
+}
+
+static bool LooksTextPayload(const std::string& s)
+{
+    if (s.size() >= 2 && (((u8)s[0] == 0xFF && (u8)s[1] == 0xFE) ||
+                          ((u8)s[0] == 0xFE && (u8)s[1] == 0xFF))) return true;
+    const size_t n = std::min<size_t>(s.size(), 4096);
+    if (!n) return true;
+    size_t bad = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const u8 c = (u8)s[i];
+        if (c == 0 || (c < 0x09) || (c > 0x0D && c < 0x20)) ++bad;
+    }
+    return bad <= std::max<size_t>(1, n / 50);
+}
+
+static bool GzValidUtf8(const char* p, size_t n)
+{
+    for (size_t i = 0; i < n;) {
+        const u8 a = (u8)p[i++];
+        if (a < 0x80) continue;
+        if (a >= 0xC2 && a <= 0xDF) {
+            if (i >= n || ((u8)p[i++] & 0xC0) != 0x80) return false;
+        } else if (a >= 0xE0 && a <= 0xEF) {
+            if (i + 1 >= n) return false;
+            const u8 b = (u8)p[i++], c = (u8)p[i++];
+            if ((c & 0xC0) != 0x80 ||
+                (a == 0xE0 ? (b < 0xA0 || b > 0xBF) :
+                 a == 0xED ? (b < 0x80 || b > 0x9F) : ((b & 0xC0) != 0x80))) return false;
+        } else if (a >= 0xF0 && a <= 0xF4) {
+            if (i + 2 >= n) return false;
+            const u8 b = (u8)p[i++], c = (u8)p[i++], d = (u8)p[i++];
+            if ((c & 0xC0) != 0x80 || (d & 0xC0) != 0x80 ||
+                (a == 0xF0 ? (b < 0x90 || b > 0xBF) :
+                 a == 0xF4 ? (b < 0x80 || b > 0x8F) : ((b & 0xC0) != 0x80))) return false;
+        } else return false;
+    }
+    return true;
+}
+
+static void GzAppendChar(std::wstring& out, u32 c)
+{
+    if (c == '\r') return;
+    if (c == '\n') { out += L'\n'; return; }
+    if (c == '\t') { out += L"    "; return; }
+    if (c < 0x20) c = L' ';
+    if (sizeof(wchar_t) == 2 && c > 0xFFFF) {
+        c -= 0x10000;
+        out += (wchar_t)(0xD800 + (c >> 10));
+        out += (wchar_t)(0xDC00 + (c & 0x3FF));
+    } else out += (wchar_t)c;
+}
+
+/* Decode common GZIP text encodings without pulling in a conversion library:
+   UTF-8 (strict), UTF-16 LE/BE by BOM, then Windows-1252 for legacy text. */
+static void DecodeRawText(std::wstring& out, const char* p, size_t n)
+{
+    if (n >= 2 && (((u8)p[0] == 0xFF && (u8)p[1] == 0xFE) ||
+                   ((u8)p[0] == 0xFE && (u8)p[1] == 0xFF))) {
+        const bool be = (u8)p[0] == 0xFE;
+        for (size_t i = 2; i + 1 < n; i += 2) {
+            u32 c = be ? ((u8)p[i] << 8) | (u8)p[i + 1]
+                       : (u8)p[i] | ((u8)p[i + 1] << 8);
+            if (c >= 0xD800 && c <= 0xDBFF && i + 3 < n) {
+                const u32 lo = be ? ((u8)p[i + 2] << 8) | (u8)p[i + 3]
+                                  : (u8)p[i + 2] | ((u8)p[i + 3] << 8);
+                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                    c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00);
+                    i += 2;
+                } else c = 0xFFFD;
+            } else if (c >= 0xD800 && c <= 0xDFFF) c = 0xFFFD;
+            GzAppendChar(out, c);
+        }
+        return;
+    }
+    size_t i = n >= 3 && (u8)p[0] == 0xEF && (u8)p[1] == 0xBB && (u8)p[2] == 0xBF ? 3 : 0;
+    const bool utf8 = GzValidUtf8(p + i, n - i);
+    static const u16 cp1252[32] = {
+        0x20AC,0x0081,0x201A,0x0192,0x201E,0x2026,0x2020,0x2021,
+        0x02C6,0x2030,0x0160,0x2039,0x0152,0x008D,0x017D,0x008F,
+        0x0090,0x2018,0x2019,0x201C,0x201D,0x2022,0x2013,0x2014,
+        0x02DC,0x2122,0x0161,0x203A,0x0153,0x009D,0x017E,0x0178
+    };
+    if (!utf8) {
+        for (; i < n; ++i) {
+            u32 c = (u8)p[i];
+            if (c >= 0x80 && c < 0xA0) c = cp1252[c - 0x80];
+            GzAppendChar(out, c);
+        }
+        return;
+    }
+    while (i < n) {
+        u32 c = (u8)p[i++];
+        if (c >= 0xC2) {
+            const int more = c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+            u32 v = c & (more == 1 ? 0x1F : more == 2 ? 0x0F : 0x07);
+            for (int k = 0; k < more; ++k) v = (v << 6) | ((u8)p[i++] & 0x3F);
+            c = v;
+        }
+        GzAppendChar(out, c);
+    }
+}
+
 /* ---------- ZIP family: content listing ---------- */
 
 static void HumanSize(unsigned long long b, std::wstring& o)
 {
     wchar_t buf[32];
     if (b < 1024)             swprintf(buf, 32, L"%llu B", b);
-    else if (b < 1u << 20)    swprintf(buf, 32, L"%.1f KB", b / 1024.0);
-    else if (b < 1ull << 30)  swprintf(buf, 32, L"%.1f MB", b / 1048576.0);
-    else                      swprintf(buf, 32, L"%.2f GB", b / 1073741824.0);
+    else if (b < (1ull << 20))    swprintf(buf, 32, L"%.1f KB", (double)b / 1024.0);
+    else if (b < 1ull << 30)  swprintf(buf, 32, L"%.1f MB", (double)b / 1048576.0);
+    else                      swprintf(buf, 32, L"%.2f GB", (double)b / 1073741824.0);
     o += buf;
 }
 
@@ -1655,7 +2131,27 @@ bool OoxmlToText(OoxRead read, void* ctx, unsigned long long size,
     try {
         if (kind <= OOX_NONE) return false;
         bool ok = false;
-        if (kind == OOX_RTF || kind == OOX_EML || kind == OOX_TAR) {
+        if (kind == OOX_GZ || kind == OOX_TGZ) {
+            std::string expanded;
+            const size_t cap = kind == OOX_TGZ ? (64u << 20)
+                : std::min<size_t>(64u << 20, std::max<size_t>(1u << 20, maxChars * 3));
+            if (!GzipInflate(read, ctx, size, cap, expanded)) return false;
+            if (kind == OOX_TGZ && !IsTarBytes(expanded)) return false;
+            if (IsTarBytes(expanded)) {
+                MemBytes mem{ expanded.data(), expanded.size() };
+                ok = TarList(MemRead, &mem, mem.n, maxChars, out);
+            } else {
+                if (!LooksTextPayload(expanded)) return false;
+                DecodeRawText(out, expanded.data(), expanded.size());
+                ok = !out.empty();
+            }
+            if (!ok) return false;
+            if (out.size() > maxChars) out.resize(maxChars);
+            while (!out.empty() && out.front() == L'\n') out.erase(out.begin());
+            while (!out.empty() && out.back() == L'\n') out.pop_back();
+            if (out.empty()) out = L"\n";
+            return true;
+        } else if (kind == OOX_RTF || kind == OOX_EML || kind == OOX_TAR) {
             /* raw formats with no container */
             ok = kind == OOX_RTF ? RtfText(read, ctx, size, maxChars, out)
                : kind == OOX_EML ? EmlText(read, ctx, size, maxChars, out)
@@ -1814,7 +2310,172 @@ bool OoxSheetToGrid(OoxRead read, void* ctx, unsigned long long size,
     } catch (...) { return false; }
 }
 
+bool OoxDbfToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& out)
+{
+    try {
+        if (!read || size < 33 || size > (512ull << 20)) return false;
+        u8 h[32];
+        if (!read(ctx, 0, h, sizeof(h))) return false;
+        const u32 recordCount = R32(h + 4);
+        const u32 headerLen = R16(h + 8);
+        const u32 recordLen = R16(h + 10);
+        if (headerLen < 33 || headerLen > size || recordLen < 2 || recordLen > 65535) return false;
+        const u32 maxRows = 2000, maxCols = (u32)MAX_COLS;
+        std::vector<u8> header(headerLen);
+        if (!read(ctx, 0, header.data(), header.size())) return false;
+        struct Field { std::wstring name; char type; u16 len; u16 dec; u32 off; };
+        std::vector<Field> fields;
+        bool fieldsTruncated = false;
+        u32 fieldOff = 1;
+        size_t descriptorPos = 32;
+        for (; descriptorPos + 32 <= header.size() && fields.size() < maxCols;) {
+            size_t p = descriptorPos;
+            if (header[p] == 0x0D) break;
+            const u8* d = header.data() + p;
+            size_t nn = 0; while (nn < 11 && d[nn]) ++nn;
+            if (!nn) break;
+            Field f{};
+            for (size_t i = 0; i < nn; ++i) f.name += (wchar_t)d[i]; /* ASCII field names */
+            f.type = (char)d[11];
+            if (f.type >= 'a' && f.type <= 'z') f.type = (char)(f.type - 'a' + 'A');
+            f.len = d[16]; f.dec = d[17]; f.off = fieldOff;
+            if (!f.len || fieldOff + f.len > recordLen) return false;
+            fieldOff += f.len;
+            fields.push_back(std::move(f));
+            descriptorPos += 32;
+        }
+        if (fields.size() == maxCols && descriptorPos + 32 <= header.size() && header[descriptorPos] != 0x0D)
+            fieldsTruncated = true;
+        if (fields.empty() || fieldOff > recordLen) return false;
+        const u32 rows = std::min<u32>(recordCount, maxRows);
+        const unsigned long long avail = size > headerLen ? size - headerLen : 0;
+        const unsigned long long maxBytesRows = (32ull << 20) / recordLen;
+        const u32 fitRows = (u32)std::min<unsigned long long>(rows, std::min<unsigned long long>(avail / recordLen, maxBytesRows));
+        /* One bounded sequential read is faster than a seek/read per record. Empty tables still show their schema. */
+        const size_t dataBytes = (size_t)fitRows * recordLen;
+        std::vector<u8> records(dataBytes);
+        if (dataBytes && !read(ctx, headerLen, records.data(), records.size())) return false;
+        Grid grid;
+        grid.reserve((size_t)fitRows + 1);
+        Grid::value_type names;
+        for (const Field& f : fields) names.push_back(f.name);
+        grid.push_back(std::move(names));
+        auto trim = [](const u8* p, size_t n) {
+            while (n && (p[n - 1] == ' ' || p[n - 1] == 0)) --n;
+            size_t a = 0; while (a < n && (p[a] == ' ' || p[a] == 0)) ++a;
+            return std::string((const char*)p + a, n - a);
+        };
+        auto cp1252 = [](const std::string& v) {
+            static const unsigned short hi[32] = { 0x20AC,0x0081,0x201A,0x0192,0x201E,0x2026,0x2020,0x2021,0x02C6,0x2030,0x0160,0x2039,0x0152,0x008D,0x017D,0x008F,0x0090,0x2018,0x2019,0x201C,0x201D,0x2022,0x2013,0x2014,0x02DC,0x2122,0x0161,0x203A,0x0153,0x009D,0x017E,0x0178 };
+            std::wstring w; w.reserve(v.size());
+            for (u8 c : v) w += c >= 0x80 && c < 0xA0 ? hi[c - 0x80] : c;
+            return w;
+        };
+        for (u32 r = 0; r < fitRows; ++r) {
+            const u8* rec = records.data() + (size_t)r * recordLen;
+            if (rec[0] == '*') continue; /* deleted DBF record */
+            Grid::value_type row; row.reserve(fields.size());
+            for (const Field& f : fields) {
+                const u8* v = rec + f.off;
+                std::wstring cell;
+                switch (f.type) {
+                case 'D': {
+                    const std::string x = trim(v, f.len);
+                    if (x.size() == 8) { cell.assign(x.begin(), x.begin() + 4); cell += L"-"; cell.append(x.begin() + 4, x.begin() + 6); cell += L"-"; cell.append(x.begin() + 6, x.end()); }
+                    else cell = cp1252(x);
+                    break;
+                }
+                case 'L': {
+                    const char c = (char)v[0];
+                    cell = (c == 'T' || c == 't' || c == 'Y' || c == 'y') ? L"True" :
+                           (c == 'F' || c == 'f' || c == 'N' || c == 'n') ? L"False" : L"";
+                    break;
+                }
+                case 'I': case '+': {
+                    if (f.len == 4) { const int x = (int)R32(v); wchar_t b[32]; swprintf(b, 32, L"%d", x); cell = b; }
+                    else cell = cp1252(trim(v, f.len));
+                    break;
+                }
+                case 'Y': {
+                    if (f.len == 8) {
+                        const long long x = (long long)((unsigned long long)R32(v) | (unsigned long long)R32(v + 4) << 32);
+                        wchar_t b[48]; swprintf(b, 48, L"%.4f", (double)x / 10000.0); cell = b;
+                    } else cell = cp1252(trim(v, f.len));
+                    break;
+                }
+                case 'B': {
+                    if (f.len == 8) { double x; memcpy(&x, v, 8); if (x == x) { wchar_t b[64]; swprintf(b, 64, L"%.15g", x); cell = b; } }
+                    else cell = cp1252(trim(v, f.len));
+                    break;
+                }
+                case 'T': case '@': { /* FoxPro datetime: Julian day + milliseconds */
+                    if (f.len == 8) {
+                        const u32 jd = R32(v), ms = R32(v + 4);
+                        if (jd && ms < 86400000u) {
+                            long long l = (long long)jd + 68569;
+                            const long long n = 4 * l / 146097;
+                            l -= (146097 * n + 3) / 4;
+                            const long long i = 4000 * (l + 1) / 1461001;
+                            l = l - 1461 * i / 4 + 31;
+                            const long long j = 80 * l / 2447;
+                            const unsigned day = (unsigned)(l - 2447 * j / 80);
+                            l = j / 11;
+                            const unsigned month = (unsigned)(j + 2 - 12 * l);
+                            const unsigned year = (unsigned)(100 * (n - 49) + i + l);
+                            const unsigned hour = ms / 3600000u;
+                            const unsigned minute = (ms / 60000u) % 60u;
+                            const unsigned second = (ms / 1000u) % 60u;
+                            const unsigned milli = ms % 1000u;
+                            wchar_t b[64];
+                            swprintf(b, 64, L"%04u-%02u-%02u %02u:%02u:%02u.%03u",
+                                     year, month, day, hour, minute, second, milli);
+                            cell = b;
+                        }
+                    } else cell = L"(datetime)";
+                    break;
+                }
+                case 'V': case 'Q': cell = L"(variable-length field)"; break;
+                case '0': cell = L"(null flags)"; break;
+                case 'M': case 'G': case 'P': case 'W':
+                    cell = trim(v, f.len).empty() ? L"" : L"(memo / binary)";
+                    break;
+                default:
+                    cell = cp1252(trim(v, f.len));
+                    break;
+                }
+                if (cell.size() > 1024) cell.resize(1024);
+                row.push_back(std::move(cell));
+            }
+            grid.push_back(std::move(row));
+        }
+        if (grid.empty()) return false; /* an empty DBF still has a useful field header */
+        out.firstRowNames = true;
+        AddSheet(out, L"DBF", grid, recordCount > fitRows || fieldsTruncated);
+        return true;
+    } catch (...) { return false; }
+}
+
 bool OoxCsvToGrid(const WCHAR* text, size_t chars, OoxSheet& out)
 {
     try { return CsvToGrid(text, chars, out); } catch (...) { return false; }
+}
+
+bool OoxNdjsonToGrid(const WCHAR* text, size_t chars, OoxSheet& out)
+{
+    try { return NdjsonToGrid(text, chars, out); } catch (...) { return false; }
+}
+
+bool OoxGzipDbfToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& out)
+{
+    try {
+        /* The GZIP decoder accepts at most 64 MiB compressed; cap expansion at
+           128 MiB so a small .gz cannot allocate unbounded memory. */
+        std::string expanded;
+        bool truncated = false;
+        if (!GzipInflate(read, ctx, size, 128u << 20, expanded, &truncated) || truncated) return false;
+        /* DBF versions vary; let the DBF header parser validate the payload. */
+        if (expanded.size() < 33) return false;
+        MemBytes mem{ expanded.data(), expanded.size() };
+        return OoxDbfToGrid(MemRead, &mem, (unsigned long long)mem.n, out);
+    } catch (...) { return false; }
 }

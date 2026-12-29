@@ -51,6 +51,13 @@
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'"><LinkIncremental>false</LinkIncremental></PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'"><LinkIncremental>false</LinkIncremental></PropertyGroup>
   <PropertyGroup><TargetName>4Peek</TargetName></PropertyGroup>
+  <!-- Modern MSVC PGO: /GENPROFILE creates the PGD; /USEPROFILE consumes it. -->
+  <PropertyGroup Condition="'$(PGDFile)'!='' and '$(PGOMode)'=='Instrument'">
+    <PGDOption>/GENPROFILE:PGD=&quot;$(PGDFile)&quot;</PGDOption>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(PGDFile)'!='' and '$(PGOMode)'=='Optimize'">
+    <PGDOption>/USEPROFILE:PGD=&quot;$(PGDFile)&quot;</PGDOption>
+  </PropertyGroup>
 
   <!-- Debug shared -->
   <ItemDefinitionGroup Condition="'$(Configuration)'=='Debug'">
@@ -70,6 +77,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
+      <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
       <GenerateDebugInformation>true</GenerateDebugInformation>
       <LargeAddressAware>true</LargeAddressAware>
     </Link>
@@ -107,6 +115,7 @@
       <AdditionalOptions>/utf-8 /Gw /Ob3 /Zc:inline %(AdditionalOptions)</AdditionalOptions>
     </ClCompile>
     <Link>
+      <DelayLoadDLLs>winhttp.dll</DelayLoadDLLs>
       <EnableControlFlowGuard>false</EnableControlFlowGuard>
       <RandomizedBaseAddress>true</RandomizedBaseAddress>
       <DataExecutionPrevention>true</DataExecutionPrevention>
@@ -117,7 +126,7 @@
       <LargeAddressAware>true</LargeAddressAware>
       <LinkTimeCodeGeneration>UseLinkTimeCodeGeneration</LinkTimeCodeGeneration>
       <SetChecksum>true</SetChecksum>
-      <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 %(AdditionalOptions)</AdditionalOptions>
+      <AdditionalOptions>/OPT:REF /OPT:ICF=3 /FILEALIGN:512 $(PGDOption) %(AdditionalOptions)</AdditionalOptions>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
@@ -137,17 +146,19 @@
     <ClCompile Include="4Peek.cpp" />
     <ClCompile Include="4PeekHook.cpp" />
     <ClCompile Include="4PeekViewer.cpp" />
-    <ClCompile Include="4PeekFormats.cpp" />
+    <ClCompile Include="4PeekFormats.cpp"><ExceptionHandling>Sync</ExceptionHandling><AdditionalOptions>/EHsc %(AdditionalOptions)</AdditionalOptions></ClCompile>
     <ClCompile Include="4PeekTheme.cpp" />
     <ClCompile Include="4PeekPreview.cpp" />
     <ClCompile Include="4PeekHover.cpp" />
     <ClCompile Include="4PeekCode.cpp" />
     <ClCompile Include="4PeekOoxml.cpp"><ExceptionHandling>Sync</ExceptionHandling></ClCompile>
     <ClCompile Include="4PeekCfb.cpp"><ExceptionHandling>Sync</ExceptionHandling></ClCompile>
-    <ClCompile Include="4PeekPdf.cpp" />
+    <ClCompile Include="4PeekPdf.cpp"><ExceptionHandling>Sync</ExceptionHandling><AdditionalOptions>/EHsc %(AdditionalOptions)</AdditionalOptions></ClCompile>
+    <ClCompile Include="4PeekUpdate.cpp"><ExceptionHandling>Sync</ExceptionHandling></ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="4Peek.h" />
+    <ClInclude Include="4PeekUpdate.h" />
     <ClInclude Include="resource.h" />
   </ItemGroup>
   <ItemGroup>

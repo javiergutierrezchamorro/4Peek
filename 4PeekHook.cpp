@@ -13,7 +13,8 @@
 #include <shlguid.h>
 
 static HHOOK   g_hook = nullptr;
-static volatile BOOL g_open = FALSE;
+static volatile LONG g_open = FALSE;
+static inline BOOL HookIsOpen() { return InterlockedCompareExchange(&g_open, 0, 0) != 0; }
 static DWORD   g_hookThread = 0;
 static HANDLE  g_hookReady = nullptr;
 static HANDLE  g_hookThreadH = nullptr; /* join on uninstall */
@@ -65,7 +66,7 @@ static BOOL IsExplorerOrDesktopActive(HWND* outFg)
     static thread_local BOOL s_isShell = FALSE;
     if (pid == s_pid) return s_isShell;
     HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!hp) return FALSE;
+    if (!hp) { s_pid = pid; s_isShell = FALSE; return FALSE; }
     WCHAR path[MAX_PATH] = {};
     DWORD n = MAX_PATH;
     BOOL ok = QueryFullProcessImageNameW(hp, 0, path, &n);
@@ -115,17 +116,13 @@ static BOOL PathsFromShellBrowser(IShellBrowser* sb, WCHAR* out, size_t cch)
                 IShellItem* psi = nullptr;
                 if (SUCCEEDED(psia->GetItemAt(0, &psi)) && psi) {
                     PWSTR path = nullptr;
-                    if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path && path[0]) {
-                        wcsncpy_s(out, cch, path, _TRUNCATE);
-                        ok = TRUE;
-                    }
+                    if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path && path[0])
+                        ok = (wcsncpy_s(out, cch, path, _TRUNCATE) == 0);
                     if (path) CoTaskMemFree(path);
                     if (!ok) {
                         path = nullptr;
-                        if (SUCCEEDED(psi->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &path)) && path && path[0]) {
-                            wcsncpy_s(out, cch, path, _TRUNCATE);
-                            ok = TRUE;
-                        }
+                        if (SUCCEEDED(psi->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &path)) && path && path[0])
+                            ok = (wcsncpy_s(out, cch, path, _TRUNCATE) == 0);
                         if (path) CoTaskMemFree(path);
                     }
                     psi->Release();
@@ -187,6 +184,7 @@ BOOL IsActiveTab(IDispatch* disp, HWND root)
 
 BOOL GetSelectedPath(WCHAR* out, size_t cch)
 {
+    if (!out || cch == 0) return FALSE;
     out[0] = 0;
     HWND fg = nullptr;
     if (!IsExplorerOrDesktopActive(&fg) || !fg)
@@ -286,7 +284,7 @@ static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
     const DWORD vk = ks->vkCode;
     /* every keystroke in the system passes here: leave at once if it is not ours */
     const int zoom = vk == VK_OEM_PLUS || vk == VK_ADD ? 1 : vk == VK_OEM_MINUS || vk == VK_SUBTRACT ? -1 : 0;
-    if (vk != VK_SPACE && vk != VK_ESCAPE && vk != VK_LEFT && vk != VK_RIGHT && !(zoom && g_open && PreviewActive()))
+    if (vk != VK_SPACE && vk != VK_ESCAPE && vk != VK_LEFT && vk != VK_RIGHT && !(zoom && HookIsOpen() && PreviewActive()))
         return CallNextHookEx(g_hook, code, wp, lp);
     if (ks->flags & LLKHF_INJECTED)
         return CallNextHookEx(g_hook, code, wp, lp);
@@ -312,21 +310,25 @@ static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
         || (vk == VK_SPACE && (GetAsyncKeyState(VK_MENU) < 0 || GetAsyncKeyState(VK_SHIFT) < 0)))
         return CallNextHookEx(g_hook, code, wp, lp);
 
-    if (g_open) {
+    if (HookIsOpen()) {
         if (PreviewOwnsKeys() || !KeysAreOurs())
             return CallNextHookEx(g_hook, code, wp, lp);
         if (zoom) {
             /* only with the viewer focused: in Explorer these are type-ahead */
             if (GetForegroundWindow() != g_hwndViewer)
                 return CallNextHookEx(g_hook, code, wp, lp);
-            PostMessageW(tray, WM_ZOOM_PREVIEW, (WPARAM)zoom, 0);
+            if (!PostMessageW(tray, WM_ZOOM_PREVIEW, (WPARAM)zoom, 0))
+                return CallNextHookEx(g_hook, code, wp, lp);
         } else if (vk == VK_SPACE) {
+            if (!PostMessageW(tray, WM_HIDE_PREVIEW, 0, 0))
+                return CallNextHookEx(g_hook, code, wp, lp);
             s_spaceTaken = TRUE;
-            PostMessageW(tray, WM_HIDE_PREVIEW, 0, 0);
-        } else if (vk == VK_ESCAPE)
-            PostMessageW(tray, WM_HIDE_PREVIEW, 0, 0);
-        else
-            PostMessageW(tray, WM_NAV_FILE, (WPARAM)(vk == VK_LEFT ? -1 : 1), 0);
+        } else if (vk == VK_ESCAPE) {
+            if (!PostMessageW(tray, WM_HIDE_PREVIEW, 0, 0))
+                return CallNextHookEx(g_hook, code, wp, lp);
+        } else if (!PostMessageW(tray, WM_NAV_FILE, (WPARAM)(vk == VK_LEFT ? -1 : 1), 0)) {
+            return CallNextHookEx(g_hook, code, wp, lp);
+        }
         return 1;
     }
 
@@ -334,10 +336,12 @@ static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
         HWND fg = nullptr;
         if (IsExplorerOrDesktopActive(&fg) && fg && !IsUserTypingText(fg)
             && !IsFullScreenApp(fg)) {
-            s_spaceTaken = TRUE;
-            /* No COM here — UI thread resolves the path (Peekie / PeekIt). */
-            PostMessageW(tray, WM_SHOW_PREVIEW, (WPARAM)fg, 0);  /* anchor monitor */
-            return 1;
+            /* No COM here — UI thread resolves the path (Peekie / PeekIt).
+               Don't eat Space if the tray window is already going away. */
+            if (PostMessageW(tray, WM_SHOW_PREVIEW, (WPARAM)fg, 0)) {
+                s_spaceTaken = TRUE;
+                return 1;
+            }
         }
     }
     return CallNextHookEx(g_hook, code, wp, lp);
@@ -347,9 +351,10 @@ static DWORD WINAPI HookThread(LPVOID)
 {
     g_hookThread = GetCurrentThreadId();
     g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, LLKey, GetModuleHandleW(nullptr), 0);
+    MSG msg;
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); /* ensure PostThreadMessage works */
     if (g_hookReady) SetEvent(g_hookReady);
 
-    MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -361,32 +366,45 @@ static DWORD WINAPI HookThread(LPVOID)
 
 void HookInstall()
 {
-    if (g_hookThread || g_hookThreadH) return;
+    if (g_hookThreadH) {
+        const DWORD state = WaitForSingleObject(g_hookThreadH, 0);
+        if (state == WAIT_TIMEOUT) return;
+        CloseHandle(g_hookThreadH);
+        g_hookThreadH = nullptr;
+        g_hookThread = 0;
+    }
     g_hookReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!g_hookReady) return;
     g_hookThreadH = CreateThread(nullptr, 128 * 1024, HookThread, nullptr, 0, nullptr);
     if (g_hookThreadH) {
         /* HIGHEST is plenty for LL-hook message pumping (the hook timeout
-           budget is ~300 ms); TIME_CRITICAL (15) would preempt the system's
-           own multimedia threads on every keystroke. */
+           budget is ~300 ms); TIME_CRITICAL would starve multimedia threads. */
         SetThreadPriority(g_hookThreadH, THREAD_PRIORITY_HIGHEST);
+        WaitForSingleObject(g_hookReady, INFINITE);
     }
-    if (g_hookReady) {
-        WaitForSingleObject(g_hookReady, 3000);
-        CloseHandle(g_hookReady);
-        g_hookReady = nullptr;
+    CloseHandle(g_hookReady);
+    g_hookReady = nullptr;
+    if (!g_hookThreadH || !g_hook) {
+        if (g_hookThreadH) {
+            PostThreadMessageW(g_hookThread, WM_QUIT, 0, 0);
+            WaitForSingleObject(g_hookThreadH, INFINITE);
+            CloseHandle(g_hookThreadH);
+            g_hookThreadH = nullptr;
+        }
+        g_hookThread = 0;
     }
 }
 
-void HookNotifyClosed() { g_open = FALSE; }
-void HookSetOpen(BOOL on) { g_open = on; }
+void HookNotifyClosed() { InterlockedExchange(&g_open, FALSE); }
+void HookSetOpen(BOOL on) { InterlockedExchange(&g_open, on ? TRUE : FALSE); }
 
 void HookUninstall()
 {
-    g_open = FALSE;
+    InterlockedExchange(&g_open, FALSE);
     if (g_hookThread)
         PostThreadMessageW(g_hookThread, WM_QUIT, 0, 0);
     if (g_hookThreadH) {
-        WaitForSingleObject(g_hookThreadH, 3000);
+        WaitForSingleObject(g_hookThreadH, INFINITE);
         CloseHandle(g_hookThreadH);
         g_hookThreadH = nullptr;
     }

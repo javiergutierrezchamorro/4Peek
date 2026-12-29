@@ -3,7 +3,8 @@
    code: the caller supplies random access to the file, only the needed parts
    are read. Two readers share the callback + kind:
 
-   4PeekOoxml.cpp — ZIP-based packages (OOXML, ODF, EPUB) + plain ZIP listing.
+   4PeekOoxml.cpp — ZIP-based packages (OOXML, ODF, EPUB), ZIP/TAR/GZIP
+                     listings and DBF table decoding.
    4PeekCfb.cpp   — OLE2 compound files (PPT/XLS/MSG) with their record scans.
 
    Text carries inline style markers (1 control char, stripped by the viewer's
@@ -43,7 +44,13 @@ enum OoxKind {
     OOX_CSV,         /* csv tsv: parsed into a sheet   */
     OOX_RTF,         /* rtf: styled text (own parser)  */
     OOX_EML,         /* eml mht mhtml: MIME text       */
-    OOX_TAR          /* tar: content listing           */
+    OOX_TAR,         /* tar: content listing           */
+    OOX_GZ,          /* gzip: decompressed text / tar  */
+    OOX_TGZ,         /* tgz / tar.gz: gzip-compressed TAR listing */
+    OOX_DBF,         /* dBase / FoxPro DBF table       */
+    OOX_DBF_GZ,      /* gzip-compressed DBF table      */
+    OOX_NDJSON,      /* newline-delimited JSON grid    */
+    OOX_ACCDB        /* Access database (ODBC provider) */
 };
 
 /* documents the RichEdit view renders (4PeekRich.inl) */
@@ -99,6 +106,9 @@ bool OoxSheetToGrid(OoxRead read, void* ctx, unsigned long long size,
 bool CfbSheetToGrid(OoxRead read, void* ctx, unsigned long long size,
                     OoxKind kind, OoxSheet& out);      /* OOX_XLS */
 bool OoxCsvToGrid(const WCHAR* text, size_t chars, OoxSheet& out);
+bool OoxDbfToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& out);
+bool OoxGzipDbfToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& out);
+bool OoxNdjsonToGrid(const WCHAR* text, size_t chars, OoxSheet& out);
 
 /* append one parsed sheet + its Ctrl+F text (used by the CFB reader too) */
 void OoxSheetAdd(OoxSheet& s, const std::wstring& name, OoxGrid& g, bool more);

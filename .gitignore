@@ -12,3 +12,8 @@ Debug/
 *.obj
 *.iobj
 *.ipdb
+# 4Peek self-update staging / rollback files
+*.tmp
+*.new
+*.old
+*.failed
