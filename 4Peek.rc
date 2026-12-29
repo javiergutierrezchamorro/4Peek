@@ -1,0 +1,74 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include "resource.h"
+
+IDI_4PEEK ICON "4Peek.ico"
+
+IDD_ABOUTBOX DIALOGEX 0, 0, 300, 158
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "About 4Peek"
+FONT 9, "Segoe UI"
+BEGIN
+    ICON            IDI_4PEEK,IDC_ABOUT_ICON,16,16,20,20
+    LTEXT           "4Peek",IDC_ABOUT_TITLE,48,12,236,16
+    LTEXT           "",IDC_ABOUT_VER,48,30,236,10
+    LTEXT           "",IDC_ABOUT_DESC,48,42,236,10
+    LTEXT           "",IDC_ABOUT_COPY,48,58,236,10
+    LTEXT           "",IDC_ABOUT_SYS,48,72,236,22
+    LTEXT           "",IDC_ABOUT_RENDERER,48,96,236,22
+    LTEXT           "",IDC_ABOUT_CC,48,121,236,10
+    DEFPUSHBUTTON   "OK",IDOK,234,138,50,14
+END
+
+1 VERSIONINFO
+FILEVERSION 0,5,2,0
+PRODUCTVERSION 0,5,2,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "Javier Gutiérrez Chamorro"
+            VALUE "FileDescription", "4Peek - spacebar file previewer"
+            VALUE "FileVersion", "0.5.2"
+            VALUE "InternalName", "4Peek"
+            VALUE "LegalCopyright", "Copyright © 2026 Javier Gutiérrez Chamorro (MIT License)"
+            VALUE "OriginalFilename", "4Peek.exe"
+            VALUE "ProductName", "4Peek"
+            VALUE "ProductVersion", "0.5.2"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+
+
+IDD_OPTIONSBOX DIALOGEX 0, 0, 280, 204
+STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "Options"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "Theme",IDC_OPT_THEME_L,10,10,80,10
+    COMBOBOX        IDC_OPT_THEME,92,8,178,60,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Language",IDC_OPT_LANG_L,10,26,80,10
+    COMBOBOX        IDC_OPT_LANG,92,24,178,170,CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "Text buffer (KB)",IDC_OPT_MAXTEXT_L,10,44,80,10
+    EDITTEXT        IDC_OPT_MAXTEXT,92,42,50,12,ES_NUMBER | ES_AUTOHSCROLL
+    AUTOCHECKBOX    "Always on top",IDC_OPT_TOPMOST,10,62,260,10
+    AUTOCHECKBOX    "Close on focus loss",IDC_OPT_AUTOCLOSE,10,76,260,10
+    AUTOCHECKBOX    "Confirm before deleting",IDC_OPT_CONFIRMDEL,10,90,260,10
+    AUTOCHECKBOX    "Details tooltip inside the preview window",IDC_OPT_TIP,10,104,260,10
+    AUTOCHECKBOX    "Film strip (bottom bar)",IDC_OPT_STRIP,10,118,260,10
+    AUTOCHECKBOX    "Fit window to image",IDC_OPT_AUTOFIT,10,132,260,10
+    AUTOCHECKBOX    "Show hover cards",IDC_OPT_HOVER,10,146,260,10
+    AUTOCHECKBOX    "Start with Windows",IDC_OPT_STARTUP,10,160,260,10
+    DEFPUSHBUTTON   "OK",IDOK,166,182,50,14
+    PUSHBUTTON      "Cancel",IDCANCEL,220,182,50,14
+END

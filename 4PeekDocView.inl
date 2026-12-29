@@ -1,0 +1,156 @@
+/*
+ * 4PeekDocView.inl — Word / ODT / RTF / Markdown / FB2 pages in the RichEdit
+ * that ships with Windows (msftedit.dll). Included by 4PeekViewer.cpp.
+ * The child is a centered white "page" over a gray desk, like Word.
+ */
+
+static HWND g_hDoc = nullptr;
+static int  g_docPageTw = 11906, g_docMarTw = 1440;
+
+/* documents are untrusted: never let RichEdit create an OLE object */
+struct DocNoOle : IRichEditOleCallback {
+    STDMETHODIMP QueryInterface(REFIID, void** p) override { *p = this; return S_OK; }
+    STDMETHODIMP_(ULONG) AddRef() override { return 1; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP GetNewStorage(LPSTORAGE*) override { return E_FAIL; }
+    STDMETHODIMP GetInPlaceContext(LPOLEINPLACEFRAME*, LPOLEINPLACEUIWINDOW*, LPOLEINPLACEFRAMEINFO) override { return E_FAIL; }
+    STDMETHODIMP ShowContainerUI(BOOL) override { return E_FAIL; }
+    STDMETHODIMP QueryInsertObject(LPCLSID, LPSTORAGE, LONG) override { return E_FAIL; }
+    STDMETHODIMP DeleteObject(LPOLEOBJECT) override { return S_OK; }
+    STDMETHODIMP QueryAcceptData(LPDATAOBJECT, CLIPFORMAT*, DWORD, BOOL, HGLOBAL) override { return E_FAIL; }
+    STDMETHODIMP ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
+    STDMETHODIMP GetClipboardData(CHARRANGE*, DWORD, LPDATAOBJECT*) override { return E_NOTIMPL; }
+    STDMETHODIMP GetDragDropEffect(BOOL, DWORD, LPDWORD) override { return E_NOTIMPL; }
+    STDMETHODIMP GetContextMenu(WORD, LPOLEOBJECT, CHARRANGE*, HMENU*) override { return E_NOTIMPL; }
+};
+static DocNoOle g_docNoOle;
+
+/* keys the viewer owns still work after a click inside the page */
+static LRESULT CALLBACK DocSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
+{
+    const HWND parent = GetParent(h);
+    const BOOL ctrl = GetKeyState(VK_CONTROL) < 0;
+    switch (msg) {
+    case WM_KEYDOWN:
+        if (!g_findOn && (wp == VK_UP || wp == VK_DOWN || wp == VK_PRIOR || wp == VK_NEXT ||
+                          wp == VK_HOME || wp == VK_END)) {
+            const WPARAM cmd = wp == VK_UP ? SB_LINEUP : wp == VK_DOWN ? SB_LINEDOWN :
+                               wp == VK_PRIOR ? SB_PAGEUP : wp == VK_NEXT ? SB_PAGEDOWN :
+                               wp == VK_HOME ? SB_TOP : SB_BOTTOM;
+            SendMessageW(h, WM_VSCROLL, cmd, 0);
+            return 0;
+        }
+        if (ctrl && (wp == L'C' || wp == L'A')) {
+            CHARRANGE cr = {};
+            SendMessageW(h, EM_EXGETSEL, 0, (LPARAM)&cr);
+            if (wp == L'A' || cr.cpMax != cr.cpMin) break; /* copy the selected text */
+        }
+        SendMessageW(parent, msg, wp, lp);
+        return 0;
+    case WM_SYSKEYDOWN:
+        if (wp == VK_LEFT || wp == VK_RIGHT) { SendMessageW(parent, msg, wp, lp); return 0; }
+        break;
+    case WM_CHAR:
+        if (g_findOn) SendMessageW(parent, msg, wp, lp);
+        if (wp != 3 && wp != 1) return 0;
+        break;
+    case WM_MOUSEWHEEL:
+        if (ctrl) { SendMessageW(parent, msg, wp, lp); return 0; }
+        break;
+    case WM_CONTEXTMENU:
+    case WM_DROPFILES:
+        return SendMessageW(parent, msg, msg == WM_CONTEXTMENU ? (WPARAM)parent : wp, lp);
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+static void DocDestroy()
+{
+    if (g_hDoc) { DestroyWindow(g_hDoc); g_hDoc = nullptr; }
+}
+
+/* page width, margins and zoom follow the window */
+static void DocPlace(HWND hwnd)
+{
+    if (!g_hDoc) return;
+    const RECT cr = ContentRect(hwnd);
+    const double z = MaxVal(0.4, MinVal(4.0, g_zoom));
+    const int gap = MulDiv(12, g_dpi, 96), sb = GetSystemMetrics(SM_CXVSCROLL);
+    const int top = cr.top + gap + (g_findOn ? MulDiv(32, g_dpi, 96) : 0);
+    const int page = (int)(MulDiv(g_docPageTw, g_dpi, 1440) * z) + sb;
+    const int w = MaxVal(50, MinVal(page, (int)(cr.right - cr.left) - 2 * gap));
+    MoveWindow(g_hDoc, cr.left + (cr.right - cr.left - w) / 2, top, w, MaxVal(20, (int)cr.bottom - top), TRUE);
+    RECT in; GetClientRect(g_hDoc, &in);
+    const int m = MaxVal(gap, MinVal((int)(MulDiv(g_docMarTw, g_dpi, 1440) * z), (int)in.right / 10));
+    in.left += m; in.right -= m; in.top += gap;
+    SendMessageW(g_hDoc, EM_SETRECT, 0, (LPARAM)&in);
+    SendMessageW(g_hDoc, EM_SETZOOM, (WPARAM)(int)(z * 100), 100);
+}
+
+struct DocStream { const char* p; size_t left; };
+
+static DWORD CALLBACK DocStreamIn(DWORD_PTR cookie, LPBYTE buf, LONG cb, LONG* done)
+{
+    DocStream* s = (DocStream*)cookie;
+    const size_t n = MinVal((size_t)cb, s->left);
+    memcpy(buf, s->p, n);
+    s->p += n; s->left -= n;
+    *done = (LONG)n;
+    return 0;
+}
+
+static BOOL DocCreate(HWND hwnd, const char* rtf, size_t n)
+{
+    static HMODULE msftedit = LoadLibraryExW(L"msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    DocDestroy();
+    if (!msftedit || !rtf) return FALSE;
+    g_hDoc = CreateWindowExW(0, L"RICHEDIT50W", L"",
+        WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_NOHIDESEL,
+        0, 0, 100, 100, hwnd, nullptr, g_hInst, nullptr);
+    if (!g_hDoc) return FALSE;
+    SendMessageW(g_hDoc, EM_SETOLECALLBACK, 0, (LPARAM)&g_docNoOle);
+    SendMessageW(g_hDoc, EM_SETBKGNDCOLOR, 0, RGB(255, 255, 255));
+    SendMessageW(g_hDoc, EM_EXLIMITTEXT, 0, 0x7FFFFFF);
+    SendMessageW(g_hDoc, EM_SETTARGETDEVICE, 0, 0); /* wrap to the window */
+    SetWindowSubclass(g_hDoc, DocSubclass, 1, 0);
+    RevokeDragDrop(g_hDoc);
+    DragAcceptFiles(g_hDoc, TRUE);
+    DocPlace(hwnd); /* width first: the text is laid out once */
+    DocStream s = { rtf, n };
+    EDITSTREAM es = { (DWORD_PTR)&s, 0, DocStreamIn };
+    SendMessageW(g_hDoc, EM_STREAMIN, SF_RTF, (LPARAM)&es);
+    CHARRANGE top = { 0, 0 };
+    SendMessageW(g_hDoc, EM_EXSETSEL, 0, (LPARAM)&top);
+    SendMessageW(g_hDoc, WM_VSCROLL, SB_TOP, 0);
+    ShowWindow(g_hDoc, SW_SHOWNA);
+    return TRUE;
+}
+
+/* Ctrl+F: match positions are RichEdit character indexes */
+static void DocFindCollect()
+{
+    g_findCount = 0;
+    if (!g_findN) return;
+    FINDTEXTEXW f = {};
+    f.chrg.cpMin = 0; f.chrg.cpMax = -1;
+    f.lpstrText = g_find;
+    while (g_findCount < 10000 && SendMessageW(g_hDoc, EM_FINDTEXTEXW, FR_DOWN, (LPARAM)&f) >= 0) {
+        if (g_findCount >= g_findCap) {
+            const int nc = g_findCap ? g_findCap * 2 : 4096;
+            int* nf = g_findOff ? (int*)HeapReAlloc(GetProcessHeap(), 0, g_findOff, nc * sizeof(int))
+                                : (int*)HeapAlloc(GetProcessHeap(), 0, nc * sizeof(int));
+            if (!nf) break;
+            g_findOff = nf; g_findCap = nc;
+        }
+        g_findOff[g_findCount++] = f.chrgText.cpMin;
+        f.chrg.cpMin = f.chrgText.cpMax;
+    }
+}
+
+static void DocFindShow()
+{
+    if (!g_findCount) return;
+    const CHARRANGE r = { g_findOff[g_findCur], g_findOff[g_findCur] + g_findN };
+    SendMessageW(g_hDoc, EM_EXSETSEL, 0, (LPARAM)&r);
+    SendMessageW(g_hDoc, EM_SCROLLCARET, 0, 0);
+}

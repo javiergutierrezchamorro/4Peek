@@ -1,0 +1,1034 @@
+/*
+ * 4Peek.cpp — tray window, settings, language, Options/About dialogs
+ */
+
+#include "4Peek.h"
+#include "resource.h"
+#include <string.h>
+
+Settings  g_settings = {};
+HINSTANCE g_hInst = nullptr;
+HWND      g_hwndTray = nullptr;
+HWND      g_hwndViewer = nullptr;
+WCHAR     g_path[LONG_PATH] = {};
+
+static ULONG_PTR g_gdiToken = 0;
+static volatile BOOL g_gdiUp = FALSE;
+static NOTIFYICONDATAW g_nid = {};
+
+void GdiplusEnsure()
+{
+    if (g_gdiUp) return;
+    /* UI, hover and pool threads reach this concurrently: start exactly once */
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, [](PINIT_ONCE, PVOID, PVOID*) -> BOOL {
+        Gdiplus::GdiplusStartupInput gsi;
+        g_gdiUp = Gdiplus::GdiplusStartup(&g_gdiToken, &gsi, nullptr) == Gdiplus::Ok;
+        return TRUE;
+    }, nullptr, nullptr);
+}
+
+void TrimWorkingSet()
+{
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
+
+struct Str { const WCHAR* k; const WCHAR* v; };
+static const Str g_en[] = {
+    { L"Quit",        L"Quit" },
+    { L"StartupOn",   L"Start with Windows" },
+    { L"About",       L"About 4Peek" },
+    { L"AboutTxt",    L"4Peek " APP_VERSION L"\nNative spacebar file preview.\nMIT License." },
+    { L"Size",        L"Size" },
+    { L"Version",     L"Version" },
+    { L"Built",       L"Built" },
+    { L"Running on",  L"Running on" },
+    { L"Compiler",    L"Compiler" },
+    { L"Desc",        L"Native spacebar file previewer" },
+    { L"OK",          L"OK" },
+    /* chrome (PowerToys Peek style title bar) */
+    { L"OpenWith",    L"Open with" },
+    { L"OpenWithTip", L"Open with the default app (Enter)" },
+    { L"Pin",         L"Pin" },
+    { L"PinTip",      L"Pin — keeps size and position, always on top" },
+    { L"UnpinTip",    L"Unpin — restore automatic size and position" },
+    { L"PrevTip",     L"Previous file (\x2190)" },
+    { L"NextTip",     L"Next file (\x2192)" },
+    { L"DeleteTip",   L"Move to Recycle Bin (Del)" },
+    { L"MinimizeTip", L"Minimize" },
+    { L"MaximizeTip", L"Maximize" },
+    { L"RestoreTip",  L"Restore" },
+    { L"CloseTip",    L"Close (Esc)" },
+    { L"ZoomInTip",   L"Zoom in (+)" },
+    { L"ZoomOutTip",  L"Zoom out (\x2212)" },
+    { L"Zoom100Tip",  L"Real size (0) \x2014 double-click: fit (1)" },
+    /* keys / context menu */
+    { L"Close",       L"Close" },
+    { L"OpenFile",    L"Open file" },
+    { L"CopyPath",    L"Copy path" },
+    { L"CopyImage",   L"Copy image" },
+    { L"RotLeft",     L"Rotate left (L)" },
+    { L"RotRight",    L"Rotate right (R)" },
+    { L"Reveal",      L"Show in folder (Ctrl+L)" },
+    { L"Delete",      L"Delete (Del)" },
+    { L"Wrap",        L"Wrap text (W)" },
+    { L"KeyClose",    L"Space / Esc     Close" },
+    { L"KeyNav",      L"Left / Right    Prev / next file" },
+    { L"KeyScroll",   L"Up / Down       Scroll" },
+    { L"KeyNavAlt",   L"Alt+Left/Right  Prev / next" },
+    { L"KeyZoomW",    L"Ctrl+Wheel      Zoom at cursor" },
+    { L"KeyZoomK",    L"+ / - / 0 / 1   Zoom in / out / 100% / fit" },
+    { L"KeyPan",      L"Drag            Pan image" },
+    { L"KeyCopy",     L"Ctrl+C          Copy path or image" },
+    { L"KeyReveal",   L"Ctrl+L          Show in folder" },
+    { L"KeyOpen",     L"Enter           Open with default app" },
+    { L"KeyDelete",   L"Del             Move to Recycle Bin" },
+    { L"KeyWrap",     L"W               Wrap text" },
+    { L"KeyRotate",   L"L / R           Rotate image" },
+    { L"KeyFind",     L"Ctrl+F          Search text (Enter/F3 next)" },
+    { L"KeyPick",     L"Ctrl+O          Choose a file" },
+    { L"KeyFull",     L"F11             Fullscreen" },
+    { L"Fullscreen",  L"Fullscreen (F11)" },
+    { L"PickFile",    L"Choose a file (Ctrl+O)" },
+    { L"AllFiles",    L"All files" },
+    /* delete (Peek) */
+    { L"DelTitle",    L"Delete file" },
+    { L"DelMsg",      L"Do you want to move \x201C%s\x201D to the Recycle Bin?" },
+    { L"DontWarn",    L"Don't show this warning again" },
+    /* metadata tooltip / fallback card (Peek) */
+    { L"Modified",    L"Modified" },
+    { L"Type",        L"Type" },
+    { L"Name",        L"Name" },
+    { L"Description", L"Description" },
+    { L"Organization",L"Organization" },
+    { L"Product",     L"Product" },
+    { L"Copyright",   L"Copyright" },
+    { L"Items",       L"items" },
+    { L"ListTrunc",   L"(list truncated \x2014 showing the first %d)" },
+    { L"FolderNav",   L"Folder \x2014 %llu files \x2022 %llu folders \x2022 %s" },
+    /* tray */
+    { L"TopMost",     L"Always on top" },
+    { L"ConfirmDel",  L"Confirm before deleting" },
+    { L"Language",    L"Language" },
+    { L"LangAuto",    L"Automatic" },
+    { L"Location", L"Location" },
+    { L"Created", L"Created" },
+    { L"Accessed", L"Accessed" },
+    { L"Attributes", L"Attributes" },
+    { L"AttrReadOnly", L"Read-only" },
+    { L"AttrHidden", L"Hidden" },
+    { L"AttrSystem", L"System" },
+    { L"AttrCompressed", L"Compressed" },
+    { L"AttrEncrypted", L"Encrypted" },
+    { L"Title", L"Title" },
+    { L"Author", L"Author" },
+    { L"Duration", L"Duration" },
+    { L"Dimensions", L"Dimensions" },
+    { L"Pages", L"Pages" },
+    { L"Sheets", L"Sheets" },
+    { L"Slides", L"Slides" },
+    /* options dialog */
+    { L"Options",     L"Options..." },
+    { L"Cancel",      L"Cancel" },
+    { L"Theme",       L"Theme" },
+    { L"ThemeAuto",   L"Automatic" },
+    { L"ThemeLight",  L"Light" },
+    { L"ThemeDark",   L"Dark" },
+    { L"AutoClose",   L"Close on focus loss" },
+    { L"PreviewTooltip", L"Details tooltip inside the preview window" },
+    { L"FilmStrip",   L"Film strip (bottom bar)" },
+    { L"AutoFitImage",L"Fit window to image" },
+    { L"MaxText",     L"Text buffer (KB)" },
+    { L"HoverCards",  L"Hover cards over files in Explorer" },
+    { L"Find",        L"Search text (Ctrl+F)" },
+    { L"FindPh",      L"Type to search \x2026 Enter: next \x2022 Esc: close" },
+    { L"HoverHint",   L"Space \x2014 open preview" },
+    { L"TipTheme",    L"Follow Windows, or force light/dark for the preview window, title bar, strip and hover cards." },
+    { L"TipLang",     L"Interface language. Automatic follows the system language; English is built in; the others load the matching 4Peek-*.ini next to the EXE." },
+    { L"TipMaxText",  L"How many bytes of a text/code file are loaded and shown. Larger files show only the first part. Accepted range: 64-102400 KB." },
+    { L"TipTopMost",  L"The preview window stays above all windows while open. Off = normal z-order (it can go behind Explorer when you click it). Pin overrides this per preview." },
+    { L"TipAutoClose",L"Hide the preview automatically when it loses focus (click elsewhere or open the file). Same as PowerToys Peek." },
+    { L"TipConfirmDel", L"Ask before moving a file to the Recycle Bin with Del. The confirmation dialog can switch itself off via 'don't show again'." },
+    { L"TipTooltip",  L"Show a metadata card when the mouse hovers over the preview content: full path, type, size, modified date." },
+    { L"TipStrip",    L"Bottom bar with the files of the folder: click a chip to jump to that file, mouse wheel scrolls the strip, current file highlighted." },
+    { L"TipAutoFit",  L"Resize the preview window to the image size when it opens, unless pinned or maximized. Limit: 85% of the screen." },
+    { L"TipHover",    L"Hover a file in Explorer for ~0.3 s to see a preview card next to the cursor (thumbnail + details). Hover + Space previews that file even if it is not selected." },
+    { L"TipStartup",  L"Start 4Peek automatically when you log into Windows (HKCU Run key)." },
+    { nullptr, nullptr }
+};
+
+#define CAT_MAX 200
+#define CAT_LEN 384
+static WCHAR g_cat[CAT_MAX][2][CAT_LEN];
+static int   g_catN = 0;
+
+const WCHAR* Tr(const WCHAR* key)
+{
+    for (int i = 0; i < g_catN; ++i)
+        if (wcscmp(g_cat[i][0], key) == 0) return g_cat[i][1];
+    for (const Str* s = g_en; s->k; ++s)
+        if (wcscmp(s->k, key) == 0) return s->v;
+    return key;
+}
+
+
+/* Built-in Spanish if the .ini next to the EXE is missing. */
+static void ApplyBuiltinSpanish()
+{
+    if (g_catN > 0) return;
+    if (g_settings.Language == 1) return; /* user forced English */
+    if (PRIMARYLANGID(GetUserDefaultUILanguage()) != LANG_SPANISH) return;
+    static const Str es[] = {
+        { L"Quit",     L"Salir" },
+        { L"StartupOn", L"Iniciar con Windows" },
+        { L"Built",      L"Compilado" },
+        { L"Running on", L"Ejecutándose en" },
+        { L"Compiler",   L"Compilador" },
+        { L"Desc",       L"Vista previa nativa con la barra espaciadora" },
+        { L"OK",         L"Aceptar" },
+        { L"About",    L"Acerca de 4Peek" },
+        { L"AboutTxt", L"4Peek — vista previa nativa con la barra espaciadora.\nLicencia MIT." },
+        { L"Size",     L"Tamaño" },
+        { L"Version",  L"Versión" },
+        { L"OpenWith",    L"Abrir con" },
+        { L"OpenWithTip", L"Abrir con la aplicación predeterminada (Entrar)" },
+        { L"Pin",         L"Anclar" },
+        { L"PinTip",      L"Anclar — mantiene tamaño y posición, siempre visible" },
+        { L"UnpinTip",    L"Desanclar — tamaño y posición automáticos" },
+        { L"PrevTip",     L"Archivo anterior (\x2190)" },
+        { L"NextTip",     L"Archivo siguiente (\x2192)" },
+        { L"DeleteTip",   L"Mover a la papelera (Supr)" },
+        { L"MinimizeTip", L"Minimizar" },
+        { L"MaximizeTip", L"Maximizar" },
+        { L"RestoreTip",  L"Restaurar" },
+        { L"CloseTip",    L"Cerrar (Esc)" },
+        { L"ZoomInTip",   L"Ampliar (+)" },
+        { L"ZoomOutTip",  L"Reducir (\x2212)" },
+        { L"Zoom100Tip",  L"Tamaño real (0) \x2014 doble clic: ajustar (1)" },
+        { L"Close",       L"Cerrar" },
+        { L"OpenFile",    L"Abrir archivo" },
+        { L"CopyPath",    L"Copiar ruta" },
+        { L"CopyImage",   L"Copiar imagen" },
+        { L"RotLeft",     L"Rotar a la izquierda (L)" },
+        { L"RotRight",    L"Rotar a la derecha (R)" },
+        { L"Reveal",      L"Mostrar en la carpeta (Ctrl+L)" },
+        { L"Delete",      L"Eliminar (Supr)" },
+        { L"Wrap",        L"Ajuste de línea (W)" },
+        { L"KeyClose",    L"Espacio / Esc     Cerrar" },
+        { L"KeyNav",      L"Izq / Der       Anterior / siguiente" },
+        { L"KeyScroll",   L"Arriba / Abajo  Desplazar" },
+        { L"KeyNavAlt",   L"Alt+Izq/Der    Anterior / siguiente" },
+        { L"KeyZoomW",    L"Ctrl+Rueda     Zoom en el cursor" },
+        { L"KeyZoomK",    L"+ / - / 0 / 1   Ampliar / reducir / 100 % / ajustar" },
+        { L"KeyPan",      L"Arrastrar       Desplazar imagen" },
+        { L"KeyCopy",     L"Ctrl+C          Copiar ruta o imagen" },
+        { L"KeyReveal",   L"Ctrl+L          Mostrar en la carpeta" },
+        { L"KeyOpen",     L"Entrar          Abrir con la app predeterminada" },
+        { L"KeyDelete",   L"Supr            Mover a la papelera" },
+        { L"KeyWrap",     L"W               Ajuste de línea" },
+        { L"KeyRotate",   L"L / R           Rotar imagen" },
+        { L"KeyFind",     L"Ctrl+F          Buscar texto (Entrar/F3 siguiente)" },
+        { L"KeyPick",     L"Ctrl+O          Elegir un archivo" },
+        { L"KeyFull",     L"F11             Pantalla completa" },
+        { L"Fullscreen",  L"Pantalla completa (F11)" },
+        { L"PickFile",    L"Elegir un archivo (Ctrl+O)" },
+        { L"AllFiles",    L"Todos los archivos" },
+        { L"DelTitle",    L"Eliminar archivo" },
+        { L"DelMsg",      L"\xBF Quieres mover \x201C%s\x201D a la papelera de reciclaje?" },
+        { L"DontWarn",    L"No volver a mostrar esta advertencia" },
+        { L"Modified",    L"Modificado" },
+        { L"Type",        L"Tipo" },
+        { L"Name",        L"Nombre" },
+        { L"Description", L"Descripción" },
+        { L"Organization",L"Organización" },
+        { L"Product",     L"Producto" },
+        { L"Copyright",   L"Copyright" },
+        { L"Items",       L"elementos" },
+        { L"Location", L"Ubicación" },
+        { L"Created", L"Creado" },
+        { L"Accessed", L"Último acceso" },
+        { L"Attributes", L"Atributos" },
+        { L"AttrReadOnly", L"Solo lectura" },
+        { L"AttrHidden", L"Oculto" },
+        { L"AttrSystem", L"Sistema" },
+        { L"AttrCompressed", L"Comprimido" },
+        { L"AttrEncrypted", L"Cifrado" },
+        { L"Title", L"Título" },
+        { L"Author", L"Autor" },
+        { L"Duration", L"Duración" },
+        { L"Dimensions", L"Dimensiones" },
+        { L"Pages", L"Páginas" },
+    { L"Sheets", L"Hojas" },
+    { L"Slides", L"Diapositivas" },
+        { L"ListTrunc",   L"(lista truncada — se muestran los primeros %d)" },
+        { L"FolderNav",   L"Carpeta — %llu archivos \x2022 %llu carpetas \x2022 %s" },
+        { L"TopMost",     L"Siempre visible" },
+        { L"ConfirmDel",  L"Confirmar antes de eliminar" },
+        { L"Language",    L"Idioma" },
+        { L"LangAuto",    L"Automático" },
+        { L"Options",     L"Opciones..." },
+        { L"Cancel",      L"Cancelar" },
+        { L"Theme",       L"Tema" },
+        { L"ThemeAuto",   L"Automático" },
+        { L"ThemeLight",  L"Claro" },
+        { L"ThemeDark",   L"Oscuro" },
+        { L"AutoClose",   L"Cerrar al perder el foco" },
+        { L"PreviewTooltip", L"Detalles al pasar el ratón por la vista previa" },
+        { L"FilmStrip",   L"Cinta de archivos (barra inferior)" },
+        { L"AutoFitImage",L"Ajustar ventana a la imagen" },
+        { L"MaxText",     L"Búfer de texto (KB)" },
+        { L"HoverCards",  L"Tarjetas al pasar el ratón en el Explorador" },
+        { L"Find",        L"Buscar texto (Ctrl+F)" },
+        { L"FindPh",      L"Escribe para buscar \x2026 Entrar: siguiente \x2022 Esc: cerrar" },
+        { L"HoverHint",   L"Espacio \x2014 abrir vista previa" },
+        { L"TipTheme",    L"Sigue Windows o fuerza claro/oscuro en la ventana de vista previa, la barra de título, la cinta y las tarjetas." },
+        { L"TipLang",     L"Idioma de la interfaz. Automático usa el idioma del sistema; el inglés está integrado; los demás cargan el 4Peek-*.ini junto al EXE." },
+        { L"TipMaxText",  L"Cuántos bytes de un archivo de texto/código se cargan y muestran. Los archivos mayores muestran solo el principio. Rango admitido: 64-102400 KB." },
+        { L"TipTopMost",  L"La ventana de vista previa se mantiene sobre todas las ventanas mientras está abierta. Desactivado = orden Z normal (puede quedar detrás del Explorador al hacer clic). Anclar lo fuerza por vista previa." },
+        { L"TipAutoClose",L"Oculta la vista previa automáticamente al perder el foco (clic en otra parte o abrir el archivo). Igual que PowerToys Peek." },
+        { L"TipConfirmDel", L"Pregunta antes de mover un archivo a la papelera con Supr. El diálogo puede desactivarse solo con «no volver a mostrar»." },
+        { L"TipTooltip",  L"Muestra una tarjeta de metadatos al pasar el ratón sobre el contenido de la vista previa: ruta completa, tipo, tamaño y fecha." },
+        { L"TipStrip",    L"Barra inferior con los archivos de la carpeta: clic en un chip para saltar a ese archivo, la rueda la desplaza y el archivo actual queda resaltado." },
+        { L"TipAutoFit",  L"Redimensiona la ventana de vista previa al tamaño de la imagen al abrirla, salvo si está anclada o maximizada. Límite: 85 % de la pantalla." },
+        { L"TipHover",    L"Al pasar el ratón ~0,3 s sobre un archivo del Explorador se muestra una tarjeta junto al cursor (miniatura + detalles). Espacio la abre en vista previa aunque no esté seleccionada." },
+        { L"TipStartup",  L"Inicia 4Peek automáticamente al iniciar sesión en Windows (clave Run de HKCU)." },
+        { nullptr, nullptr }
+    };
+    for (const Str* s = es; s->k && g_catN < CAT_MAX; ++s) {
+        wcsncpy_s(g_cat[g_catN][0], CAT_LEN, s->k, _TRUNCATE);
+        wcsncpy_s(g_cat[g_catN][1], CAT_LEN, s->v, _TRUNCATE);
+        ++g_catN;
+    }
+}
+
+/* Language setting: 0 = automatic, 1 = English, then this table. */
+static const struct { const WCHAR* code; const WCHAR* name; } g_langs[] = {
+    { L"es",    L"Espa\u00F1ol" },
+    { L"de",    L"Deutsch" },
+    { L"fr",    L"Fran\u00E7ais" },
+    { L"it",    L"Italiano" },
+    { L"ja",    L"\u65E5\u672C\u8A9E" },
+    { L"ko",    L"\uD55C\uAD6D\uC5B4" },
+    { L"nl",    L"Nederlands" },
+    { L"pl",    L"Polski" },
+    { L"pt-BR", L"Portugu\u00EAs (Brasil)" },
+    { L"pt",    L"Portugu\u00EAs" },
+    { L"ru",    L"\u0420\u0443\u0441\u0441\u043A\u0438\u0439" },
+    { L"uk",    L"\u0423\u043A\u0440\u0430\u0457\u043D\u0441\u044C\u043A\u0430" },
+    { L"zh-TW", L"\u7E41\u9AD4\u4E2D\u6587" },
+    { L"zh",    L"\u7B80\u4F53\u4E2D\u6587" },
+};
+
+void ApplyLanguage()
+{
+    g_catN = 0;
+    /* Zen-Peek style forced pick; 0 = follow the system UI language. */
+    if (g_settings.Language == 1) return; /* English (built-in) */
+
+    const WCHAR* code = nullptr;
+    if (g_settings.Language >= 2 && g_settings.Language < 2 + (int)_countof(g_langs)) {
+        code = g_langs[g_settings.Language - 2].code;
+    } else {
+        const LANGID lid = GetUserDefaultUILanguage();
+        switch (PRIMARYLANGID(lid)) {
+        case LANG_SPANISH:    code = L"es"; break;
+        case LANG_GERMAN:     code = L"de"; break;
+        case LANG_FRENCH:     code = L"fr"; break;
+        case LANG_ITALIAN:    code = L"it"; break;
+        case LANG_JAPANESE:   code = L"ja"; break;
+        case LANG_KOREAN:     code = L"ko"; break;
+        case LANG_DUTCH:      code = L"nl"; break;
+        case LANG_POLISH:     code = L"pl"; break;
+        case LANG_PORTUGUESE: code = SUBLANGID(lid) == SUBLANG_PORTUGUESE_BRAZILIAN ? L"pt-BR" : L"pt"; break;
+        case LANG_RUSSIAN:    code = L"ru"; break;
+        case LANG_UKRAINIAN:  code = L"uk"; break;
+        case LANG_CHINESE: { /* Taiwan, Hong Kong and Macau write Traditional */
+            const WORD sub = SUBLANGID(lid);
+            code = sub == SUBLANG_CHINESE_TRADITIONAL || sub == SUBLANG_CHINESE_HONGKONG
+                   || sub == SUBLANG_CHINESE_MACAU ? L"zh-TW" : L"zh";
+            break;
+        }
+        default: return;
+        }
+    }
+    WCHAR name[32];
+    swprintf_s(name, L"4Peek-%s.ini", code);
+
+    /* Always load from the folder of the EXE (not the CWD). */
+    WCHAR path[MAX_PATH];
+    GetModuleFileNameW(nullptr, path, MAX_PATH);
+    PathRemoveFileSpecW(path);
+    PathAppendW(path, name);
+
+    /* Language files are UTF-8 (no BOM required). */
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    DWORD sz = GetFileSize(h, nullptr);
+    if (sz == 0 || sz > 1 << 20) { CloseHandle(h); return; }
+    char* raw = (char*)HeapAlloc(GetProcessHeap(), 0, sz + 1);
+    if (!raw) { CloseHandle(h); return; }
+    DWORD rd = 0;
+    ReadFile(h, raw, sz, &rd, nullptr);
+    CloseHandle(h);
+    raw[rd] = 0;
+
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, raw, (int)rd, nullptr, 0);
+    WCHAR* wbuf = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, (wlen + 1) * 2);
+    if (!wbuf) { HeapFree(GetProcessHeap(), 0, raw); return; }
+    MultiByteToWideChar(CP_UTF8, 0, raw, (int)rd, wbuf, wlen);
+    wbuf[wlen] = 0;
+    HeapFree(GetProcessHeap(), 0, raw);
+
+    WCHAR* ctx = nullptr;
+    for (WCHAR* line = wcstok_s(wbuf, L"\r\n", &ctx); line && g_catN < CAT_MAX; line = wcstok_s(nullptr, L"\r\n", &ctx)) {
+        if (line[0] == 0 || line[0] == L';' || line[0] == L'[') continue;
+        WCHAR* eq = wcschr(line, L'=');
+        if (!eq) continue;
+        *eq++ = 0;
+        /* trim key */
+        WCHAR* k = line;
+        while (*k == L' ' || *k == L'\t') ++k;
+        WCHAR* ke = k + wcslen(k);
+        while (ke > k && (ke[-1] == L' ' || ke[-1] == L'\t')) *--ke = 0;
+        if (!*k) continue;
+        wcsncpy_s(g_cat[g_catN][0], CAT_LEN, k, _TRUNCATE);
+        wcsncpy_s(g_cat[g_catN][1], CAT_LEN, eq, _TRUNCATE);
+        ++g_catN;
+    }
+    HeapFree(GetProcessHeap(), 0, wbuf);
+}
+
+static void IniPath(WCHAR* out)
+{
+    GetModuleFileNameW(nullptr, out, MAX_PATH);
+    PathRemoveFileSpecW(out);
+    PathAppendW(out, L"4Peek.ini");
+}
+
+/* One table drives LoadSettings + SaveSettings (same keys, defaults and order). */
+static const struct { const WCHAR* key; int* val; int def; } g_setKeys[] = {
+    { L"StartWithWindows", &g_settings.StartWithWindows, 0       },
+    { L"Theme",            &g_settings.Theme,            0       },
+    { L"MaxTextBytes",     &g_settings.MaxTextBytes,     4 << 20 },
+    { L"TopMost",          &g_settings.TopMost,          1       },
+    { L"AutoClose",        &g_settings.AutoClose,        1       },
+    { L"ConfirmDelete",    &g_settings.ConfirmDelete,    1       },
+    { L"PreviewTooltip",   &g_settings.PreviewTooltip,   1       },
+    { L"FilmStrip",        &g_settings.FilmStrip,        1       },
+    { L"AutoFitImage",     &g_settings.AutoFitImage,     1       },
+    { L"HoverCards",       &g_settings.HoverCards,       1       },
+    { L"Language",         &g_settings.Language,         0       },
+};
+
+void LoadSettings()
+{
+    WCHAR p[MAX_PATH]; IniPath(p);
+    for (const auto& s : g_setKeys)
+        *s.val = GetPrivateProfileIntW(L"Settings", s.key, s.def, p);
+}
+
+/* lister column widths ([List] in 4Peek.ini), 96-dpi pixels */
+void ListColsLoad(int* w, int n)
+{
+    WCHAR p[MAX_PATH], k[8]; IniPath(p);
+    for (int i = 0; i < n; ++i) {
+        swprintf_s(k, L"Col%d", i);
+        const int v = (int)GetPrivateProfileIntW(L"List", k, w[i], p);
+        if (v >= 0 && v <= 2000) w[i] = v;
+    }
+}
+
+void ListColsSave(const int* w, int n)
+{
+    WCHAR p[MAX_PATH], k[8], v[16]; IniPath(p);
+    for (int i = 0; i < n; ++i) {
+        swprintf_s(k, L"Col%d", i);
+        swprintf_s(v, L"%d", w[i]);
+        WritePrivateProfileStringW(L"List", k, v, p);
+    }
+}
+
+BOOL MonitorSizeLoad(const WCHAR* key, int* w, int* h)
+{
+    WCHAR p[MAX_PATH], v[32];
+    IniPath(p);
+    if (!GetPrivateProfileStringW(L"Monitors", key, L"", v, 32, p)) return FALSE;
+    WCHAR* end = nullptr;
+    *w = (int)wcstol(v, &end, 10);
+    if (*end != L'x') return FALSE;
+    *h = (int)wcstol(end + 1, nullptr, 10);
+    return *w >= 200 && *h >= 150;
+}
+
+void MonitorSizeSave(const WCHAR* key, int w, int h)
+{
+    WCHAR p[MAX_PATH], v[32];
+    IniPath(p);
+    swprintf_s(v, L"%dx%d", w, h);
+    WritePrivateProfileStringW(L"Monitors", key, v, p);
+}
+
+void SaveSettings()
+{
+    WCHAR p[MAX_PATH]; IniPath(p);
+    for (const auto& s : g_setKeys) {
+        WCHAR b[16];
+        swprintf_s(b, L"%d", *s.val);
+        WritePrivateProfileStringW(L"Settings", s.key, b, p);
+    }
+}
+
+static BOOL StartupOn()
+{
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &k)) return FALSE;
+    DWORD t, cb = 0;
+    LONG r = RegQueryValueExW(k, APP_NAME, nullptr, &t, nullptr, &cb);
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS;
+}
+
+static void StartupSet(BOOL on)
+{
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &k)) return;
+    if (on) {
+        WCHAR path[MAX_PATH], cmd[MAX_PATH+4];
+        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        swprintf_s(cmd, L"\"%s\"", path);
+        RegSetValueExW(k, APP_NAME, 0, REG_SZ, (BYTE*)cmd, (DWORD)(wcslen(cmd)+1)*2);
+    } else {
+        RegDeleteValueW(k, APP_NAME);
+    }
+    RegCloseKey(k);
+    g_settings.StartWithWindows = on ? 1 : 0;
+    SaveSettings();
+}
+
+static void TrayAdd(HWND hwnd)
+{
+    ZeroMemory(&g_nid, sizeof(g_nid));
+    g_nid.cbSize = sizeof(g_nid);
+    g_nid.hWnd = hwnd;
+    g_nid.uID = 1;
+    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    g_nid.uCallbackMessage = WM_TRAYICON;
+    g_nid.hIcon = LoadIconW(g_hInst, MAKEINTRESOURCEW(1));
+    if (!g_nid.hIcon) g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wcscpy_s(g_nid.szTip, APP_NAME L" " APP_VERSION);
+    Shell_NotifyIconW(NIM_ADD, &g_nid);
+}
+
+static void TrayDel() { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
+
+
+#if defined(_MSC_VER)
+#if _MSC_VER >= 1950
+#define VS_NAME L"Visual Studio 2026"
+#elif _MSC_VER >= 1930
+#define VS_NAME L"Visual Studio 2022"
+#elif _MSC_VER >= 1920
+#define VS_NAME L"Visual Studio 2019"
+#else
+#define VS_NAME L"Visual Studio"
+#endif
+#endif
+
+static void AboutText(HWND h)
+{
+    /* __DATE__/__TIME__ are narrow; expand to wide at runtime */
+    char builtA[64]; wsprintfA(builtA, "%s %s", __DATE__, __TIME__);
+    WCHAR built[64]; MultiByteToWideChar(CP_ACP, 0, builtA, -1, built, 64);
+    WCHAR b[256], host[96] = L"", os[96], cc[128];
+    USHORT pm = 0, nm = 0;
+
+    typedef BOOL (WINAPI *PFN_IsWow64Process2)(HANDLE, USHORT*, USHORT*);
+    typedef LONG (WINAPI *PFN_RtlGetVersion)(OSVERSIONINFOW*);
+    auto pIW2 = (PFN_IsWow64Process2)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "IsWow64Process2");
+    auto pRGV = (PFN_RtlGetVersion)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+
+    if (pIW2 && pIW2(GetCurrentProcess(), &pm, &nm)) {
+        if (nm == 0xAA64 && wcscmp(APP_ARCH, L"ARM64")) /* IMAGE_FILE_MACHINE_ARM64 */
+            swprintf_s(host, L" (%s)", L"emulated on ARM64");
+        else if (pm != 0)
+            swprintf_s(host, L" (%s)", L"32-bit on 64-bit Windows");
+    }
+    swprintf_s(b, L"%s %s \x2014 %s%s", Tr(L"Version"), APP_VERSION, APP_ARCH, host);
+    SetDlgItemTextW(h, IDC_ABOUT_VER, b);
+    SetDlgItemTextW(h, IDC_ABOUT_DESC, Tr(L"Desc"));
+    swprintf_s(b, L"Copyright \xA9 %s %s", APP_YEAR, APP_AUTHOR);
+    SetDlgItemTextW(h, IDC_ABOUT_COPY, b);
+
+    OSVERSIONINFOW vi = { sizeof(vi) };
+    if (pRGV && pRGV(&vi) == 0)
+        swprintf_s(os, L"Windows %d (build %lu)", vi.dwBuildNumber >= 22000 ? 11 : (int)vi.dwMajorVersion, vi.dwBuildNumber);
+    else
+        wcscpy_s(os, L"Windows");
+
+#if defined(_MSC_VER)
+    swprintf_s(cc, L"Microsoft Visual C++ %d.%02d (%s)", _MSC_VER / 100, _MSC_VER % 100, VS_NAME);
+#else
+    wcscpy_s(cc, L"unknown");
+#endif
+    swprintf_s(b, L"%s: %s\r\n%s: %s", Tr(L"Built"), built, Tr(L"Running on"), os);
+    SetDlgItemTextW(h, IDC_ABOUT_SYS, b);
+    SetDlgItemTextW(h, IDC_ABOUT_RENDERER, L"GDI+ / WIC");
+    swprintf_s(b, L"%s: %s", Tr(L"Compiler"), cc);
+    SetDlgItemTextW(h, IDC_ABOUT_CC, b);
+
+    SetDlgItemTextW(h, IDOK, Tr(L"OK"));
+    SetWindowTextW(h, Tr(L"About"));
+}
+
+static INT_PTR CALLBACK AboutProc(HWND h, UINT msg, WPARAM wp, LPARAM)
+{
+    switch (msg) {
+    case WM_INITDIALOG: {
+        SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW(g_hInst, MAKEINTRESOURCEW(IDI_4PEEK)));
+        AboutText(h);
+        /* Dark title bar when system is dark (Win10 1809+) */
+        BOOL dark = ThemeDark();
+        DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+        return TRUE;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wp) == IDOK || LOWORD(wp) == IDCANCEL) {
+            EndDialog(h, LOWORD(wp));
+            return TRUE;
+        }
+        break;
+    }
+    return FALSE;
+}
+
+/* ---------- Options dialog (all 4Peek.ini settings + per-control tooltips) ---------- */
+
+static HWND g_optTip = nullptr;
+
+static void OptionsAddTip(HWND h, int id, const WCHAR* tipKey)
+{
+    if (!g_optTip) return;
+    TOOLINFO ti = { sizeof(ti) };
+    ti.hwnd = h;
+    ti.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+    ti.uId = (UINT_PTR)GetDlgItem(h, id);
+    ti.lpszText = (LPWSTR)Tr(tipKey);
+    if (ti.uId) SendMessageW(g_optTip, TTM_ADDTOOL, 0, (LPARAM)&ti);
+}
+
+static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
+{
+    switch (msg) {
+    case WM_INITDIALOG: {
+        SendMessageW(h, WM_SETICON, ICON_BIG, (LPARAM)LoadIconW(g_hInst, MAKEINTRESOURCEW(IDI_4PEEK)));
+        SetWindowTextW(h, Tr(L"Options"));
+        BOOL dark = ThemeDark();
+        DwmSetWindowAttribute(h, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+
+        /* labels */
+        SetDlgItemTextW(h, IDC_OPT_THEME_L, Tr(L"Theme"));
+        SetDlgItemTextW(h, IDC_OPT_LANG_L, Tr(L"Language"));
+        SetDlgItemTextW(h, IDC_OPT_MAXTEXT_L, Tr(L"MaxText"));
+        /* combos */
+        HWND c = GetDlgItem(h, IDC_OPT_THEME);
+        SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)Tr(L"ThemeAuto"));
+        SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)Tr(L"ThemeLight"));
+        SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)Tr(L"ThemeDark"));
+        SendMessageW(c, CB_SETCURSEL, (WPARAM)MaxVal(0, MinVal(2, g_settings.Theme)), 0);
+        c = GetDlgItem(h, IDC_OPT_LANG);
+        SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)Tr(L"LangAuto"));
+        SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)L"English");
+        for (const auto& l : g_langs)
+            SendMessageW(c, CB_ADDSTRING, 0, (LPARAM)l.name);
+        SendMessageW(c, CB_SETCURSEL, (WPARAM)MaxVal(0, MinVal(1 + (int)_countof(g_langs), g_settings.Language)), 0);
+        WCHAR kb[16];
+        swprintf_s(kb, L"%d", g_settings.MaxTextBytes / 1024);
+        SetDlgItemTextW(h, IDC_OPT_MAXTEXT, kb);
+        /* checkboxes */
+        SetDlgItemTextW(h, IDC_OPT_TOPMOST, Tr(L"TopMost"));
+        SetDlgItemTextW(h, IDC_OPT_AUTOCLOSE, Tr(L"AutoClose"));
+        SetDlgItemTextW(h, IDC_OPT_CONFIRMDEL, Tr(L"ConfirmDel"));
+        SetDlgItemTextW(h, IDC_OPT_TIP, Tr(L"PreviewTooltip"));
+        SetDlgItemTextW(h, IDC_OPT_STRIP, Tr(L"FilmStrip"));
+        SetDlgItemTextW(h, IDC_OPT_AUTOFIT, Tr(L"AutoFitImage"));
+        SetDlgItemTextW(h, IDC_OPT_HOVER, Tr(L"HoverCards"));
+        SetDlgItemTextW(h, IDC_OPT_STARTUP, Tr(L"StartupOn"));
+        CheckDlgButton(h, IDC_OPT_TOPMOST,     g_settings.TopMost ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_OPT_AUTOCLOSE,   g_settings.AutoClose ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_OPT_CONFIRMDEL,  g_settings.ConfirmDelete ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_OPT_TIP,         g_settings.PreviewTooltip ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_OPT_STRIP,       g_settings.FilmStrip ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_OPT_AUTOFIT,     g_settings.AutoFitImage ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_OPT_HOVER,       g_settings.HoverCards ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(h, IDC_OPT_STARTUP,     StartupOn() ? BST_CHECKED : BST_UNCHECKED);
+        SetDlgItemTextW(h, IDOK, Tr(L"OK"));
+        SetDlgItemTextW(h, IDCANCEL, Tr(L"Cancel"));
+
+        /* per-control tooltips (detailed descriptions of every option) */
+        g_optTip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASS, nullptr,
+            WS_POPUP | TTS_NOPREFIX | TTS_ALWAYSTIP, 0, 0, 0, 0, h, nullptr, g_hInst, nullptr);
+        if (g_optTip) {
+            HDC dc = GetDC(h);
+            int dpi = GetDeviceCaps(dc, LOGPIXELSX);
+            ReleaseDC(h, dc);
+            SendMessageW(g_optTip, TTM_SETMAXTIPWIDTH, 0, MulDiv(300, dpi ? dpi : 96, 96));
+        }
+        OptionsAddTip(h, IDC_OPT_THEME,      L"TipTheme");
+        OptionsAddTip(h, IDC_OPT_LANG,       L"TipLang");
+        OptionsAddTip(h, IDC_OPT_MAXTEXT,    L"TipMaxText");
+        OptionsAddTip(h, IDC_OPT_TOPMOST,    L"TipTopMost");
+        OptionsAddTip(h, IDC_OPT_AUTOCLOSE,  L"TipAutoClose");
+        OptionsAddTip(h, IDC_OPT_CONFIRMDEL, L"TipConfirmDel");
+        OptionsAddTip(h, IDC_OPT_TIP,        L"TipTooltip");
+        OptionsAddTip(h, IDC_OPT_STRIP,      L"TipStrip");
+        OptionsAddTip(h, IDC_OPT_AUTOFIT,    L"TipAutoFit");
+        OptionsAddTip(h, IDC_OPT_HOVER,      L"TipHover");
+        OptionsAddTip(h, IDC_OPT_STARTUP,    L"TipStartup");
+        return TRUE;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case IDOK: {
+            g_settings.Theme = (int)SendDlgItemMessageW(h, IDC_OPT_THEME, CB_GETCURSEL, 0, 0);
+            g_settings.Language = (int)SendDlgItemMessageW(h, IDC_OPT_LANG, CB_GETCURSEL, 0, 0);
+            WCHAR kb[16] = {};
+            GetDlgItemTextW(h, IDC_OPT_MAXTEXT, kb, 16);
+            int v = _wtoi(kb);
+            if (v >= 64 && v <= 102400) g_settings.MaxTextBytes = v * 1024;
+            g_settings.TopMost        = IsDlgButtonChecked(h, IDC_OPT_TOPMOST) ? 1 : 0;
+            g_settings.AutoClose      = IsDlgButtonChecked(h, IDC_OPT_AUTOCLOSE) ? 1 : 0;
+            g_settings.ConfirmDelete  = IsDlgButtonChecked(h, IDC_OPT_CONFIRMDEL) ? 1 : 0;
+            g_settings.PreviewTooltip = IsDlgButtonChecked(h, IDC_OPT_TIP) ? 1 : 0;
+            g_settings.FilmStrip      = IsDlgButtonChecked(h, IDC_OPT_STRIP) ? 1 : 0;
+            g_settings.AutoFitImage   = IsDlgButtonChecked(h, IDC_OPT_AUTOFIT) ? 1 : 0;
+            g_settings.HoverCards     = IsDlgButtonChecked(h, IDC_OPT_HOVER) ? 1 : 0;
+            BOOL startup = IsDlgButtonChecked(h, IDC_OPT_STARTUP) ? TRUE : FALSE;
+            if (startup != StartupOn()) StartupSet(startup);
+            SaveSettings();
+            HoverSetEnabled(FALSE); /* stop the hover thread while the catalog is rebuilt */
+            ApplyLanguage();
+            ApplyBuiltinSpanish();
+            ViewerOnLanguageChanged(); /* remeasure the title-bar buttons in the new language */
+            ThemeRefresh();
+            if (g_hwndViewer) {
+                /* repaint + re-host handler + topmost, all in one broadcast */
+                SendMessageW(g_hwndViewer, WM_SETTINGCHANGE, 0, (LPARAM)L"4PeekOptions");
+                HWND after = g_settings.TopMost ? HWND_TOPMOST : HWND_NOTOPMOST;
+                SetWindowPos(g_hwndViewer, after, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            HoverSetEnabled(g_settings.HoverCards);
+            if (g_optTip) { DestroyWindow(g_optTip); g_optTip = nullptr; }
+            EndDialog(h, IDOK);
+            return TRUE;
+        }
+        case IDCANCEL:
+            if (g_optTip) { DestroyWindow(g_optTip); g_optTip = nullptr; }
+            EndDialog(h, IDCANCEL);
+            return TRUE;
+        }
+        break;
+    case WM_CLOSE: /* Alt+F4 on the sysmenu — cancel cleanly */
+        if (g_optTip) { DestroyWindow(g_optTip); g_optTip = nullptr; }
+        EndDialog(h, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void TrayMenu(HWND hwnd)
+{
+    POINT pt; GetCursorPos(&pt);
+    HMENU m = CreatePopupMenu();
+    /* default item: bold, also opened by double-clicking the tray icon */
+    AppendMenuW(m, MF_STRING, ID_TRAY_OPTIONS, Tr(L"Options"));
+    SetMenuDefaultItem(m, ID_TRAY_OPTIONS, FALSE); /* AppendMenu ignores MF_DEFAULT */
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, ID_TRAY_ABOUT, Tr(L"About"));
+    AppendMenuW(m, MF_STRING, ID_TRAY_QUIT,  Tr(L"Quit"));
+    SetForegroundWindow(hwnd);
+    TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+    PostMessageW(hwnd, WM_NULL, 0, 0); /* next click outside dismisses the menu */
+    DestroyMenu(m);
+}
+
+static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    static UINT s_taskbarCreated = 0;
+    if (s_taskbarCreated && msg == s_taskbarCreated) { TrayAdd(hwnd); return 0; } /* Explorer restarted */
+
+    switch (msg) {
+    case WM_CREATE:
+        g_hwndTray = hwnd;   /* BEFORE hook: hook posts to g_hwndTray */
+        s_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+        TrayAdd(hwnd);
+        HookInstall();
+        return 0;
+    case WM_TRAYICON:
+        if (lp == WM_RBUTTONUP) TrayMenu(hwnd);
+        /* double-click = the bold default item: Options */
+        else if (lp == WM_LBUTTONDBLCLK)
+            PostMessageW(hwnd, WM_COMMAND, MAKEWPARAM(ID_TRAY_OPTIONS, 0), 0);
+        return 0;
+    case WM_COMMAND:
+        switch (LOWORD(wp)) {
+        case ID_TRAY_QUIT:    DestroyWindow(hwnd); break;
+        case ID_TRAY_OPTIONS:
+            DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_OPTIONSBOX), hwnd, OptionsProc, 0);
+            break;
+        case ID_TRAY_ABOUT:
+            DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_ABOUTBOX), hwnd, AboutProc, 0);
+            break;
+        }
+        return 0;
+    case WM_SHOW_PREVIEW: {
+        /* wParam = Explorer HWND at Space time (monitor anchor) */
+        ViewerSetAnchor((HWND)wp);
+        WCHAR path[LONG_PATH] = {};
+        BOOL have = HoverGetPath(path, _countof(path)); /* hover + Space wins */
+        if (!have && GetSelectedPath(path, _countof(path)))
+            have = TRUE;
+        if (have) {
+            wcsncpy_s(g_path, path, _TRUNCATE);
+            HookSetOpen(TRUE);
+            HoverHide();
+            ViewerShow(g_path);
+        } else {
+            HookSetOpen(FALSE);
+        }
+        return 0;
+    }
+    case WM_HIDE_PREVIEW:
+        ViewerHide(); HookSetOpen(FALSE); return 0;
+    case WM_ZOOM_PREVIEW:
+        ViewerZoom((int)wp); return 0;
+
+    case WM_NAV_FILE: {
+        /* a held arrow queues faster than files load: add them up */
+        int steps = (int)wp;
+        MSG m;
+        while (PeekMessageW(&m, hwnd, WM_NAV_FILE, WM_NAV_FILE, PM_REMOVE)) steps += (int)m.wParam;
+        if (steps) ViewerNav(steps);
+        return 0;
+    }
+    case WM_TIMER:
+        if (wp == IDT_IDLE_TRIM) {
+            KillTimer(hwnd, IDT_IDLE_TRIM);
+            ViewerDestroy();
+        }
+        return 0;
+    case WM_SETTINGCHANGE:
+        ThemeRefresh(); return 0;
+    case WM_DESTROY:
+        KillTimer(hwnd, IDT_IDLE_TRIM);
+        HoverDestroy();
+        ViewerDestroy();
+        PreviewShutdown();
+        HookUninstall(); TrayDel(); PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+/* --pgo-train: exercise the hot paths (text decode + layout + tokenize, image
+   decode + scale + rotate, folder enumeration, metadata) so CI can produce a
+   real .pgd instead of a synthetic one. Runs before the single-instance
+   mutex and exits without UI. */
+static void TrainWrite(const WCHAR* dir, const char* name, const char* data)
+{
+    WCHAR p[MAX_PATH];
+    WCHAR wname[MAX_PATH];
+    MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, MAX_PATH);
+    swprintf_s(p, L"%s\\%s", dir, wname);
+    HANDLE h = CreateFileW(p, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD w = 0;
+    WriteFile(h, data, (DWORD)strlen(data), &w, nullptr);
+    CloseHandle(h);
+}
+
+static int PgoTrain()
+{
+    HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    WCHAR tmp[MAX_PATH];
+    if (!GetTempPathW(MAX_PATH, tmp)) return 1;
+    WCHAR dir[MAX_PATH];
+    swprintf_s(dir, L"%s4PeekTrain", tmp);
+    CreateDirectoryW(dir, nullptr);
+
+    /* code samples that exercise keywords, comments, strings, numbers */
+    static const char* samples[] = {
+        "train.cpp", "// C++ sample\nint main(int argc, char** argv) {\n  /* block\n"
+        "   comment */\n  const char* s = \"hello\\tworld\";\n  double v = 3.14e-2;\n"
+        "  for (int i = 0; i < 100; ++i) if (i % 2 == 0) continue;\n  return 0;\n}\n",
+        "train.py", "# python sample\ndef main():\n  d = {1: 'a', 2: None}\n"
+        "  for k in range(10):\n    print(k, True)\n\nmain()\n",
+        "train.json", "{\"ok\": true, \"n\": 42, \"list\": [1, 2.5, null, \"s\"]}\n",
+        "train.ini", "[Section]\nKey=Value\nFlag=true\n; comment\n# also comment\n",
+        "train.html", "<!doctype html>\n<html><body class=\"x\"><!-- c -->\n<p>hi</p></body></html>\n",
+        "train.ps1", "# powershell\nfunction f { param($x) $true }\nf -x 1\n",
+        "train.sql", "SELECT * FROM t WHERE a = 1 AND b LIKE 'x%'; -- done\n",
+        "train.log", "2026-12-29 INFO boot ok\n2026-12-29 WARN low disk\n"
+                     "2026-12-29 ERROR failed\n2026-12-29 DEBUG details\n",
+        "train.md", "# Title\n\nSome **bold** and `code` text.\n\n- item\n",
+        "train.txt", "plain text with\ttabs and\nmany lines of filler for the wrap path\n",
+        nullptr
+    };
+    for (int si = 0; samples[si]; si += 2)
+        TrainWrite(dir, samples[si], samples[si + 1]);
+
+    /* text: decode + layout + tokenize every file, several wraps */
+    static const WCHAR* textFiles[] = {
+        L"train.cpp", L"train.py", L"train.json", L"train.ini", L"train.html",
+        L"train.ps1", L"train.sql", L"train.log", L"train.md", L"train.txt", nullptr
+    };
+    for (int ti = 0; textFiles[ti]; ++ti) {
+        WCHAR p[MAX_PATH];
+        swprintf_s(p, L"%s\\%s", dir, textFiles[ti]);
+        WCHAR* txt = nullptr; size_t n = 0;
+        if (!LoadTextFile(p, &txt, &n)) continue;
+        const CodeLang* lang = CodeLangForPath(p);
+        BYTE st = 0;
+        int lineStart = 0;
+        for (size_t i = 0; i <= n; ++i) {
+            if (i == n || txt[i] == L'\n') {
+                st = CodeStateAfterLine(lang, txt + lineStart, (int)(i - lineStart), st);
+                lineStart = (int)i + 1;
+            }
+        }
+        CodeRun runs[64];
+        for (int sl = 0; sl + 80 <= (int)n; sl += 80) {
+            BYTE s2 = 0;
+            CodeRuns(lang, txt + sl, 80, &s2, runs, 64);
+        }
+        HeapFree(GetProcessHeap(), 0, txt);
+    }
+
+    /* image: build a gradient BMP, decode, scale, rotate, thumbnail */
+    {
+        const int W = 640, H = 480;
+        const int rowB = W * 3;
+        const DWORD dataSz = (DWORD)(rowB * H + 54);
+        BYTE* bmp = (BYTE*)HeapAlloc(GetProcessHeap(), 0, dataSz);
+        if (bmp) {
+            DWORD hdr[13] = { 0x00020142, 0, 54, 40, W, H, 1, 24, 0, rowB * H, 0, 0, 0 };
+            memcpy(bmp, "BM", 2);
+            memcpy(bmp + 2, &dataSz, 4); memcpy(bmp + 10, &hdr[2], 4);
+            memcpy(bmp + 14, &hdr[3], 4); memcpy(bmp + 18, &W, 4); memcpy(bmp + 22, &H, 4);
+            WORD pl = 1, bpp = 24; memcpy(bmp + 26, &pl, 2); memcpy(bmp + 28, &bpp, 2);
+            memcpy(bmp + 34, &hdr[9], 4);
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x) {
+                    BYTE* px = bmp + 54 + (size_t)y * rowB + x * 3;
+                    px[0] = (BYTE)(x * 255 / W); px[1] = (BYTE)(y * 255 / H); px[2] = (BYTE)(x ^ y);
+                }
+            WCHAR p[MAX_PATH];
+            swprintf_s(p, L"%s\\train.bmp", dir);
+            HANDLE h = CreateFileW(p, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h != INVALID_HANDLE_VALUE) {
+                DWORD w = 0; WriteFile(h, bmp, dataSz, &w, nullptr); CloseHandle(h);
+            }
+            HeapFree(GetProcessHeap(), 0, bmp);
+
+            Gdiplus::Bitmap* im = nullptr;
+            if (LoadImageFile(p, &im, 640)) {
+                im->RotateFlip(Gdiplus::Rotate90FlipNone);
+                Gdiplus::Color c(255, 0, 0, 0);
+                HBITMAP hb = nullptr;
+                if (im->GetHBITMAP(c, &hb)) { DeleteObject(hb); }
+                delete im;
+            }
+            Gdiplus::Bitmap* th = nullptr;
+            if (LoadShellThumbnail(p, &th, 256)) delete th;
+        }
+    }
+
+    /* folder + metadata + formatting */
+    {
+        FolderEntry* fe = (FolderEntry*)HeapAlloc(GetProcessHeap(), 0, 64 * sizeof(FolderEntry));
+        BOOL trunc = FALSE;
+        if (fe) {
+            CollectFolderEntries(dir, fe, 64, &trunc);
+            HeapFree(GetProcessHeap(), 0, fe);
+        }
+        DetectKind(dir);
+        FileMeta meta = {};
+        GetFileMeta(dir, &meta);
+        WCHAR szS[64], dtS[128], tyS[128];
+        for (int i = 0; i < 500; ++i) {
+            FormatSizeW((ULONGLONG)i * 987654321ULL, szS, 64);
+            FormatDateW(&meta.modified, dtS, 128);
+            GetTypeDescW(dir, tyS, 128);
+        }
+    }
+
+    /* cleanup */
+    for (int si = 0; samples[si]; si += 2) {
+        WCHAR p[MAX_PATH];
+        WCHAR wname[MAX_PATH];
+        MultiByteToWideChar(CP_UTF8, 0, samples[si], -1, wname, MAX_PATH);
+        swprintf_s(p, L"%s\\%s", dir, wname);
+        DeleteFileW(p);
+    }
+    {
+        WCHAR p[MAX_PATH];
+        swprintf_s(p, L"%s\\train.bmp", dir);
+        DeleteFileW(p);
+    }
+    RemoveDirectoryW(dir);
+    if (SUCCEEDED(co)) CoUninitialize();
+    return 0;
+}
+
+int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
+{
+    if (cmdLine && wcsstr(cmdLine, L"--pgo-train")) return PgoTrain();
+
+    HANDLE mtx = CreateMutexW(nullptr, TRUE, APP_MUTEX);
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+
+    g_hInst = hInst;
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
+    InitCommonControlsEx(&icc);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    /* GDI+ starts lazily on first image — keeps idle tray WS low. */
+
+    LoadSettings();
+    ApplyLanguage();
+    ApplyBuiltinSpanish();
+    ThemeInit();
+
+    WNDCLASSEXW wc = { sizeof(wc) };
+    wc.lpfnWndProc   = TrayProc;
+    wc.hInstance     = hInst;
+    wc.lpszClassName = APP_CLASS_TRAY;
+    RegisterClassExW(&wc);
+
+    /* hidden top-level, not HWND_MESSAGE: broadcasts (TaskbarCreated, theme) must arrive */
+    g_hwndTray = CreateWindowExW(WS_EX_TOOLWINDOW, APP_CLASS_TRAY, APP_NAME,
+        WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
+    HoverSetEnabled(g_settings.HoverCards); /* starts the Explorer poll */
+    /* Prewarm (yunhuaCN/QuickPeek, peekie): boot the PDF preview surrogate in
+       the background NOW, so the first PDF peek skips its start-up entirely. */
+    PdfWarm(); /* native renderer: no prevhost.exe needed for PDF */
+    /* Viewer is created on first Space — not at startup. */
+    TrimWorkingSet();
+
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+
+    /* GdiplusRelease is intentionally not called: pool workers may still be
+       decoding at quit time — the OS reclaims GDI+ with the process. */
+    CoUninitialize();
+    if (mtx) CloseHandle(mtx);
+    return 0;
+}

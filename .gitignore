@@ -1,0 +1,14 @@
+Release/
+x64/
+ARM64/
+Debug/
+.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
+4Peek-release/
+*.zip
+*.obj
+*.iobj
+*.ipdb
