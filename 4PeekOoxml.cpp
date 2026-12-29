@@ -1188,9 +1188,8 @@ static bool NdjsonToGrid(const WCHAR* text, size_t chars, OoxSheet& sheet)
     size_t pos = 0;
     while (pos < chars && records.size() < MAX_ROWS) {
         size_t end = pos;
-        while (end < chars && text[end] != L'\n') ++end;
+        while (end < chars && text[end] != L'\n' && text[end] != L'\r') ++end;
         size_t a = pos, b = end;
-        if (b > a && text[b - 1] == L'\r') --b;
         while (a < b && (text[a] == L' ' || text[a] == L'\t')) ++a;
         while (b > a && (text[b - 1] == L' ' || text[b - 1] == L'\t')) --b;
         if (a < b) {
@@ -1217,7 +1216,7 @@ static bool NdjsonToGrid(const WCHAR* text, size_t chars, OoxSheet& sheet)
             }
             records.push_back(std::move(record));
         }
-        pos = end < chars ? end + 1 : end;
+        pos = end < chars ? end + ((text[end] == L'\r' && end + 1 < chars && text[end + 1] == L'\n') ? 2u : 1u) : end;
     }
     if (pos < chars) more = true;
     if (records.empty()) return false;
@@ -2061,20 +2060,42 @@ static bool Epub(Zip& z, size_t maxChars, std::wstring& out)
 
 #include "4PeekRich.inl"
 
+/* Remove leading/trailing LF markers in one pass. Repeated erase(begin())
+   shifted the whole document for every leading blank line (quadratic on files
+   beginning with long blank runs). */
+static void TrimOuterLf(std::wstring& text)
+{
+    size_t first = 0, last = text.size();
+    while (first < last && text[first] == L'\n') ++first;
+    while (last > first && text[last - 1] == L'\n') --last;
+    if (first) text.erase(0, first);
+    text.resize(last - first);
+    if (text.empty()) text = L"\n";
+}
+
 } /* namespace */
+
+static bool DocPropsFromZip(Zip& z, OoxKind kind, int* pages, int* slides);
 
 /* shared with the CFB reader (4PeekCfb.cpp) and the word/odf text tables */
 bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
-              std::string& rtf, int* pageTw, int* marTw)
+              std::string& rtf, int* pageTw, int* marTw, int* pages)
 {
     try {
         *pageTw = 11906; *marTw = 1440;
+        if (pages) *pages = -1;
         Zip z;
         z.read = read; z.ctx = ctx; z.size = size;
-        if (doc == DOC_DOCX) return z.Open() && DocxRtf(z, rtf, pageTw, marTw);
+        if (doc == DOC_DOCX) {
+            if (!z.Open() || !DocxRtf(z, rtf, pageTw, marTw)) return false;
+            if (pages) DocPropsFromZip(z, OOX_WORD, pages, nullptr);
+            return true;
+        }
         if (doc == DOC_ODT && z.Open()) {
             const std::string c = z.Part("content.xml", 24u << 20);
-            return !c.empty() && OdtRtf(z.Part("styles.xml", 8u << 20), c, &z, rtf, pageTw, marTw);
+            const bool ok = !c.empty() && OdtRtf(z.Part("styles.xml", 8u << 20), c, &z, rtf, pageTw, marTw);
+            if (ok && pages) DocPropsFromZip(z, OOX_ODF_TEXT, pages, nullptr);
+            return ok;
         }
         if (!size || size > (24u << 20)) return false;
         std::string d((size_t)size, 0);
@@ -2126,9 +2147,12 @@ void OoxGridTrim(OoxGrid& g)
 }
 
 bool OoxmlToText(OoxRead read, void* ctx, unsigned long long size,
-                 OoxKind kind, size_t maxChars, std::wstring& out)
+                 OoxKind kind, size_t maxChars, std::wstring& out,
+                 int* pages, int* slides)
 {
     try {
+        if (pages) *pages = -1;
+        if (slides) *slides = -1;
         if (kind <= OOX_NONE) return false;
         bool ok = false;
         if (kind == OOX_GZ || kind == OOX_TGZ) {
@@ -2147,9 +2171,7 @@ bool OoxmlToText(OoxRead read, void* ctx, unsigned long long size,
             }
             if (!ok) return false;
             if (out.size() > maxChars) out.resize(maxChars);
-            while (!out.empty() && out.front() == L'\n') out.erase(out.begin());
-            while (!out.empty() && out.back() == L'\n') out.pop_back();
-            if (out.empty()) out = L"\n";
+            TrimOuterLf(out);
             return true;
         } else if (kind == OOX_RTF || kind == OOX_EML || kind == OOX_TAR) {
             /* raw formats with no container */
@@ -2158,21 +2180,22 @@ bool OoxmlToText(OoxRead read, void* ctx, unsigned long long size,
                : TarList(read, ctx, size, maxChars, out);
             if (!ok) return false;
             if (out.size() > maxChars) out.resize(maxChars);
-            while (!out.empty() && out.front() == L'\n') out.erase(out.begin());
-            while (!out.empty() && out.back() == L'\n') out.pop_back();
-            if (out.empty()) out = L"\n";
+            TrimOuterLf(out);
             return true;
         }
         Zip z;
         z.read = read; z.ctx = ctx; z.size = size;
+        bool zipped = false;
         if (kind == OOX_ODF_TEXT || kind == OOX_ODF_SLIDES) {
             std::string doc;
-            if (z.Open()) doc = z.Part("content.xml", 24u << 20);
+            zipped = z.Open();
+            if (zipped) doc = z.Part("content.xml", 24u << 20);
             else if (!OdfContent(z, read, ctx, size, doc)) return false; /* flat ODF */
             if (doc.empty()) return false;
             ok = OdfText(doc, kind == OOX_ODF_SLIDES, maxChars, out);
         } else {
             if (!z.Open()) return false;
+            zipped = true;
             switch (kind) {
             case OOX_WORD:    ok = Docx(z, maxChars, out); break;
             case OOX_SLIDES:  ok = Pptx(z, maxChars, out); break;
@@ -2181,28 +2204,28 @@ bool OoxmlToText(OoxRead read, void* ctx, unsigned long long size,
             }
         }
         if (!ok) return false;
+        if (zipped && (pages || slides) &&
+            (kind == OOX_WORD || kind == OOX_SLIDES ||
+             kind == OOX_ODF_TEXT || kind == OOX_ODF_SLIDES))
+            DocPropsFromZip(z, kind, pages, slides);
         if (out.size() > maxChars) out.resize(maxChars);
-        while (!out.empty() && out.front() == L'\n') out.erase(out.begin());
-        while (!out.empty() && out.back() == L'\n') out.pop_back();
-        if (out.empty()) out = L"\n";
+        TrimOuterLf(out);
         return true;
     } catch (...) { return false; } /* out of memory: let the handler try */
 }
 
-/* Pages/Slides from docProps/app.xml (OOXML) or meta:page-count (ODF) —
-   tooltip info for the preview */
-bool OoxDocProps(OoxRead read, void* ctx, unsigned long long size,
-                 OoxKind kind, int* pages, int* slides)
+/* Read optional page/slide metadata from the already-open ZIP directory.
+   Keeping this on the parser's existing Zip object avoids reparsing the
+   central directory and reopening the same file a second time. */
+static bool DocPropsFromZip(Zip& z, OoxKind kind, int* pages, int* slides)
 {
     try {
         if (pages) *pages = -1;
         if (slides) *slides = -1;
-        Zip z;
-        z.read = read; z.ctx = ctx; z.size = size;
-        if (!z.Open()) return false;
         std::string doc;
         if (kind == OOX_ODF_TEXT || kind == OOX_ODF_SHEET || kind == OOX_ODF_SLIDES) {
             doc = z.Part("meta.xml", 1u << 20);
+            if (doc.empty()) return false;
             Xml x(doc); Tok t;
             bool inPc = false;
             while (x.Next(t)) {
@@ -2463,6 +2486,41 @@ bool OoxCsvToGrid(const WCHAR* text, size_t chars, OoxSheet& out)
 bool OoxNdjsonToGrid(const WCHAR* text, size_t chars, OoxSheet& out)
 {
     try { return NdjsonToGrid(text, chars, out); } catch (...) { return false; }
+}
+
+/* A .json file can in practice contain JSON Lines despite its extension.
+   Require multiple non-empty physical lines and either a valid first record
+   or at least two valid records. Invalid lines are deliberately allowed after
+   detection: NdjsonToGrid preserves them in $raw instead of discarding rows.
+   Pretty-printed JSON normally starts with an incomplete "{" / "[" line and
+   therefore remains in the source-text viewer. */
+bool OoxJsonLinesToGrid(const WCHAR* text, size_t chars, OoxSheet& out)
+{
+    try {
+        if (!text || !chars) return false;
+        size_t pos = 0, records = 0, valid = 0;
+        bool firstValid = false;
+        while (pos < chars) {
+            size_t end = pos;
+            while (end < chars && text[end] != L'\n' && text[end] != L'\r') ++end;
+            size_t a = pos, b = end;
+            while (a < b && (text[a] == L' ' || text[a] == L'\t')) ++a;
+            while (b > a && (text[b - 1] == L' ' || text[b - 1] == L'\t')) --b;
+            if (a < b) {
+                ++records;
+                JsonLineParser parser(text + a, b - a);
+                std::vector<std::pair<std::wstring, std::wstring>> fields;
+                bool clipped = false;
+                const bool lineValid = parser.Parse(fields, clipped);
+                if (records == 1) firstValid = lineValid;
+                if (lineValid) ++valid;
+                if (records >= 2 && valid >= 2) break;
+            }
+            pos = end < chars ? end + ((text[end] == L'\r' && end + 1 < chars && text[end + 1] == L'\n') ? 2u : 1u) : end;
+        }
+        if (records < 2 || (!firstValid && valid < 2)) return false;
+        return NdjsonToGrid(text, chars, out);
+    } catch (...) { return false; }
 }
 
 bool OoxGzipDbfToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& out)

@@ -1,7 +1,7 @@
 # 4Peek — CI: three Windows targets (x86 / x64 / ARM64), all Profile-Guided.
-# Flow per target: Release + /GENPROFILE → --pgo-train → /USEPROFILE.
-# (exercises text decode/layout/tokenize, image decode/scale/rotate, shell
-# thumbnails, folder enumeration, metadata) → relink with /LTCG + /USEPROFILE.
+# Flow per target: Release + /GENPROFILE → bounded offline --pgo-train → /USEPROFILE.
+# Training intentionally avoids third-party Shell thumbnail providers because
+# extension code may block a hosted runner indefinitely.
 name: build
 
 on:
@@ -71,44 +71,59 @@ jobs:
           msbuild 4Peek.sln /m /p:Configuration=Release "/p:Platform=$plat" /t:Rebuild `
                  "/p:LinkTimeCodeGeneration=UseLinkTimeCodeGeneration" "/p:PGOMode=Instrument" "/p:PGDFile=$pgd"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # /GENPROFILE creates/initializes the PGD when the instrumented EXE
+          # first runs, not necessarily at link time. Validate it after training.
 
-      - name: Train with --pgo-train (write profiles beside the PGD)
+      - name: Train with --pgo-train (bounded, offline workload)
         shell: pwsh
         run: |
           $outDir = (Resolve-Path -LiteralPath '${{ matrix.outdir }}').Path
           $exe = Join-Path $outDir '4Peek.exe'
           $pgd = Join-Path $outDir '4Peek.pgd'
+          $stage = Join-Path $outDir '4Peek.pgo-stage'
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force }
           if (-not (Test-Path -LiteralPath $exe)) { throw "Instrumented exe missing: $exe" }
-          # The compiler's profile data is emitted relative to the process working
-          # directory. Keeping it beside the explicit PGD makes /USEPROFILE deterministic.
-          $p = Start-Process -FilePath $exe -ArgumentList '--pgo-train' `
-                             -WorkingDirectory $outDir -PassThru -Wait
-          if ($p.ExitCode -ne 0) { throw "PGO training exited $($p.ExitCode)" }
+          # The instrumented runtime creates the PGD during execution and writes
+          # its per-run PGC beside the executable (pinned explicitly here).
+          $env:VCPROFILE_PATH = $outDir
 
-          # PGD= pins the expected path. Keep a defensive recovery for toolset
-          # versions that still emit the PGD in the linker/current directory.
-          if (-not (Test-Path -LiteralPath $pgd)) {
-            $candidate = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter '4Peek.pgd' `
-                         -File -Recurse -ErrorAction SilentlyContinue |
-                         Select-Object -First 1
-            if ($candidate) { Copy-Item -LiteralPath $candidate.FullName -Destination $pgd -Force }
+          # Start-Process -Wait had no upper bound: a Shell thumbnail provider
+          # could keep GetImage blocked forever. The native training workload no
+          # longer calls third-party thumbnail handlers, and CI still enforces a
+          # hard timeout as a final safeguard.
+          $proc = Start-Process -FilePath $exe -ArgumentList '--pgo-train' `
+                                -WorkingDirectory $outDir -PassThru
+          if (-not $proc.WaitForExit(180000)) {
+            if (Test-Path -LiteralPath $stage) {
+              Write-Host "Last PGO training stage:"
+              Get-Content -LiteralPath $stage -Raw | Write-Host
+            } else {
+              Write-Host 'PGO training did not write a stage marker; startup may have failed.'
+            }
+            try { $proc.Kill($true) } catch { try { $proc.Kill() } catch {} }
+            $proc.WaitForExit()
+            throw 'PGO training timed out after 180 seconds; instrumented process was terminated.'
           }
+          $proc.Refresh()
+          if ($proc.ExitCode -ne 0) {
+            if (Test-Path -LiteralPath $stage) {
+              Write-Host "Last PGO training stage:"
+              Get-Content -LiteralPath $stage -Raw | Write-Host
+            }
+            throw "PGO training exited $($proc.ExitCode)"
+          }
+
+          # /GENPROFILE initializes the PGD when the program runs. Each completed
+          # instrumented EXE session emits an appname!N.pgc file. VCPROFILE_PATH
+          # above pins that output beside the PGD; do not recursively scan the repo.
           if (-not (Test-Path -LiteralPath $pgd) -or (Get-Item -LiteralPath $pgd).Length -eq 0) {
-            throw "PGD missing or empty: $pgd. The instrumented linker did not create its profile database."
+            throw "PGD missing or empty after instrumented training: $pgd"
           }
-
-          $pgcs = @(Get-ChildItem -LiteralPath $outDir -Filter '4Peek*.pgc' -File -ErrorAction SilentlyContinue)
+          $pgcs = @(Get-ChildItem -LiteralPath $outDir -Filter '4Peek*.pgc' -File -ErrorAction SilentlyContinue |
+                    Where-Object { $_.Length -gt 0 })
           if ($pgcs.Count -eq 0) {
-            # Some toolset/runtime combinations put the per-process PGC in the
-            # current workspace. Bring it beside the PGD; LTCG merges profiles there.
-            $found = Get-ChildItem -Path $env:GITHUB_WORKSPACE -Filter '4Peek*.pgc' `
-                     -File -Recurse -ErrorAction SilentlyContinue |
-                     Where-Object { $_.DirectoryName -ne $outDir } 
-            foreach ($f in $found) { Copy-Item -LiteralPath $f.FullName -Destination $outDir -Force }
-            $pgcs = @(Get-ChildItem -LiteralPath $outDir -Filter '4Peek*.pgc' -File -ErrorAction SilentlyContinue)
+            throw "PGC profile missing or empty in $outDir; bounded training produced no profile data."
           }
-          $pgcs = @($pgcs | Where-Object { $_.Length -gt 0 })
-          if ($pgcs.Count -eq 0) { throw "PGC profile missing or empty in $outDir; the training run produced no profile data." }
           Write-Host "PGD: $pgd"
           Get-Item -LiteralPath $pgd | Format-List Name, Length, FullName
           Write-Host "PGC profiles: $($pgcs.Count)"

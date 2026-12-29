@@ -156,23 +156,28 @@ static bool UpdPeMachine(const BYTE* p, size_t cb)
 /* VERSIONINFO is read from the actual staged file, not trusted from a JSON tag. */
 static bool UpdReadVersion(const WCHAR* path, ULONGLONG* quad, WCHAR* text, size_t cch)
 {
+    if (!path || !path[0] || !quad) return false;
     DWORD ignored = 0;
-    DWORD cb = GetFileVersionInfoSizeW(path, &ignored);
-    if (!cb || cb > (1u << 20) || !quad) return false;
-    std::vector<BYTE> data(cb);
-    if (!GetFileVersionInfoW(path, 0, cb, data.data())) return false;
-    VS_FIXEDFILEINFO* fi = nullptr;
-    UINT bytes = 0;
-    if (!VerQueryValueW(data.data(), L"\\", (LPVOID*)&fi, &bytes) ||
-        !fi || bytes < sizeof(VS_FIXEDFILEINFO) || fi->dwSignature != 0xFEEF04BD)
-        return false;
-    *quad = ((ULONGLONG)fi->dwFileVersionMS << 32) | fi->dwFileVersionLS;
-    if (text && cch) {
-        swprintf_s(text, cch, L"%u.%u.%u.%u",
-            HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS),
-            HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
+    const DWORD cb = GetFileVersionInfoSizeW(path, &ignored);
+    if (!cb || cb > (1u << 20)) return false;
+    try {
+        std::vector<BYTE> data(cb);
+        if (!GetFileVersionInfoW(path, 0, cb, data.data())) return false;
+        VS_FIXEDFILEINFO* fi = nullptr;
+        UINT bytes = 0;
+        if (!VerQueryValueW(data.data(), L"\\", (LPVOID*)&fi, &bytes) ||
+            !fi || bytes < sizeof(VS_FIXEDFILEINFO) || fi->dwSignature != 0xFEEF04BD)
+            return false;
+        *quad = ((ULONGLONG)fi->dwFileVersionMS << 32) | fi->dwFileVersionLS;
+        if (text && cch) {
+            swprintf_s(text, cch, L"%u.%u.%u.%u",
+                HIWORD(fi->dwFileVersionMS), LOWORD(fi->dwFileVersionMS),
+                HIWORD(fi->dwFileVersionLS), LOWORD(fi->dwFileVersionLS));
+        }
+        return true;
+    } catch (...) {
+        return false; /* VERSIONINFO allocation failure must not abort startup */
     }
-    return true;
 }
 
 static bool UpdWriteFile(const WCHAR* path, const void* bytes, size_t cb)

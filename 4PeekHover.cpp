@@ -1,4 +1,4 @@
-﻿/*
+/*
  * 4PeekHover.cpp — Explorer hover cards (kyosora/HoverPeek style)
  *
  * Hover a file in Explorer: after ~250 ms of stillness (100 ms poll, 8 px
@@ -143,8 +143,9 @@ static IFolderView2* HvViewOfWindow(HWND root)
     if (!g_hvShell && FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
                                               IID_IShellWindows, (void**)&g_hvShell)))
         return nullptr;
-    WCHAR cls[96];
-    GetClassNameW(root, cls, 96);
+    if (!root || !IsWindow(root)) return nullptr;
+    WCHAR cls[96] = {};
+    if (!GetClassNameW(root, cls, (int)_countof(cls))) return nullptr;
     IFolderView2* view = nullptr;
     IDispatch* disp = nullptr;
 
@@ -538,14 +539,15 @@ static void HvPoll()
     if (!under) { HvHideNow(); return; }
     if (under == g_hvCard) return; /* over our own card */
 
-    WCHAR cls[96];
-    GetClassNameW(under, cls, 96);
+    WCHAR cls[96] = {};
+    if (!GetClassNameW(under, cls, (int)_countof(cls))) { HvHideNow(); return; }
     /* Explorer's infotip (classic or XAML) over the item: keep what we have */
     if (!wcscmp(cls, L"tooltips_class32") || !wcscmp(cls, L"Xaml_WindowedPopupClass")) return;
 
     HWND root = GetAncestor(under, GA_ROOT);
     if (!root) { HvHideNow(); return; }
-    GetClassNameW(root, cls, 96);
+    cls[0] = 0;
+    if (!GetClassNameW(root, cls, (int)_countof(cls))) { HvHideNow(); return; }
     if (wcscmp(cls, L"CabinetWClass") && wcscmp(cls, L"Progman") && wcscmp(cls, L"WorkerW")) {
         HvHideNow();
         return;

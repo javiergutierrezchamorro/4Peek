@@ -1,5 +1,7 @@
 # 4Peek — Instant File Preview for Windows
 
+**Current source version: 1.12**
+
 **Select a file. Press `Space`. Preview it. Press `Space` again to get back to work.**
 
 4Peek brings fast, native file previews directly to Windows Explorer. It opens a lightweight preview window instead of launching the file's associated application, so you can inspect documents, images, code, spreadsheets, archives and more without breaking your workflow.
@@ -9,6 +11,16 @@ Built in **C++23 with the Win32 API**, 4Peek is designed to stay lean: a compact
 [4Peek is open source under the MIT License](LICENSE).
 
 ---
+
+## Performance engineering
+
+4Peek avoids repeating work in its interactive paths: search is debounced while
+typing, spreadsheet painting is restricted to the invalidated rows, image panning
+scrolls the existing backbuffer, and keyboard ownership is resolved from one
+foreground-window query per hook event. The PDF viewer indexes page heights with
+a Fenwick tree so asynchronously discovered page sizes update the long-document
+scroll model without rewriting every later page prefix. Decoded PDF page bitmaps
+are kept under a bounded cache budget.
 
 ## Why 4Peek?
 
@@ -41,18 +53,18 @@ NDJSON and JSONL records are displayed as rows and columns, with object keys map
 
 ### Images and fonts
 
-- **Images:** PNG, JPEG/JPG/JFIF, BMP/DIB, GIF (including animation), ICO/CUR, TIFF, WebP, JPEG XR/HD Photo, DDS, EMF and WMF.
+- **Images:** PNG, JPEG/JPG/JFIF, BMP/DIB, GIF (including animation), ICO/CUR, TIFF, WebP, JPEG XR/HD Photo, DDS, PSD (embedded Photoshop thumbnail), EMF and WMF.
 - **Additional image formats:** HEIF/HEIC, AVIF and camera RAW formats are detected when a compatible Windows Imaging Component (WIC) codec is installed. Availability therefore depends on the codecs present on the PC.
 - **Image handling:** EXIF orientation, zoom, fit-to-window, pan, non-destructive rotation, copy image pixels and a folder film strip.
 - **Fonts:** OTF, TTF and TTC font files get a live specimen preview. Fonts are loaded privately into 4Peek; they are not installed into Windows.
 
 ### Documents and productivity files
 
-- **Word:** DOCX, DOCM, DOTX and DOTM. The built-in reader extracts document structure and renders text, styles, headings, lists, tables, links and supported images in the Windows RichEdit view. Complex pagination and advanced layout may differ from Microsoft Word; press **F4** to switch to a registered Windows preview handler when one is available.
+- **Word:** DOCX, DOCM, DOTX, DOTM and legacy DOC. OOXML documents use the built-in structured reader; Word 97–2003 DOC files use a native OLE/CFB and piece-table text reader. The built-in reader renders text, styles, headings, lists, tables, links and supported images in the Windows RichEdit view. Complex pagination and advanced layout may differ from Microsoft Word; press **F4** to switch to a registered Windows preview handler when one is available.
 - **Rich text and writing:** RTF, Markdown, FB2, ODT, OTT, ODM, OTH and flat OpenDocument text (FODT).
-- **Spreadsheets and tables:** XLSX, XLSM, XLTX, XLTM, XLAM, legacy XLS/XLT, ODS/OTS, flat ODS (FODS), dBase/FoxPro DBF, GZIP-compressed DBF (`.dbf.gz`/`.dbf.gzip`), NDJSON/JSONL and Access ACCDB. DBF and compressed DBF use a built-in reader and the same Excel-style grid (up to 2,000 records and 60 fields per preview; memo/binary payloads are identified but not expanded). NDJSON maps object keys to columns and each record to a row; nested values remain JSON and invalid records are retained in a `$raw` column. ACCDB databases are browsed table by table through the Microsoft Access ODBC driver when that optional, architecture-matched driver is installed; no Access application is launched. The driver is not bundled.
+- **Spreadsheets and tables:** XLSX, XLSM, XLTX, XLTM, XLAM, legacy XLS/XLT (BIFF5/8), ODS/OTS, flat ODS (FODS), dBase/FoxPro DBF, GZIP-compressed DBF (`.dbf.gz`/`.dbf.gzip`), NDJSON/JSONL and Access ACCDB/MDB. Legacy XLS uses a native OLE/CFB and BIFF reader. DBF and compressed DBF use a built-in reader and the same Excel-style grid (up to 2,000 records and 60 fields per preview; memo/binary payloads are identified but not expanded). NDJSON maps object keys to columns and each record to a row; `.json` files containing line-delimited records are recognized too, nested values remain JSON and invalid records are retained in a `$raw` column. ACCDB/MDB databases are browsed table by table through the Microsoft Access ODBC driver when that optional, architecture-matched driver is installed; no Access application is launched. Install the Access Database Engine / Microsoft Access ODBC driver matching the 4Peek process architecture (x86, x64 or ARM64, where Microsoft provides it). The driver is not bundled, and database availability depends on the installed ODBC driver.
 - **Delimited data:** CSV, TSV, TAB, PSV and DSV. Comma, semicolon, tab and pipe separators are detected automatically; quoted fields are supported.
-- **Presentations:** PPTX, PPTM, PPSX, PPSM, POTX, POTM, PPAM and legacy PPT/PPS/POT. The built-in reader previews slide titles and text content without requiring Office. It is a text-focused preview, not a pixel-perfect slide renderer.
+- **Presentations:** PPTX, PPTM, PPSX, PPSM, POTX, POTM, PPAM and legacy PPT/PPS/POT. The built-in reader extracts slide titles and text. For PPTX/ODF packages, 4Peek also tries the Explorer thumbnail cache and the thumbnail embedded in the package before asking the registered Windows thumbnail provider. Legacy PPT/PPS/POT relies on the Explorer cache or an installed Windows thumbnail provider for its slide image. This gives a fast first-slide visual where a thumbnail is available without bundling PowerPoint. It is not a full slide-deck renderer and falls back to extracted text when no thumbnail source is available.
 - **OpenDocument:** ODT/OTT/ODM/OTH, ODS/OTS, ODP/OTP, ODG/OTG and the flat XML variants FODT/FODS/FODP/FODG.
 - **PDF:** native page rendering through Windows PDF APIs, continuous scrolling and zoom.
 - **Email:** MSG, EML, MHT and MHTML, including common encoded headers and message bodies. Attachments are not launched.
@@ -64,7 +76,7 @@ Preview plain text, logs, configuration files, markup, structured data and a wid
 
 The built-in syntax highlighter is line-based and optimized for large files: it tokenizes only the visible rows while carrying the state needed for block comments, XML/HTML tags, quoted attributes and continued C-family preprocessor directives. It distinguishes C/C++/C# preprocessor lines, keywords, strings, comments and numbers; highlights YAML/TOML keys, CSS properties, XML/HTML element and attribute names, JSON object keys and values; colours added/removed Diff lines; and preserves fenced Markdown code blocks. Additional language tables cover Lua and Perl alongside the existing C/C++, C#, Java, JavaScript/TypeScript, Python, Rust, Go, Kotlin, Swift, PHP, Ruby, SQL, PowerShell, shell, Visual Basic, Pascal and assembly support.
 
-JSON documents are automatically pretty-printed when they contain valid JSON; object keys, string values, numbers and literals receive distinct syntax colours. NDJSON/JSONL uses the spreadsheet-style grid rather than a plain-text view: object keys become columns, each line becomes a row, nested values are retained as compact JSON, and invalid lines are preserved in `$raw`. JSONC and JSON5 retain their source layout and use comment-aware highlighting. Unknown plain-text extensions can also be inspected through Windows' registered preview support where available.
+JSON documents are automatically pretty-printed when they contain valid JSON; object keys, string values, numbers and literals receive distinct syntax colours. NDJSON/JSONL uses the spreadsheet-style grid rather than a plain-text view: object keys become columns, each line becomes a row, nested values are retained as compact JSON, and invalid lines are preserved in `$raw`. Multi-line `.json` files are promoted to the grid when their content is recognizably line-delimited; ordinary pretty-printed JSON stays in the text viewer. LF, CRLF and CR record separators are accepted. JSONC and JSON5 retain their source layout and use comment-aware highlighting. Unknown plain-text extensions can also be inspected through Windows' registered preview support where available.
 
 ### Folders and archives
 
@@ -139,7 +151,7 @@ The updater uses Windows WinHTTP and 4Peek's existing ZIP reader. It checks the 
 msbuild 4Peek.sln /p:Configuration=Release /p:Platform=x64
 ```
 
-Release builds use the static Visual C++ runtime and whole-program optimization (`/GL` + `/LTCG`), with profile-guided optimization in GitHub Actions. The CI builds and publishes x86, x64 and ARM64 ZIP packages from the same source tree.
+Release builds use the static Visual C++ runtime and whole-program optimization (`/GL` + `/LTCG`), with profile-guided optimization in GitHub Actions. The PGO workload is local and deterministic: it exercises text decoding/tokenization, WIC/GDI+ image decoding and folder enumeration without invoking third-party Shell thumbnail providers. The instrumented application creates its PGD when it runs, so CI validates the non-empty PGD and PGC files **after** the training run. `VCPROFILE_PATH` pins PGC output beside the PGD. Training has a three-minute hard timeout; on failure, the last active stage is preserved in `4Peek.pgo-stage` and printed by CI. The CI builds and publishes x86, x64 and ARM64 ZIP packages from the same source tree.
 
 ## License
 

@@ -50,19 +50,18 @@ BOOL IsShellExplorerHwnd(HWND hwnd)
     return FALSE;
 }
 
-/* PeekIt: Explorer / Desktop active = class, or root class, or process is explorer.exe */
-static BOOL IsExplorerOrDesktopActive(HWND* outFg)
+/* PeekIt: Explorer / Desktop = class, root class, or explorer.exe process.
+   Split the HWND-only test so the low-level keyboard hook can reuse its one
+   GetForegroundWindow() result instead of querying it again on every key. */
+static BOOL IsExplorerOrDesktopHwnd(HWND fg)
 {
-    HWND fg = GetForegroundWindow();
-    if (outFg) *outFg = fg;
     if (!fg) return FALSE;
     if (IsShellExplorerHwnd(fg)) return TRUE;
 
-    /* Process is explorer.exe? (covers uncommon host classes) */
     DWORD pid = 0;
     GetWindowThreadProcessId(fg, &pid);
     if (!pid) return FALSE;
-    static thread_local DWORD s_pid = 0; /* last answer: no OpenProcess per key */
+    static thread_local DWORD s_pid = 0;
     static thread_local BOOL s_isShell = FALSE;
     if (pid == s_pid) return s_isShell;
     HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
@@ -71,11 +70,18 @@ static BOOL IsExplorerOrDesktopActive(HWND* outFg)
     DWORD n = MAX_PATH;
     BOOL ok = QueryFullProcessImageNameW(hp, 0, path, &n);
     CloseHandle(hp);
-    if (!ok) return FALSE;
+    if (!ok) { s_pid = pid; s_isShell = FALSE; return FALSE; }
     const WCHAR* base = PathFindFileNameW(path);
     s_pid = pid;
     s_isShell = base && !_wcsicmp(base, L"explorer.exe");
     return s_isShell;
+}
+
+static BOOL IsExplorerOrDesktopActive(HWND* outFg)
+{
+    HWND fg = GetForegroundWindow();
+    if (outFg) *outFg = fg;
+    return IsExplorerOrDesktopHwnd(fg);
 }
 
 static BOOL IsUserTypingText(HWND fg)
@@ -259,22 +265,6 @@ static BOOL IsFullScreenApp(HWND fg)
     return EqualRect(&r, &mi.rcMonitor);
 }
 
-/* our viewer has the focus and draws the content itself: its WM_KEYDOWN handles
-   Space/Esc/arrows (and the find bar can receive spaces) */
-static BOOL PreviewOwnsKeys()
-{
-    return g_hwndViewer && GetForegroundWindow() == g_hwndViewer && !PreviewActive();
-}
-
-/* preview open: take keys only from the viewer or from Explorer outside a text box */
-static BOOL KeysAreOurs()
-{
-    HWND fg = nullptr;
-    const BOOL shell = IsExplorerOrDesktopActive(&fg);
-    if (fg && fg == g_hwndViewer) return TRUE;
-    return shell && fg && !IsUserTypingText(fg);
-}
-
 static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
 {
     if (code != HC_ACTION)
@@ -311,11 +301,23 @@ static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
         return CallNextHookEx(g_hook, code, wp, lp);
 
     if (HookIsOpen()) {
-        if (PreviewOwnsKeys() || !KeysAreOurs())
-            return CallNextHookEx(g_hook, code, wp, lp);
+        /* Capture the foreground window once. The previous path queried it
+           independently in multiple helpers and the zoom branch for every
+           candidate key. Keep the exact ownership policy:
+           the viewer handles its own keys unless a Preview Handler owns them;
+           otherwise only Explorer/Desktop outside an edit control is ours. */
+        HWND fg = GetForegroundWindow();
+        const BOOL viewerFocused = g_hwndViewer && fg == g_hwndViewer;
+        if (viewerFocused) {
+            if (!PreviewActive()) return CallNextHookEx(g_hook, code, wp, lp);
+        } else {
+            HWND shellFg = fg;
+            if (!IsExplorerOrDesktopHwnd(shellFg) || !shellFg || IsUserTypingText(shellFg))
+                return CallNextHookEx(g_hook, code, wp, lp);
+        }
         if (zoom) {
             /* only with the viewer focused: in Explorer these are type-ahead */
-            if (GetForegroundWindow() != g_hwndViewer)
+            if (!viewerFocused)
                 return CallNextHookEx(g_hook, code, wp, lp);
             if (!PostMessageW(tray, WM_ZOOM_PREVIEW, (WPARAM)zoom, 0))
                 return CallNextHookEx(g_hook, code, wp, lp);

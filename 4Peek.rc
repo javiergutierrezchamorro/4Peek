@@ -21,8 +21,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 1,7,0,0
-PRODUCTVERSION 1,7,0,0
+FILEVERSION 1,12,0,0
+PRODUCTVERSION 1,12,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -35,12 +35,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Javier Gutiérrez Chamorro"
             VALUE "FileDescription", "4Peek - spacebar file previewer"
-            VALUE "FileVersion", "1.07"
+            VALUE "FileVersion", "1.12"
             VALUE "InternalName", "4Peek"
             VALUE "LegalCopyright", "Copyright © 2026 Javier Gutiérrez Chamorro (MIT License)"
             VALUE "OriginalFilename", "4Peek.exe"
             VALUE "ProductName", "4Peek"
-            VALUE "ProductVersion", "1.07"
+            VALUE "ProductVersion", "1.12"
         END
     END
     BLOCK "VarFileInfo"

@@ -7,6 +7,7 @@
 #include "4PeekUpdate.h"
 #include <time.h>
 #include <string.h>
+#include <limits.h>
 
 Settings  g_settings = {};
 HINSTANCE g_hInst = nullptr;
@@ -16,17 +17,20 @@ static HWND g_hwndOptions = nullptr;
 WCHAR     g_path[LONG_PATH] = {};
 
 static ULONG_PTR g_gdiToken = 0;
-static volatile BOOL g_gdiUp = FALSE;
+static volatile LONG g_gdiUp = FALSE;
 static NOTIFYICONDATAW g_nid = {};
 
 void GdiplusEnsure()
 {
-    if (g_gdiUp) return;
-    /* UI, hover and pool threads reach this concurrently: start exactly once */
+    if (InterlockedCompareExchange(&g_gdiUp, 0, 0)) return;
+    /* UI, hover and pool threads reach this concurrently. A failed startup
+       leaves INIT_ONCE retryable instead of permanently disabling GDI+. */
     static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
     InitOnceExecuteOnce(&once, [](PINIT_ONCE, PVOID, PVOID*) -> BOOL {
         Gdiplus::GdiplusStartupInput gsi;
-        g_gdiUp = Gdiplus::GdiplusStartup(&g_gdiToken, &gsi, nullptr) == Gdiplus::Ok;
+        if (Gdiplus::GdiplusStartup(&g_gdiToken, &gsi, nullptr) != Gdiplus::Ok)
+            return FALSE;
+        InterlockedExchange(&g_gdiUp, TRUE);
         return TRUE;
     }, nullptr, nullptr);
 }
@@ -951,36 +955,77 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-/* --pgo-train: exercise the hot paths (text decode + layout + tokenize, image
-   decode + scale + rotate, folder enumeration, metadata) so CI can produce a
-   real .pgd instead of a synthetic one. Runs before the single-instance
-   mutex and exits without UI. */
-static void TrainWrite(const WCHAR* dir, const char* name, const char* data)
+/* --pgo-train: deterministic, offline PGO workload.  Deliberately avoids
+   third-party Shell thumbnail providers: an IPreview/thumbnail extension can
+   block indefinitely on a hosted runner and is not required to train the
+   built-in decode/layout/tokenize paths.  The workflow also enforces a hard
+   process timeout and prints the last completed stage on failure. */
+static void PgoStage(const char* stage)
 {
-    WCHAR p[MAX_PATH];
-    WCHAR wname[MAX_PATH];
-    MultiByteToWideChar(CP_UTF8, 0, name, -1, wname, MAX_PATH);
-    swprintf_s(p, L"%s\\%s", dir, wname);
+    HANDLE h = CreateFileW(L"4Peek.pgo-stage", GENERIC_WRITE, FILE_SHARE_READ,
+                           nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+    DWORD written = 0;
+    const DWORD bytes = (DWORD)strlen(stage);
+    WriteFile(h, stage, bytes, &written, nullptr);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+}
+
+static BOOL TrainWrite(const WCHAR* dir, const char* name, const char* data)
+{
+    WCHAR p[MAX_PATH], wname[MAX_PATH];
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, wname, _countof(wname)))
+        return FALSE;
+    if (swprintf_s(p, L"%s\\%s", dir, wname) < 0) return FALSE;
     HANDLE h = CreateFileW(p, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return;
-    DWORD w = 0;
-    WriteFile(h, data, (DWORD)strlen(data), &w, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    const size_t len = strlen(data);
+    DWORD written = 0;
+    const BOOL ok = len <= MAXDWORD && WriteFile(h, data, (DWORD)len, &written, nullptr) &&
+                    written == (DWORD)len;
     CloseHandle(h);
+    return ok;
+}
+
+static void PgoCleanup(const WCHAR* dir)
+{
+    static const WCHAR* files[] = {
+        L"train.cpp", L"train.py", L"train.json", L"train.ini", L"train.html",
+        L"train.ps1", L"train.sql", L"train.log", L"train.md", L"train.txt",
+        L"train.bmp", nullptr
+    };
+    WCHAR p[MAX_PATH];
+    for (int i = 0; files[i]; ++i) {
+        if (swprintf_s(p, L"%s\\%s", dir, files[i]) >= 0) DeleteFileW(p);
+    }
+    RemoveDirectoryW(dir);
 }
 
 static int PgoTrain()
 {
-    HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    WCHAR tmp[MAX_PATH];
-    const DWORD tempLen = GetTempPathW(MAX_PATH, tmp);
-    if (!tempLen || tempLen >= MAX_PATH) { if (SUCCEEDED(co)) CoUninitialize(); return 1; }
-    WCHAR dir[MAX_PATH];
-    if (swprintf_s(dir, L"%s4PeekTrain", tmp) < 0 || !CreateDirectoryW(dir, nullptr)) {
-        if (GetLastError() != ERROR_ALREADY_EXISTS) { if (SUCCEEDED(co)) CoUninitialize(); return 1; }
+    const char* currentStage = "initializing COM";
+    PgoStage(currentStage);
+    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(co)) return 1;
+
+    currentStage = "creating temporary sample directory";
+    PgoStage(currentStage);
+    WCHAR tmp[MAX_PATH] = {}, dir[MAX_PATH] = {};
+    const DWORD tempLen = GetTempPathW(_countof(tmp), tmp);
+    if (!tempLen || tempLen >= _countof(tmp) ||
+        !GetTempFileNameW(tmp, L"4PK", 0, dir)) {
+        CoUninitialize();
+        return 1;
+    }
+    /* GetTempFileName creates a file; replace it with a private unique folder. */
+    if (!DeleteFileW(dir) || !CreateDirectoryW(dir, nullptr)) {
+        DeleteFileW(dir);
+        CoUninitialize();
+        return 1;
     }
 
-    /* code samples that exercise keywords, comments, strings, numbers */
     static const char* samples[] = {
         "train.cpp", "// C++ sample\nint main(int argc, char** argv) {\n  /* block\n"
         "   comment */\n  const char* s = \"hello\\tworld\";\n  double v = 3.14e-2;\n"
@@ -998,116 +1043,165 @@ static int PgoTrain()
         "train.txt", "plain text with\ttabs and\nmany lines of filler for the wrap path\n",
         nullptr
     };
-    for (int si = 0; samples[si]; si += 2)
-        TrainWrite(dir, samples[si], samples[si + 1]);
+    BOOL ok = TRUE;
+    currentStage = "writing local text samples";
+    PgoStage(currentStage);
+    for (int si = 0; samples[si] && ok; si += 2)
+        ok = TrainWrite(dir, samples[si], samples[si + 1]);
 
-    /* text: decode + layout + tokenize every file, several wraps */
     static const WCHAR* textFiles[] = {
         L"train.cpp", L"train.py", L"train.json", L"train.ini", L"train.html",
         L"train.ps1", L"train.sql", L"train.log", L"train.md", L"train.txt", nullptr
     };
-    for (int ti = 0; textFiles[ti]; ++ti) {
-        WCHAR p[MAX_PATH];
-        swprintf_s(p, L"%s\\%s", dir, textFiles[ti]);
-        WCHAR* txt = nullptr; size_t n = 0;
-        if (!LoadTextFile(p, &txt, &n)) continue;
-        const CodeLang* lang = CodeLangForPath(p);
-        BYTE st = 0;
-        int lineStart = 0;
-        for (size_t i = 0; i <= n; ++i) {
-            if (i == n || txt[i] == L'\n') {
-                st = CodeStateAfterLine(lang, txt + lineStart, (int)(i - lineStart), st);
-                lineStart = (int)i + 1;
+    if (ok) {
+        currentStage = "text decoding, layout and syntax tokenization";
+        PgoStage(currentStage);
+        DWORD tokenChecksum = 0;
+        for (int ti = 0; textFiles[ti] && ok; ++ti) {
+            WCHAR p[MAX_PATH];
+            if (swprintf_s(p, L"%s\\%s", dir, textFiles[ti]) < 0) { ok = FALSE; break; }
+            WCHAR* txt = nullptr;
+            size_t n = 0;
+            if (!LoadTextFile(p, &txt, &n)) { ok = FALSE; break; }
+            const CodeLang* lang = CodeLangForPath(p);
+            BYTE state = 0;
+            size_t lineStart = 0;
+            for (size_t i = 0; i <= n; ++i) {
+                if (i == n || txt[i] == L'\n') {
+                    const size_t lineLen = i - lineStart;
+                    if (lineLen <= INT_MAX) {
+                        state = CodeStateAfterLine(lang, txt + lineStart, (int)lineLen, state);
+                        tokenChecksum += state;
+                    }
+                    lineStart = i + 1;
+                }
             }
+            CodeRun runs[64];
+            for (size_t sl = 0; sl + 80 <= n; sl += 80) {
+                BYTE localState = 0;
+                const int runCount = CodeRuns(lang, txt + sl, 80, &localState, runs, _countof(runs));
+                if (runCount < 0 || runCount > (int)_countof(runs)) { ok = FALSE; break; }
+                for (int ri = 0; ri < runCount; ++ri)
+                    tokenChecksum += (DWORD)runs[ri].len + runs[ri].kind;
+                tokenChecksum += localState;
+            }
+            HeapFree(GetProcessHeap(), 0, txt);
+            if (DetectKind(p) != K_TEXT) ok = FALSE;
         }
-        CodeRun runs[64];
-        for (int sl = 0; sl + 80 <= (int)n; sl += 80) {
-            BYTE s2 = 0;
-            CodeRuns(lang, txt + sl, 80, &s2, runs, 64);
-        }
-        HeapFree(GetProcessHeap(), 0, txt);
+        if (!tokenChecksum) ok = FALSE;
     }
 
-    /* image: build a gradient BMP, decode, scale, rotate, thumbnail */
-    {
-        const int W = 640, H = 480;
-        const int rowB = W * 3;
-        const DWORD dataSz = (DWORD)(rowB * H + 54);
-        BYTE* bmp = (BYTE*)HeapAlloc(GetProcessHeap(), 0, dataSz);
+    if (ok) {
+        /* The PGO entry point runs before normal application startup. WIC
+           returns GDI+ Bitmap objects, so initialize GDI+ explicitly here. */
+        currentStage = "initializing GDI+";
+        PgoStage(currentStage);
+        GdiplusEnsure();
+        if (!InterlockedCompareExchange(&g_gdiUp, 0, 0)) ok = FALSE;
+    }
+
+    if (ok) {
+        currentStage = "local image decode, scaling and rotation";
+        PgoStage(currentStage);
+        const int W = 1280, H = 960, rowBytes = W * 3;
+        const DWORD dataSize = (DWORD)(rowBytes * H + 54);
+        BYTE* bmp = (BYTE*)HeapAlloc(GetProcessHeap(), 0, dataSize);
+        if (!bmp) ok = FALSE;
         if (bmp) {
-            DWORD hdr[13] = { 0x00020142, 0, 54, 40, W, H, 1, 24, 0, rowB * H, 0, 0, 0 };
+            DWORD fileSize = dataSize, pixelOffset = 54, infoSize = 40;
+            DWORD imageSize = (DWORD)(rowBytes * H);
+            WORD planes = 1, bpp = 24;
+            memset(bmp, 0, dataSize);
             memcpy(bmp, "BM", 2);
-            memcpy(bmp + 2, &dataSz, 4); memcpy(bmp + 10, &hdr[2], 4);
-            memcpy(bmp + 14, &hdr[3], 4); memcpy(bmp + 18, &W, 4); memcpy(bmp + 22, &H, 4);
-            WORD pl = 1, bpp = 24; memcpy(bmp + 26, &pl, 2); memcpy(bmp + 28, &bpp, 2);
-            memcpy(bmp + 34, &hdr[9], 4);
-            for (int y = 0; y < H; ++y)
+            memcpy(bmp + 2, &fileSize, sizeof(fileSize));
+            memcpy(bmp + 10, &pixelOffset, sizeof(pixelOffset));
+            memcpy(bmp + 14, &infoSize, sizeof(infoSize));
+            memcpy(bmp + 18, &W, sizeof(W));
+            memcpy(bmp + 22, &H, sizeof(H));
+            memcpy(bmp + 26, &planes, sizeof(planes));
+            memcpy(bmp + 28, &bpp, sizeof(bpp));
+            memcpy(bmp + 34, &imageSize, sizeof(imageSize));
+            for (int y = 0; y < H; ++y) {
                 for (int x = 0; x < W; ++x) {
-                    BYTE* px = bmp + 54 + (size_t)y * rowB + x * 3;
-                    px[0] = (BYTE)(x * 255 / W); px[1] = (BYTE)(y * 255 / H); px[2] = (BYTE)(x ^ y);
+                    BYTE* px = bmp + 54 + (size_t)y * (size_t)rowBytes + (size_t)x * 3u;
+                    px[0] = (BYTE)(x * 255 / W);
+                    px[1] = (BYTE)(y * 255 / H);
+                    px[2] = (BYTE)(x ^ y);
                 }
+            }
             WCHAR p[MAX_PATH];
-            swprintf_s(p, L"%s\\train.bmp", dir);
-            HANDLE h = CreateFileW(p, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                   FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (h != INVALID_HANDLE_VALUE) {
-                DWORD w = 0; WriteFile(h, bmp, dataSz, &w, nullptr); CloseHandle(h);
+            if (swprintf_s(p, L"%s\\train.bmp", dir) < 0) ok = FALSE;
+            if (ok) {
+                HANDLE h = CreateFileW(p, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                       FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h == INVALID_HANDLE_VALUE) ok = FALSE;
+                else {
+                    DWORD written = 0;
+                    ok = WriteFile(h, bmp, dataSize, &written, nullptr) && written == dataSize;
+                    CloseHandle(h);
+                }
             }
             HeapFree(GetProcessHeap(), 0, bmp);
-
-            Gdiplus::Bitmap* im = nullptr;
-            if (LoadImageFile(p, &im, 640)) {
-                im->RotateFlip(Gdiplus::Rotate90FlipNone);
-                Gdiplus::Color c(255, 0, 0, 0);
-                HBITMAP hb = nullptr;
-                if (im->GetHBITMAP(c, &hb) == Gdiplus::Ok && hb) DeleteObject(hb);
-                delete im;
+            if (ok) {
+                Gdiplus::Bitmap* image = nullptr;
+                ok = LoadImageFileNoShell(p, &image, 640) && image;
+                if (image) {
+                    const Gdiplus::Status rotateStatus = image->RotateFlip(Gdiplus::Rotate90FlipNone);
+                    Gdiplus::Color black(255, 0, 0, 0);
+                    HBITMAP hbmp = nullptr;
+                    const Gdiplus::Status bitmapStatus = image->GetHBITMAP(black, &hbmp);
+                    if (hbmp) DeleteObject(hbmp);
+                    if (rotateStatus != Gdiplus::Ok || bitmapStatus != Gdiplus::Ok || !hbmp)
+                        ok = FALSE;
+                    delete image;
+                }
             }
-            Gdiplus::Bitmap* th = nullptr;
-            if (LoadShellThumbnail(p, &th, 256)) delete th;
         }
     }
 
-    /* folder + metadata + formatting */
-    {
-        FolderEntry* fe = (FolderEntry*)HeapAlloc(GetProcessHeap(), 0, 64 * sizeof(FolderEntry));
-        BOOL trunc = FALSE;
-        if (fe) {
-            CollectFolderEntries(dir, fe, 64, &trunc);
-            HeapFree(GetProcessHeap(), 0, fe);
+    if (ok) {
+        currentStage = "folder enumeration and formatting";
+        PgoStage(currentStage);
+        FolderEntry* entries = (FolderEntry*)HeapAlloc(GetProcessHeap(), 0,
+                                                         64 * sizeof(FolderEntry));
+        if (!entries) ok = FALSE;
+        else {
+            const int entryCount = CollectFolderEntries(dir, entries, 64, nullptr);
+            if (entryCount <= 0 || !entries[0].name[0]) ok = FALSE;
+            HeapFree(GetProcessHeap(), 0, entries);
         }
-        DetectKind(dir);
-        FileMeta meta = {};
-        GetFileMeta(dir, &meta);
-        WCHAR szS[64], dtS[128], tyS[128];
-        for (int i = 0; i < 500; ++i) {
-            FormatSizeW((ULONGLONG)i * 987654321ULL, szS, 64);
-            FormatDateW(&meta.modified, dtS, 128);
-            GetTypeDescW(dir, tyS, 128);
+        WCHAR p[MAX_PATH];
+        if (swprintf_s(p, L"%s\\train.cpp", dir) < 0) ok = FALSE;
+        if (ok) {
+            FileMeta meta = {};
+            GetFileMeta(p, &meta);
+            WCHAR sizeText[64], dateText[128];
+            if (!meta.valid) ok = FALSE;
+            for (int i = 0; i < 256 && ok; ++i) {
+                FormatSizeW((ULONGLONG)i * 987654321ULL, sizeText, _countof(sizeText));
+                FormatDateW(&meta.modified, dateText, _countof(dateText));
+            }
+            if (!sizeText[0] || !dateText[0]) ok = FALSE;
         }
     }
 
-    /* cleanup */
-    for (int si = 0; samples[si]; si += 2) {
-        WCHAR p[MAX_PATH];
-        WCHAR wname[MAX_PATH];
-        MultiByteToWideChar(CP_UTF8, 0, samples[si], -1, wname, MAX_PATH);
-        swprintf_s(p, L"%s\\%s", dir, wname);
-        DeleteFileW(p);
-    }
-    {
-        WCHAR p[MAX_PATH];
-        swprintf_s(p, L"%s\\train.bmp", dir);
-        DeleteFileW(p);
-    }
-    RemoveDirectoryW(dir);
-    if (SUCCEEDED(co)) CoUninitialize();
-    return 0;
+    PgoStage("cleaning training samples");
+    PgoCleanup(dir);
+    PgoStage("uninitializing COM");
+    CoUninitialize();
+    /* Preserve the failing phase for CI diagnostics. A successful run removes
+       the marker so stale state can never be mistaken for a future failure. */
+    if (ok) DeleteFileW(L"4Peek.pgo-stage");
+    else PgoStage(currentStage);
+    return ok ? 0 : 1;
 }
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
 {
-    if (cmdLine && wcsstr(cmdLine, L"--pgo-train")) return PgoTrain();
+    if (cmdLine) {
+        while (*cmdLine == L' ' || *cmdLine == L'\t') ++cmdLine;
+        if (!wcscmp(cmdLine, L"--pgo-train")) return PgoTrain();
+    }
 
     UpdateApplyStaged();
     if (UpdateRestartIfApplied()) return 0;
@@ -1120,6 +1214,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
     InitCommonControlsEx(&icc);
     const HRESULT mainCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (FAILED(mainCo)) { CloseHandle(mtx); return 1; }
     /* GDI+ starts lazily on first image — keeps idle tray WS low. */
 
     LoadSettings();

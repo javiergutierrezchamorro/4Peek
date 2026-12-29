@@ -5,7 +5,7 @@
 
    4PeekOoxml.cpp — ZIP-based packages (OOXML, ODF, EPUB), ZIP/TAR/GZIP
                      listings and DBF table decoding.
-   4PeekCfb.cpp   — OLE2 compound files (PPT/XLS/MSG) with their record scans.
+   4PeekCfb.cpp   — OLE2 compound files (DOC/PPT/XLS/MSG) with record scans.
 
    Text carries inline style markers (1 control char, stripped by the viewer's
    styled painter): \x01 bold on  \x02 bold off   \x03 italic on  \x04 off
@@ -39,7 +39,7 @@ enum OoxKind {
 
     OOX_EPUB,        /* epub: first spine documents    */
     OOX_PPT,         /* ppt pps pot (CFB, PowerPoint 97) */
-    OOX_XLS,         /* xls xlt (CFB, BIFF8)           */
+    OOX_XLS,         /* xls xlt (CFB, BIFF5/8)          */
     OOX_MSG,         /* msg  (CFB, Outlook message)    */
     OOX_CSV,         /* csv tsv: parsed into a sheet   */
     OOX_RTF,         /* rtf: styled text (own parser)  */
@@ -50,17 +50,20 @@ enum OoxKind {
     OOX_DBF,         /* dBase / FoxPro DBF table       */
     OOX_DBF_GZ,      /* gzip-compressed DBF table      */
     OOX_NDJSON,      /* newline-delimited JSON grid    */
-    OOX_ACCDB        /* Access database (ODBC provider) */
+    OOX_ACCDB,       /* Access database (ODBC provider) */
+    OOX_DOC          /* Word 97-2003 binary document (CFB) */
 };
 
 /* documents the RichEdit view renders (4PeekRich.inl) */
 enum { DOC_NONE, DOC_DOCX, DOC_ODT, DOC_RTF, DOC_MD, DOC_FB2 };
 bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
-              std::string& rtf, int* pageTw, int* marTw);
+              std::string& rtf, int* pageTw, int* marTw,
+              int* pages = nullptr);
 
 /* false = not a readable package (encrypted, ZIP64, damaged, wrong kind) */
 bool OoxmlToText(OoxRead read, void* ctx, unsigned long long size,
-                 OoxKind kind, size_t maxChars, std::wstring& out);
+                 OoxKind kind, size_t maxChars, std::wstring& out,
+                 int* pages = nullptr, int* slides = nullptr);
 
 /* ZIP directory -> entries (name, size, DOS timestamp) for the Explorer-like
    lister; members can be extracted whole for opening */
@@ -74,9 +77,8 @@ bool OoxZipEntries(OoxRead read, void* ctx, unsigned long long size,
                    std::vector<OoxZipEntry>& out);
 bool OoxZipMember(OoxRead read, void* ctx, unsigned long long size,
                   const std::wstring& name, std::string& data);
-/* document metadata for the tooltip: Pages (Word/PDF-like), Slides (PPT) */
-bool OoxDocProps(OoxRead read, void* ctx, unsigned long long size,
-                 OoxKind kind, int* pages, int* slides);
+bool CfbThumbnail(OoxRead read, void* ctx, unsigned long long size,
+                  std::vector<unsigned char>& data, unsigned& format);
 bool CfbToText(OoxRead read, void* ctx, unsigned long long size,
                OoxKind kind, size_t maxChars, std::wstring& out);
 
@@ -109,6 +111,7 @@ bool OoxCsvToGrid(const WCHAR* text, size_t chars, OoxSheet& out);
 bool OoxDbfToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& out);
 bool OoxGzipDbfToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& out);
 bool OoxNdjsonToGrid(const WCHAR* text, size_t chars, OoxSheet& out);
+bool OoxJsonLinesToGrid(const WCHAR* text, size_t chars, OoxSheet& out);
 
 /* append one parsed sheet + its Ctrl+F text (used by the CFB reader too) */
 void OoxSheetAdd(OoxSheet& s, const std::wstring& name, OoxGrid& g, bool more);

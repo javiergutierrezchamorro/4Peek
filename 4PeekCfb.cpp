@@ -1,8 +1,9 @@
 /*
- * 4PeekCfb.cpp — legacy Office text extraction (Peekie approach: never start
- * Office). OLE2 compound file reader shared by three formats:
+ * 4PeekCfb.cpp — legacy Office extraction (Peekie approach: never start Office).
+ * OLE2 compound file reader shared by four formats:
+ *   .doc      — Word 97-2003 FIB + CLX piece-table text extraction.
  *   .ppt/.pps — PowerPoint 97 record tree: TextChars/TextBytes atoms.
- *   .xls/.xlt — Excel BIFF workbook: SST strings, RK/NUMBER/LABEL cells,
+ *   .xls/.xlt — Excel BIFF5/8 workbook: SST strings, RK/NUMBER/LABEL cells,
  *               XF/FORMAT date detection -> the same Excel grid as XLSX.
  *   .msg      — Outlook message: subject, sender, delivery time, body.
  * Same OoxRead callback as the ZIP reader; self-contained, no Windows API.
@@ -83,23 +84,33 @@ struct Cfb {
     bool Chain(u32 start, unsigned long long bytes, std::vector<u8>& out) const
     {
         out.clear();
-        if (bytes > size || bytes > (unsigned long long)SIZE_MAX) return false;
+        if (bytes > size || bytes > (unsigned long long)SIZE_MAX - sec) return false;
         if (!bytes) return true;
         if (start == 0xFFFFFFFEu || start == 0xFFFFFFFFu) return false;
         u32 s = start;
         const unsigned long long sectorLimit = size / sec;
-        for (unsigned long long guard = 0; out.size() < (size_t)bytes; ++guard) {
-            if (guard >= sectorLimit || s >= fat.size()) return false; /* cycle / invalid FAT link */
-            const size_t at = out.size();
-            if (at > SIZE_MAX - sec) return false;
-            out.resize(at + sec);
-            if (!ReadSec(s, &out[at])) return false;
-            s = fat[s];
+        const size_t want = (size_t)bytes;
+        const size_t need = (want + sec - 1) / sec; /* whole sectors */
+        out.resize(need * sec);                     /* once, not per sector */
+        size_t got = 0;
+        while (got < need) {
+            if (got >= sectorLimit || s >= fat.size()) return false; /* cycle / invalid FAT link */
+            /* Office files are mostly unfragmented: read each contiguous run
+               with one call instead of one seek+read per 512-byte sector. */
+            size_t run = 1;
+            while (got + run < need && (size_t)s + run < fat.size() && fat[s + run - 1] == s + (u32)run)
+                ++run;
+            const unsigned long long off = ((unsigned long long)s + 1) * sec;
+            const unsigned long long len = (unsigned long long)run * sec;
+            if (off > size || len > size - off || !read(ctx, off, &out[got * sec], (size_t)len))
+                return false;
+            got += run;
+            s = fat[s + run - 1];
             if (s == 0xFFFFFFFEu) break;
             if (s == 0xFFFFFFFFu) return false;
         }
-        const bool complete = out.size() >= (size_t)bytes;
-        out.resize(std::min<size_t>(out.size(), (size_t)bytes));
+        const bool complete = got >= need;
+        out.resize(std::min<size_t>(got * sec, want));
         return complete;
     }
 
@@ -174,7 +185,10 @@ struct Cfb {
         for (size_t i = 0; i + 128 <= dirc.size(); i += 128) {
             const u8* e = dirc.data() + i;
             Ent en;
-            en.type = e[0x43];
+            /* Directory Object Type is byte 0x42; 0x43 is the colour flag.
+               Reading the latter made every root entry look like a stream and
+               prevented all legacy DOC/XLS/PPT/MSG files from opening. */
+            en.type = e[0x42];
             en.start = R32(e + 0x74);
             en.size = R64(e + 0x78);
             const u32 nl = R16(e + 0x40); /* name bytes incl. NUL */
@@ -224,6 +238,78 @@ struct Cfb {
         return true;
     }
 };
+
+/* ---------- Word 97-2003 binary DOC: FIB + CLX piece table ---------- */
+
+static bool WordDocText(const Cfb& c, size_t maxChars, std::wstring& out)
+{
+    std::vector<u8> word, table;
+    if (!c.Stream(L"WordDocument", word) || word.size() < 64) return false;
+    if (R16(word.data()) != 0xA5EC) return false; /* FIB signature */
+    const u16 flags = R16(word.data() + 10);
+    if (flags & 0x8100u) return false; /* encrypted / obfuscated */
+    const std::wstring tableName = (flags & 0x0200u) ? L"1Table" : L"0Table";
+    if (!c.Stream(tableName, table, 32u << 20)) return false;
+
+    /* FibRgW, FibRgLw and FibRgFcLcb are length-prefixed. The CLX pair is
+       entry 33 in FibRgFcLcb97; calculate it from the actual FIB counts. */
+    size_t pos = 32;
+    if (pos + 2 > word.size()) return false;
+    const u16 csw = R16(word.data() + pos); pos += 2;
+    if ((size_t)csw > (word.size() - pos) / 2) return false;
+    pos += (size_t)csw * 2;
+    if (pos + 2 > word.size()) return false;
+    const u16 cslw = R16(word.data() + pos); pos += 2;
+    if ((size_t)cslw > (word.size() - pos) / 4) return false;
+    pos += (size_t)cslw * 4;
+    if (pos + 2 > word.size()) return false;
+    const u16 cbRgFcLcb = R16(word.data() + pos); pos += 2;
+    if (cbRgFcLcb <= 33 || (size_t)cbRgFcLcb > (word.size() - pos) / 8) return false;
+    const u32 fcClx = R32(word.data() + pos + 33u * 8u);
+    const u32 lcbClx = R32(word.data() + pos + 33u * 8u + 4);
+    if (!lcbClx || lcbClx > table.size() || fcClx > table.size() - lcbClx) return false;
+
+    size_t clx = fcClx;
+    const size_t clxEnd = clx + lcbClx;
+    while (clx < clxEnd && table[clx] == 0x01) { /* Prc: type + u16 length + grpprl */
+        if (clxEnd - clx < 3) return false;
+        const u16 cb = R16(table.data() + clx + 1);
+        if ((size_t)cb > clxEnd - clx - 3) return false;
+        clx += 3u + cb;
+    }
+    if (clxEnd - clx < 5 || table[clx] != 0x02) return false; /* Pcdt */
+    const u32 plcLen = R32(table.data() + clx + 1);
+    clx += 5;
+    if (plcLen < 16 || plcLen > clxEnd - clx || ((plcLen - 4) % 12) != 0) return false;
+    const size_t pieces = (plcLen - 4) / 12;
+    if (!pieces || pieces > 1000000) return false;
+    const u8* plc = table.data() + clx;
+    const size_t pcdBase = (pieces + 1) * 4;
+    size_t total = 0;
+    out.reserve(std::min<size_t>(maxChars, 1u << 20));
+    for (size_t i = 0; i < pieces && out.size() < maxChars; ++i) {
+        const u32 cp0 = R32(plc + i * 4);
+        const u32 cp1 = R32(plc + (i + 1) * 4);
+        if (cp1 < cp0) return false;
+        const size_t chars = (size_t)(cp1 - cp0);
+        const u8* pcd = plc + pcdBase + i * 8;
+        const u32 fcRaw = R32(pcd + 2);
+        const bool compressed = (fcRaw & 0x40000000u) != 0;
+        const u32 fc = fcRaw & 0x3FFFFFFFu;
+        const unsigned long long byteOff = compressed ? (unsigned long long)(fc / 2u) : fc;
+        if (chars > maxChars - out.size()) total = maxChars - out.size(); else total = chars;
+        const size_t take = (size_t)total;
+        const unsigned long long bytes = (unsigned long long)take * (compressed ? 1ull : 2ull);
+        if (byteOff > word.size() || bytes > word.size() - byteOff) return false;
+        const u8* src = word.data() + (size_t)byteOff;
+        if (compressed) Cp1252(out, src, take);
+        else for (size_t k = 0; k < take; ++k) PutCfb(out, R16(src + k * 2));
+        if (out.size() >= maxChars) break;
+    }
+    while (!out.empty() && (out.front() == L'\n' || out.front() == L' ')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == L'\n' || out.back() == L' ')) out.pop_back();
+    return !out.empty();
+}
 
 /* ---------- PowerPoint 97: record tree walk for the text atoms ---------- */
 
@@ -278,7 +364,7 @@ struct Sst {
             return true;
         }
     }
-    bool U16(u16& v) { u8 a, b; if (!U8(a) || !U8(b)) return false; v = a | b << 8; return true; }
+    bool U16(u16& v) { u8 a, b; if (!U8(a) || !U8(b)) return false; v = (u16)((u16)a | (u16)((u16)b << 8)); return true; }
     bool U32(u32& v) { u16 a, b; if (!U16(a) || !U16(b)) return false; v = a | (u32)b << 16; return true; }
     bool Skip(size_t n) { u8 t; while (n--) if (!U8(t)) return false; return true; }
 };
@@ -302,7 +388,17 @@ static bool SstStr(Sst& s, std::wstring& o, bool sst16)
     if (fl & 8) { if (!s.U16(rich)) return false; }
     if (fl & 4) { if (!s.U32(ext)) return false; }
     s.inChars = true;
-    for (u16 k = 0; k < cch; ++k) {
+    u16 first = 0;
+    const size_t need = (size_t)cch * (wide ? 2u : 1u);
+    if (!s.fresh && s.ci < s.p.size() && need <= s.p[s.ci].second - s.co) {
+        const u8* src = s.p[s.ci].first + s.co;
+        o.reserve(o.size() + cch);
+        if (wide) for (u16 k = 0; k < cch; ++k) PutCfb(o, R16(src + k * 2u));
+        else      for (u16 k = 0; k < cch; ++k) PutCfb(o, src[k]);
+        s.co += need;
+        first = cch;
+    }
+    for (u16 k = first; k < cch; ++k) {
         if (s.fresh) { u8 f2; if (!s.U8(f2)) return false; wide = (f2 & 1) != 0; s.fresh = false; }
         if (wide) { u16 c; if (!s.U16(c)) return false; PutCfb(o, c); }
         else { u8 c; if (!s.U8(c)) return false; PutCfb(o, c); }
@@ -321,7 +417,10 @@ static void Date(double v, std::wstring& o)
     const long days = (long)v;
     const int mins = (int)((v - (double)days) * 1440.0 + 0.5);
     if (days > 0) {
-        const long a = days - 25569 + 719468;
+        /* Excel preserves the fictitious 1900-02-29. Shift serials 1..59
+           forward once when translating to the Gregorian calendar. */
+        const long serial = days < 60 ? days + 1 : days;
+        const long a = serial - 25569 + 719468;
         const long era = a / 146097, doe = a - era * 146097;
         const long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
         const long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
@@ -370,17 +469,25 @@ static void SstStr2Code(const u8* p, size_t n, std::string& code, bool biff8)
 {
     if (!biff8) {
         if (!n) return;
-        code.assign((const char*)p + 1, std::min<size_t>(p[0], n - 1));
+        const size_t count = std::min<size_t>(p[0], n - 1);
+        code.assign((const char*)p + 1, count);
         return;
     }
-    if (n < 2) return;
-    const u8 cch = std::min<u8>(p[0], (u8)(n - 2));
-    const bool wide = (p[1] & 1) != 0;
-    if (wide)
-        for (u8 k = 0; k < cch && 2 + (size_t)2 * k < n; ++k)
-            code += (char)(R16(p + 2 + 2 * k) & 0xFF);
-    else
-        code.assign((const char*)p + 2, cch);
+    /* BIFF8 FORMAT stores XLUnicodeString: cch is a WORD, followed by
+       grbit and then the characters. The old byte-count parser treated the
+       high byte of cch as grbit and shifted every format string by one. */
+    if (n < 3) return;
+    const size_t count = std::min<size_t>(R16(p), (p[2] & 1) ? (n - 3) / 2 : n - 3);
+    const bool wide = (p[2] & 1) != 0;
+    if (wide) {
+        code.reserve(count);
+        for (size_t k = 0; k < count; ++k) {
+            const u16 ch = R16(p + 3 + k * 2);
+            code += ch <= 0x7Fu ? (char)ch : '?';
+        }
+    } else {
+        code.assign((const char*)p + 3, count);
+    }
 }
 
 static const size_t MAX_ROWS = 2000, MAX_COLS = 60;
@@ -404,6 +511,13 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
         if (r.size() <= col) r.resize(col + 1);
         r[col] = v;
     };
+    /* FALSE (and flags truncation) for cells past the grid caps, so big sheets
+       don't pay for formatting values that are thrown away */
+    auto Fits = [&](size_t rw, size_t col) {
+        if (rw < MAX_ROWS && col < MAX_COLS) return true;
+        more = true;
+        return false;
+    };
     auto NumStr = [&](double d, u32 xf) -> std::wstring {
         const int id = xf < xfmt.size() ? xfmt[xf] : 0;
         bool isDate = (id >= 14 && id <= 22) || (id >= 45 && id <= 47);
@@ -415,6 +529,9 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
             Date(d + (d1904 ? 1462 : 0), o);
             return o;
         }
+        /* integers are the common case and need no printf */
+        if (d > -1e10 && d < 1e10 && d != 0.0 && d == (double)(long long)d)
+            return std::to_wstring((long long)d);
         wchar_t b[40];
         swprintf(b, 40, L"%.10g", d);
         return b;
@@ -432,7 +549,7 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
         }
         Sst one;
         one.p.emplace_back(p, n);
-        SstStr(one, v, false);
+        SstStr(one, v, true);
     };
 
     size_t i = 0;
@@ -501,7 +618,7 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
             for (u32 k = 0; k < cst && ss.ci < ss.p.size(); ++k) {
                 std::wstring v;
                 if (!SstStr(ss, v, true)) break;
-                sst.push_back(v);
+                sst.push_back(std::move(v));
             }
             i = j; /* past the CONTINUE records too */
             continue;
@@ -520,14 +637,14 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
             }
             break;
         case 0x0203: /* NUMBER */
-            if (len >= 14) {
+            if (len >= 14 && Fits(R16(b), R16(b + 2))) {
                 double d;
                 memcpy(&d, b + 6, 8);
                 SetCell(R16(b), R16(b + 2), NumStr(d, R16(b + 4)));
             }
             break;
         case 0x027E: /* RK */
-            if (len >= 10)
+            if (len >= 10 && Fits(R16(b), R16(b + 2)))
                 SetCell(R16(b), R16(b + 2), NumStr(RkVal(R32(b + 6)), R16(b + 4)));
             break;
         case 0x00BD: /* MULRK */
@@ -535,7 +652,7 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
                 const u16 rw = R16(b);
                 int c = (int)R16(b + 2);
                 for (size_t o = 4; o + 6 <= (size_t)len - 2; o += 6, ++c)
-                    SetCell(rw, (size_t)c, NumStr(RkVal(R32(b + o + 2)), R16(b + o)));
+                    if (Fits(rw, (size_t)c)) SetCell(rw, (size_t)c, NumStr(RkVal(R32(b + o + 2)), R16(b + o)));
             }
             break;
         case 0x0205: /* BOOLERR */
@@ -553,7 +670,7 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
                     case 2: SetCell(rw, col, L"#VALUE!"); break;
                     case 3: SetCell(rw, col, L""); break;
                     }
-                } else {
+                } else if (Fits(rw, col)) {
                     double value = 0;
                     memcpy(&value, b + 6, sizeof(value));
                     SetCell(rw, col, NumStr(value, R16(b + 4)));
@@ -689,7 +806,7 @@ bool CfbToText(OoxRead read, void* ctx, unsigned long long size,
                OoxKind kind, size_t maxChars, std::wstring& out)
 {
     try {
-        if (kind < OOX_PPT || kind > OOX_MSG) return false;
+        if (kind != OOX_PPT && kind != OOX_MSG && kind != OOX_DOC) return false;
         Cfb c;
         c.read = read; c.ctx = ctx; c.size = size;
         if (!c.Open()) return false;
@@ -701,7 +818,9 @@ bool CfbToText(OoxRead read, void* ctx, unsigned long long size,
                 PptWalk(s.data(), s.size(), maxChars, out, first);
                 ok = !out.empty();
             }
-        } else if (kind == OOX_MSG)
+        } else if (kind == OOX_DOC)
+            ok = WordDocText(c, maxChars, out);
+        else if (kind == OOX_MSG)
             ok = Msg(c, maxChars, out);
         if (!ok) return false;
         if (out.size() > maxChars) out.resize(maxChars);
@@ -710,6 +829,39 @@ bool CfbToText(OoxRead read, void* ctx, unsigned long long size,
         if (out.empty()) out = L"\n";
         return true;
     } catch (...) { return false; } /* out of memory: let the handler try */
+}
+
+/* PIDSI_THUMBNAIL of \005SummaryInformation: PowerPoint stores a picture of
+   the first slide there, so no Office thumbnail provider has to start.
+   format is the clipboard id (3 = METAFILEPICT, 8 = DIB, 14 = EMF). */
+bool CfbThumbnail(OoxRead read, void* ctx, unsigned long long size,
+                  std::vector<unsigned char>& data, unsigned& format)
+{
+    try {
+        Cfb c;
+        c.read = read; c.ctx = ctx; c.size = size;
+        std::vector<u8> s;
+        if (!c.Open() || !c.Stream(L"\005SummaryInformation", s, 8u << 20)) return false;
+        if (s.size() < 48 || R16(s.data()) != 0xFFFE || !R32(&s[24])) return false;
+        const size_t sect = R32(&s[44]);
+        if (sect > s.size() - 8) return false;
+        const u32 count = R32(&s[sect + 4]);
+        if (count > (s.size() - sect - 8) / 8) return false;
+        for (u32 i = 0; i < count; ++i) {
+            if (R32(&s[sect + 8 + i * 8]) != 17) continue;
+            const size_t off = R32(&s[sect + 12 + i * 8]);
+            if (off > s.size() - sect || s.size() - sect - off < 16) return false;
+            const u8* v = s.data() + sect + off;
+            const size_t room = s.size() - sect - off - 8;
+            const u32 cb = R32(v + 4);
+            if ((R32(v) & 0xFFFF) != 0x47 /* VT_CF */ || cb <= 8 || cb > room ||
+                R32(v + 8) != 0xFFFFFFFFu /* built-in Windows format */) return false;
+            format = R32(v + 12);
+            data.assign(v + 16, v + 8 + cb);
+            return true;
+        }
+        return false;
+    } catch (...) { return false; }
 }
 
 /* Excel workbook -> cell grid (the viewer paints it like a real sheet) */

@@ -237,7 +237,7 @@ BOOL PreviewWarmPending()
    IDLE nothing · STARTING an OPEN is queued or DoPreview is running ·
    READY handler active · FAILED last open failed. */
 
-enum { HST_IDLE = 0, HST_STARTING = 1, HST_READY = 2, HST_FAILED = 3 };
+enum { HST_IDLE = 0, HST_STARTING = 1, HST_READY = 2, HST_FAILED = 3, HST_STOPPING = 4 };
 
 struct OpenJob {
     HWND  parent;
@@ -538,6 +538,9 @@ static DWORD WINAPI HstThread(LPVOID param)
     HstClose();
     FactoryCacheClear(); /* release COM proxies and LockServer refs on their STA */
     if (SUCCEEDED(co)) CoUninitialize();
+    /* Keep STOPPING until the UI observes the thread handle as signaled. This
+       prevents a second STA being created while this one is still unwinding. */
+    HstSetState(HST_STOPPING);
     return 0;
 }
 
@@ -587,13 +590,18 @@ void PreviewStart(HWND parent, const WCHAR* path, const RECT* clientAboveBar, LO
 {
     if (!parent || !path || !path[0] || !clientAboveBar) return;
     /* Recover if the STA host died while its state mirror still said READY. */
-    if (g_hstThread && WaitForSingleObject(g_hstThread, 0) == WAIT_OBJECT_0) {
-        CloseHandle(g_hstThread);
-        g_hstThread = nullptr;
-        g_hstTid = 0;
-        HstSetState(HST_IDLE);
+    if (g_hstThread) {
+        if (WaitForSingleObject(g_hstThread, 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_hstThread);
+            g_hstThread = nullptr;
+            g_hstTid = 0;
+            HstSetState(HST_IDLE);
+        } else if (HstGetState() == HST_STOPPING) {
+            return; /* old STA is still draining; never create a second owner */
+        }
     }
-    if (HstGetState() == HST_STARTING || HstGetState() == HST_READY) return;
+    if (HstGetState() == HST_STARTING || HstGetState() == HST_READY ||
+        HstGetState() == HST_STOPPING) return;
     if (!HstEnsureThread()) {
         HstSetState(HST_FAILED);
         PostMessageW(parent, WM_HANDLER_FAILED, (WPARAM)tag, 0);
@@ -634,11 +642,17 @@ void PreviewShutdown()
 {
     HANDLE t = g_hstThread;
     if (!t) return;
-    PostThreadMessageW(g_hstTid, WM_QUIT, 0, 0);
-    WaitForSingleObject(t, 2000);
-    CloseHandle(t);
-    g_hstThread = nullptr;
-    g_hstTid = 0;
+    HstSetState(HST_STOPPING);
+    if (g_hstTid) PostThreadMessageW(g_hstTid, WM_QUIT, 0, 0);
+    const DWORD wait = WaitForSingleObject(t, 2000);
+    if (wait == WAIT_OBJECT_0) {
+        CloseHandle(t);
+        g_hstThread = nullptr;
+        g_hstTid = 0;
+        HstSetState(HST_IDLE);
+    }
+    /* On timeout keep the handle and STOPPING state. A later PreviewStart can
+       reap it after exit; never orphan a live STA or create a second owner. */
 }
 
 void PreviewResize(const RECT* clientAboveBar)

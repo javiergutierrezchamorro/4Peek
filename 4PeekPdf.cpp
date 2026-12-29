@@ -13,6 +13,7 @@
 #include <windows.storage.streams.h>
 #include <windows.data.pdf.h>
 #include <cmath>
+#include <new>
 
 #pragma comment(lib, "runtimeobject.lib")
 #pragma comment(lib, "shcore.lib")
@@ -21,8 +22,24 @@ namespace Pdf = ABI::Windows::Data::Pdf;
 namespace Wf  = ABI::Windows::Foundation;
 using ABI::Windows::Storage::Streams::IRandomAccessStream;
 
-#define PDF_SLOTS 6
+#define PDF_SLOTS 24 /* the byte budget below is the real limit */
+#define PDF_CACHE_MAX (64u << 20) /* keep decoded page bitmaps below 64 MiB */
 #define PDF_GAP   12
+#define PDF_RATIO_BLOCK 64
+
+/* A rendered page: the renderer's BMP kept as an aligned DIB, so painting is a
+   plain GDI copy (no codec, no GDI+ surface, no resampling at 1:1). */
+struct PageImg {
+    int w, h;
+    size_t bytes;                /* pixel bytes, for the cache budget */
+    BYTE* bits;                  /* inside the same allocation */
+    union { BITMAPINFO info; BYTE raw[sizeof(BITMAPV5HEADER) + 3 * sizeof(DWORD)]; } hdr;
+};
+
+static void FreePage(PageImg* p)
+{
+    if (p) HeapFree(GetProcessHeap(), 0, p);
+}
 
 struct PdfDoc {
     volatile LONG ref, busy, dead;
@@ -30,21 +47,81 @@ struct PdfDoc {
     IStream* file;               /* must outlive doc */
     UINT   pages;
     float* ratio;                /* height / width per page */
-    SRWLOCK lock;                /* guards slot[] and ratio[] */
-    struct { int page, width; Gdiplus::Bitmap* bmp; } slot[PDF_SLOTS];
+    long long* heightFenwick;    /* block heights + gaps; O(log blocks) page updates */
+    UINT ratioBlocks;
+    int cachedWidth;             /* width represented by the Fenwick height index */
+    long long cachedTotalHeight;
+    SRWLOCK lock;                /* guards slots, byte count, ratios and Fenwick index */
+    size_t cachedBytes;
+    struct { int page, width; PageImg* img; size_t bytes; } slot[PDF_SLOTS];
     double zoom;                 /* UI thread only */
 };
 
+/* Completion handler that just signals an event. Polling with Sleep(1) costs a
+   whole timer tick (up to 15.6 ms) per async step; this wakes immediately.
+   The object owns the event, so a late callback after a timeout is harmless. */
+template<class Handler, class Op>
+struct DoneEvent final : Handler, IAgileObject {
+    volatile LONG ref = 1;
+    HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
+    {
+        if (!out) return E_POINTER;
+        if (iid == __uuidof(IUnknown) || iid == __uuidof(Handler))
+            *out = static_cast<Handler*>(this);
+        else if (iid == __uuidof(IAgileObject))
+            *out = static_cast<IAgileObject*>(this);
+        else { *out = nullptr; return E_NOINTERFACE; }
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&ref); }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const LONG n = InterlockedDecrement(&ref);
+        if (!n) {
+            if (ev) CloseHandle(ev);
+            this->~DoneEvent();
+            HeapFree(GetProcessHeap(), 0, this);
+        }
+        return (ULONG)n;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(Op*, AsyncStatus) override
+    {
+        SetEvent(ev);
+        return S_OK;
+    }
+};
+
 /* WinRT async -> blocking; only ever called on pool workers */
-static BOOL Await(IUnknown* op)
+template<class Handler, class Op>
+static BOOL Await(Op* op, DWORD timeoutMs = 120000)
 {
     if (!op) return FALSE;
     IAsyncInfo* ai = nullptr;
     if (FAILED(op->QueryInterface(__uuidof(IAsyncInfo), (void**)&ai))) return FALSE;
+
+    using Done = DoneEvent<Handler, Op>;
+    void* mem = HeapAlloc(GetProcessHeap(), 0, sizeof(Done));
+    Done* done = mem ? new (mem) Done() : nullptr;
+    const BOOL armed = done && done->ev && SUCCEEDED(op->put_Completed(done));
+
+    const ULONGLONG start = GetTickCount64();
     AsyncStatus st = AsyncStatus::Started;
-    while (SUCCEEDED(ai->get_Status(&st)) && st == AsyncStatus::Started) Sleep(1);
+    if (armed) WaitForSingleObject(done->ev, timeoutMs);
+    HRESULT hr = S_OK;
+    while (SUCCEEDED(hr = ai->get_Status(&st)) && st == AsyncStatus::Started &&
+           GetTickCount64() - start < timeoutMs) {
+        Sleep(1); /* only if the handler could not be attached */
+    }
+    const BOOL completed = SUCCEEDED(hr) && st == AsyncStatus::Completed;
+    if (!completed && st == AsyncStatus::Started) ai->Cancel();
+    /* Close every async operation, including failed/cancelled operations. */
+    ai->Close();
     ai->Release();
-    return st == AsyncStatus::Completed;
+    if (done) done->Release();
+    return completed;
 }
 
 static HRESULT Activate(const WCHAR* cls, REFIID iid, void** out, BOOL factory)
@@ -71,22 +148,70 @@ static void PinMta()
     else InterlockedExchange(&state, 0);
 }
 
-/* GdiplusBase supplies its own class-specific operator new and does not
-   expose the std::nothrow placement overload. Use its matching allocator and
-   contain allocation/constructor failures at this boundary. */
-static Gdiplus::Bitmap* NewPageBitmap(INT width, INT height, Gdiplus::PixelFormat format) noexcept
+/* BMP stream -> PageImg. Every length is checked against the stream size. */
+static PageImg* PageFromBmp(IStream* mem)
 {
-    try {
-        return new Gdiplus::Bitmap(width, height, format);
-    } catch (...) {
+    STATSTG stat = {};
+    HGLOBAL g = nullptr;
+    if (!mem || FAILED(mem->Stat(&stat, STATFLAG_NONAME)) || FAILED(GetHGlobalFromStream(mem, &g)))
         return nullptr;
+    const ULONGLONG size = stat.cbSize.QuadPart;
+    if (size < sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER)) return nullptr;
+    const BYTE* p = (const BYTE*)GlobalLock(g);
+    if (!p) return nullptr;
+
+    PageImg* out = nullptr;
+    BITMAPFILEHEADER fh; BITMAPINFOHEADER ih;
+    memcpy(&fh, p, sizeof(fh));
+    memcpy(&ih, p + sizeof(fh), sizeof(ih));
+    const LONG h = ih.biHeight < 0 ? -(ih.biHeight + 1) + 1 : ih.biHeight;
+    if (fh.bfType == 0x4D42 && ih.biSize >= sizeof(ih) && ih.biSize <= sizeof(BITMAPV5HEADER) &&
+        ih.biWidth > 0 && ih.biWidth <= 8192 && h > 0 && h <= 8192 &&
+        (ih.biBitCount == 32 || ih.biBitCount == 24) &&
+        (ih.biCompression == BI_RGB || ih.biCompression == BI_BITFIELDS)) {
+        const size_t stride = (((size_t)ih.biWidth * ih.biBitCount + 31) / 32) * 4;
+        const size_t bytes = stride * (size_t)h;
+        const size_t head = ih.biSize +
+            (ih.biCompression == BI_BITFIELDS && ih.biSize == sizeof(ih) ? 3 * sizeof(DWORD) : 0);
+        const size_t headAt = sizeof(fh);
+        if (headAt + head <= size && fh.bfOffBits >= headAt + head &&
+            fh.bfOffBits <= size && bytes <= size - fh.bfOffBits) {
+            const size_t base = (sizeof(PageImg) + 15) & ~(size_t)15;
+            out = (PageImg*)HeapAlloc(GetProcessHeap(), 0, base + bytes);
+            if (out) {
+                out->w = ih.biWidth;
+                out->h = h;
+                out->bytes = bytes;
+                out->bits = (BYTE*)out + base;
+                memcpy(out->hdr.raw, p + headAt, head);
+                memcpy(out->bits, p + fh.bfOffBits, bytes);
+            }
+        }
     }
+    GlobalUnlock(g);
+    return out;
 }
 
-static Gdiplus::Bitmap* RenderPage(PdfDoc* d, UINT index, int width, float* ratio)
+/* stand-in for a damaged page */
+static PageImg* BlankPage()
+{
+    const size_t base = (sizeof(PageImg) + 15) & ~(size_t)15;
+    PageImg* p = (PageImg*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, base + 4);
+    if (!p) return nullptr;
+    p->w = p->h = 1;
+    p->bytes = 4;
+    p->bits = (BYTE*)p + base;
+    memset(p->bits, 0xFF, 4);
+    BITMAPINFOHEADER& ih = p->hdr.info.bmiHeader;
+    ih.biSize = sizeof(ih); ih.biWidth = 1; ih.biHeight = 1;
+    ih.biPlanes = 1; ih.biBitCount = 32; ih.biCompression = BI_RGB;
+    return p;
+}
+
+static PageImg* RenderPage(PdfDoc* d, UINT index, int width, float* ratio)
 {
     if (!d || !d->doc || !ratio || width < 1) return nullptr;
-    Gdiplus::Bitmap* out = nullptr;
+    PageImg* out = nullptr;
     Pdf::IPdfPage* page = nullptr;
     Pdf::IPdfPageRenderOptions* opt = nullptr;
     IStream* mem = nullptr;
@@ -121,28 +246,9 @@ static Gdiplus::Bitmap* RenderPage(PdfDoc* d, UINT index, int width, float* rati
             SUCCEEDED(opt->put_DestinationWidth((UINT32)targetW)) &&
             SUCCEEDED(opt->put_DestinationHeight((UINT32)targetH)) &&
             SUCCEEDED(opt->put_BitmapEncoderId(bmpEncoder)) &&
-            SUCCEEDED(page->RenderWithOptionsToStreamAsync(ras, opt, &act)) && Await(act)) {
-            LARGE_INTEGER zero = {};
-            if (SUCCEEDED(mem->Seek(zero, STREAM_SEEK_SET, nullptr))) {
-                GdiplusEnsure();
-                Gdiplus::Bitmap src(mem);
-                if (src.GetLastStatus() == Gdiplus::Ok && src.GetWidth() && src.GetHeight()) {
-                    out = NewPageBitmap((INT)src.GetWidth(),
-                        (INT)src.GetHeight(), PixelFormat32bppPARGB);
-                    if (out && out->GetLastStatus() == Gdiplus::Ok) {
-                        Gdiplus::Graphics g(out);
-                        if (g.GetLastStatus() != Gdiplus::Ok ||
-                            g.DrawImage(&src, 0, 0, (INT)src.GetWidth(), (INT)src.GetHeight()) != Gdiplus::Ok) {
-                            delete out;
-                            out = nullptr;
-                        }
-                    } else {
-                        delete out;
-                        out = nullptr;
-                    }
-                }
-            }
-        }
+            SUCCEEDED(page->RenderWithOptionsToStreamAsync(ras, opt, &act)) &&
+            Await<Wf::IAsyncActionCompletedHandler>(act, 30000))
+            out = PageFromBmp(mem);
     }
     if (act) act->Release();
     if (ras) ras->Release();
@@ -155,10 +261,11 @@ static Gdiplus::Bitmap* RenderPage(PdfDoc* d, UINT index, int width, float* rati
 void PdfRelease(PdfDoc* d)
 {
     if (!d || InterlockedDecrement(&d->ref)) return;
-    for (auto& s : d->slot) delete s.bmp;
+    for (auto& s : d->slot) { FreePage(s.img); s.img = nullptr; }
     if (d->doc) d->doc->Release();
     if (d->file) d->file->Release();
     HeapFree(GetProcessHeap(), 0, d->ratio);
+    HeapFree(GetProcessHeap(), 0, d->heightFenwick);
     HeapFree(GetProcessHeap(), 0, d);
 }
 
@@ -181,16 +288,18 @@ PdfDoc* PdfOpen(const WCHAR* path, int width)
     PdfDoc* d = (PdfDoc*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(PdfDoc));
     if (!d) return nullptr;
     d->ref = 1; d->zoom = 1.0;
+    for (auto& slot : d->slot) slot.page = -1;
     InitializeSRWLock(&d->lock);
 
-    /* Up to 96 MB the file goes to memory: no handle stays open, so Delete and
-       rename keep working while it is on screen. Larger ones stream. */
+    /* Keep modest PDFs in memory so their random-access stream has no disk
+       latency and the source can be renamed. Larger PDFs stream from disk to
+       avoid duplicating tens of megabytes in the process heap. */
     WCHAR lp[LONG_PATH];
     if (!ToLongPath(path, lp, LONG_PATH)) { PdfRelease(d); return nullptr; }
     HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     LARGE_INTEGER sz = {};
-    if (h != INVALID_HANDLE_VALUE && GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (96 << 20) &&
+    if (h != INVALID_HANDLE_VALUE && GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (32 << 20) &&
         SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &d->file))) {
         ULARGE_INTEGER n; n.QuadPart = sz.QuadPart;
         HGLOBAL g = nullptr;
@@ -203,7 +312,10 @@ PdfDoc* PdfOpen(const WCHAR* path, int width)
             }
         }
         if (total != n.LowPart) { d->file->Release(); d->file = nullptr; }
-    } else if (sz.QuadPart > (96 << 20))
+    }
+    /* If the in-memory stream could not be allocated or filled, fall back to
+       a file-backed stream even for a small PDF rather than failing preview. */
+    if (!d->file && h != INVALID_HANDLE_VALUE && sz.QuadPart > 0)
         SHCreateStreamOnFileEx(lp, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, nullptr, &d->file);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
 
@@ -214,7 +326,8 @@ PdfDoc* PdfOpen(const WCHAR* path, int width)
         SUCCEEDED(CreateRandomAccessStreamOverStream(d->file, BSOS_DEFAULT, __uuidof(IRandomAccessStream), (void**)&ras)) &&
         SUCCEEDED(Activate(RuntimeClass_Windows_Data_Pdf_PdfDocument,
                            __uuidof(Pdf::IPdfDocumentStatics), (void**)&st, TRUE)) &&
-        SUCCEEDED(st->LoadFromStreamAsync(ras, &op)) && Await(op))  /* fails on password */
+        SUCCEEDED(st->LoadFromStreamAsync(ras, &op)) &&
+        Await<Wf::IAsyncOperationCompletedHandler<Pdf::PdfDocument*>>(op))  /* fails on password */
         op->GetResults(&d->doc);
     if (op) op->Release();
     if (st) st->Release();
@@ -222,14 +335,23 @@ PdfDoc* PdfOpen(const WCHAR* path, int width)
 
     if (d->doc && SUCCEEDED(d->doc->get_PageCount(&d->pages)) &&
         d->pages > 0 && d->pages <= 100000) {
+        d->ratioBlocks = (d->pages + PDF_RATIO_BLOCK - 1) / PDF_RATIO_BLOCK;
         d->ratio = (float*)HeapAlloc(GetProcessHeap(), 0, (size_t)d->pages * sizeof(float));
+        d->heightFenwick = (long long*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+            ((size_t)d->ratioBlocks + 1) * sizeof(long long));
         float r = 1.414f;
-        Gdiplus::Bitmap* first = d->ratio ? RenderPage(d, 0, MaxVal(100, MinVal(width, 8192)), &r) : nullptr;
+        /* Match PdfPaint's render-width cap so the first page is reusable
+           immediately instead of being decoded again after the first paint. */
+        const int firstWidth = MinVal(MaxVal(100, width), 2200);
+        PageImg* first = d->ratio && d->heightFenwick
+            ? RenderPage(d, 0, firstWidth, &r) : nullptr;
         if (first) {
             for (UINT i = 0; i < d->pages; ++i) d->ratio[i] = r;
-            d->slot[0].page = 0; d->slot[0].width = width; d->slot[0].bmp = first;
+            d->slot[0] = { 0, firstWidth, first, first->bytes };
+            d->cachedBytes = first->bytes;
             return d;
         }
+        FreePage(first);
     }
     PdfRelease(d);
     return nullptr;
@@ -237,13 +359,33 @@ PdfDoc* PdfOpen(const WCHAR* path, int width)
 
 struct PageJob { PdfDoc* d; int page, width; HWND notify; };
 
+static void PdfDropSlot(PdfDoc* d, int index)
+{
+    auto& slot = d->slot[index];
+    if (slot.img) {
+        FreePage(slot.img);
+        d->cachedBytes = d->cachedBytes >= slot.bytes ? d->cachedBytes - slot.bytes : 0;
+    }
+    slot = { -1, 0, nullptr, 0 };
+}
+
+/* Fenwick prefix of page heights plus inter-page gaps. One page-ratio update
+   touches O(log blocks) nodes instead of rewriting every later prefix block. */
+static long long PdfBlockPrefix(const PdfDoc* d, UINT count)
+{
+    long long sum = 0;
+    for (UINT i = count; i; i &= i - 1) sum += d->heightFenwick[i];
+    return sum;
+}
+
 static DWORD WINAPI PageWorker(LPVOID param)
 {
     PageJob j = *(PageJob*)param;
     HeapFree(GetProcessHeap(), 0, param);
     const HRESULT ro = RoInitialize(RO_INIT_MULTITHREADED);
     float r = 0;
-    Gdiplus::Bitmap* bmp = nullptr;
+    BOOL stored = FALSE;
+    PageImg* bmp = nullptr;
     if (SUCCEEDED(ro)) {
         try {
             if (InterlockedCompareExchange(&j.d->dead, 0, 0) == 0)
@@ -251,36 +393,77 @@ static DWORD WINAPI PageWorker(LPVOID param)
             if (!bmp && InterlockedCompareExchange(&j.d->dead, 0, 0) == 0) {
                 /* A damaged page gets one cached blank tile; a COM-init or
                    activation failure must not masquerade as a valid page. */
-                GdiplusEnsure();
-                bmp = NewPageBitmap(1, 1, PixelFormat32bppPARGB);
-                if (bmp && bmp->GetLastStatus() == Gdiplus::Ok)
-                    Gdiplus::Graphics(bmp).Clear(Gdiplus::Color(255, 255, 255, 255));
-                else { delete bmp; bmp = nullptr; }
+                bmp = BlankPage();
                 AcquireSRWLockShared(&j.d->lock);
                 r = j.d->ratio[j.page];
                 ReleaseSRWLockShared(&j.d->lock);
             }
-        } catch (...) { delete bmp; bmp = nullptr; }
+        } catch (...) { FreePage(bmp); bmp = nullptr; }
     }
     if (bmp) {
         AcquireSRWLockExclusive(&j.d->lock);
-        /* big pages: keep only the neighbourhood */
-        const int reach = j.width > 1200 ? 2 : PDF_SLOTS;
-        for (auto& s : j.d->slot)
-            if (s.bmp && abs(s.page - j.page) > reach) { delete s.bmp; s.bmp = nullptr; }
-        int victim = 0, worst = -1;
-        for (int i = 0; i < PDF_SLOTS; ++i) { /* same page, empty, else farthest */
-            auto& s = j.d->slot[i];
-            const int far_ = !s.bmp ? 1000000 : s.page == j.page ? 2000000 : abs(s.page - j.page);
-            if (far_ > worst) { worst = far_; victim = i; }
+        if (InterlockedCompareExchange(&j.d->dead, 0, 0) == 0) {
+            const size_t bytes = bmp->bytes;
+            /* Replace a prior width of this page before looking for a victim. */
+            int victim = -1;
+            for (int i = 0; i < PDF_SLOTS; ++i) {
+                if (j.d->slot[i].img && j.d->slot[i].page == j.page) {
+                    victim = i;
+                    PdfDropSlot(j.d, i);
+                    break;
+                }
+            }
+            while (bytes <= PDF_CACHE_MAX && j.d->cachedBytes + bytes > PDF_CACHE_MAX) {
+                int farthest = -1, distance = -1;
+                for (int i = 0; i < PDF_SLOTS; ++i) {
+                    const auto& slot = j.d->slot[i];
+                    if (!slot.img || slot.page == j.page) continue;
+                    const int d = abs(slot.page - j.page);
+                    if (d > distance) { distance = d; farthest = i; }
+                }
+                if (farthest < 0) break;
+                PdfDropSlot(j.d, farthest);
+                if (victim < 0) victim = farthest;
+            }
+            if (bytes <= PDF_CACHE_MAX && j.d->cachedBytes + bytes <= PDF_CACHE_MAX) {
+                if (victim < 0) {
+                    for (int i = 0; i < PDF_SLOTS; ++i)
+                        if (!j.d->slot[i].img) { victim = i; break; }
+                }
+                if (victim < 0) {
+                    int farthest = 0, distance = -1;
+                    for (int i = 0; i < PDF_SLOTS; ++i) {
+                        const int d = abs(j.d->slot[i].page - j.page);
+                        if (d > distance) { distance = d; farthest = i; }
+                    }
+                    victim = farthest;
+                    PdfDropSlot(j.d, victim);
+                }
+                j.d->slot[victim] = { j.page, j.width, bmp, bytes };
+                j.d->cachedBytes += bytes;
+                bmp = nullptr; /* ownership transferred to the page cache */
+                stored = TRUE;
+            }
+            const float oldRatio = j.d->ratio[j.page];
+            j.d->ratio[j.page] = r;
+            if (j.d->cachedWidth > 0) {
+                const int oldHeight = MaxVal(1, (int)((double)j.d->cachedWidth * (double)oldRatio));
+                const int newHeight = MaxVal(1, (int)((double)j.d->cachedWidth * (double)r));
+                const long long delta = (long long)newHeight - oldHeight;
+                if (delta) {
+                    j.d->cachedTotalHeight += delta;
+                    const UINT block = (UINT)j.page / PDF_RATIO_BLOCK + 1;
+                    for (UINT b = block; b <= j.d->ratioBlocks; b += b & (0u - b))
+                        j.d->heightFenwick[b] += delta;
+                }
+            }
         }
-        delete j.d->slot[victim].bmp;
-        j.d->slot[victim] = { j.page, j.width, bmp };
-        j.d->ratio[j.page] = r;
         ReleaseSRWLockExclusive(&j.d->lock);
     }
+    FreePage(bmp); /* remains owned here when the document was closed or cache is full */
     InterlockedExchange(&j.d->busy, 0);
-    if (bmp && InterlockedCompareExchange(&j.d->dead, 0, 0) == 0) PostMessageW(j.notify, WM_PDF_PAGE, 0, 0);
+    if (stored && InterlockedCompareExchange(&j.d->dead, 0, 0) == 0)
+        PostMessageW(j.notify, WM_PDF_PAGE, 0, 0);
     PdfRelease(j.d);
     if (SUCCEEDED(ro)) RoUninitialize();
     return 0;
@@ -294,8 +477,12 @@ static void QueuePage(PdfDoc* d, int page, int width, HWND notify)
         *j = { d, page, width, notify };
         InterlockedIncrement(&d->ref);
         if (QueueUserWorkItem(PageWorker, j, WT_EXECUTEDEFAULT)) return;
-        InterlockedDecrement(&d->ref);
         HeapFree(GetProcessHeap(), 0, j);
+        /* Drop the worker reference only after resetting busy. PdfClose may
+           have released the owner's reference while this job was pending. */
+        InterlockedExchange(&d->busy, 0);
+        PdfRelease(d);
+        return;
     }
     InterlockedExchange(&d->busy, 0);
 }
@@ -317,49 +504,112 @@ void PdfZoom(PdfDoc* d, double f, int* scrollY)
 /* clamps *scrollX / *scrollY, draws the visible pages, asks for missing ones */
 void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scrollY, HWND notify)
 {
-    if (!d || !dc || !scrollX || !scrollY || !notify || !d->ratio || !d->pages) return;
+    if (!d || !dc || !scrollX || !scrollY || !notify || !d->ratio ||
+        !d->heightFenwick || !d->pages || !d->ratioBlocks) return;
     const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
     const int w = MaxVal(50, (int)(PdfPageWidth(cr, dpi) * d->zoom));
     const int renderW = MinVal(w, 2200); /* RenderPage additionally caps at 8 MP */
 
+    /* The height table is rebuilt only when the viewport/zoom width changes.
+       Page workers update it incrementally as real page ratios arrive, so
+       normal scrolling never scans the full document. */
+    AcquireSRWLockExclusive(&d->lock);
+    if (d->cachedWidth != w) {
+        ZeroMemory(d->heightFenwick, ((size_t)d->ratioBlocks + 1) * sizeof(long long));
+        for (UINT block = 0; block < d->ratioBlocks; ++block) {
+            const UINT begin = block * PDF_RATIO_BLOCK;
+            const UINT end = MinVal(d->pages, begin + PDF_RATIO_BLOCK);
+            long long weight = (long long)(end - begin) * PDF_GAP;
+            for (UINT i = begin; i < end; ++i)
+                weight += MaxVal(1, (int)((double)w * (double)d->ratio[i]));
+            for (UINT node = block + 1; node <= d->ratioBlocks; node += node & (0u - node))
+                d->heightFenwick[node] += weight;
+        }
+        d->cachedWidth = w;
+        d->cachedTotalHeight = (long long)PDF_GAP + PdfBlockPrefix(d, d->ratioBlocks);
+    }
+    ReleaseSRWLockExclusive(&d->lock);
+
+    /* Painting only reads page ratios, prefix sums and bitmap slots. Keep a
+       shared lock while using those pointers so a worker can render the next
+       page concurrently with GDI+ drawing. */
     AcquireSRWLockShared(&d->lock);
-    long long total = PDF_GAP;
-    for (UINT i = 0; i < d->pages; ++i) total += (int)(w * d->ratio[i]) + PDF_GAP;
+    const long long total = d->cachedTotalHeight;
     const long long scrollMax = MaxVal(0LL, total - ch);
     const int maxY = (int)MinVal((long long)INT_MAX, scrollMax);
     const int maxX = MaxVal(0, (w - cw) / 2 + PDF_GAP);
     *scrollY = MaxVal(0, MinVal(*scrollY, maxY));
     *scrollX = MaxVal(-maxX, MinVal(*scrollX, maxX));
 
-    const int x = cr.left + (cw - w) / 2 + *scrollX;
-    long long y = (long long)cr.top + PDF_GAP - *scrollY;
-    int want = -1, after = -1;
-    Gdiplus::Graphics g(dc);
-    g.SetClip(Gdiplus::Rect(cr.left, cr.top, cw, ch));
-    g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
-    Gdiplus::SolidBrush paper(Gdiplus::Color(255, 255, 255, 255));
-    for (UINT i = 0; i < d->pages; ++i) {
-        const int h = (int)(w * d->ratio[i]);
-        const long long pageBottom = y + h;
-        const BOOL visible = pageBottom > cr.top && y < cr.bottom;
-        if (visible || (y >= cr.bottom && after < 0)) {
-            Gdiplus::Bitmap* bmp = nullptr; int have = 0;
-            for (auto& s : d->slot)
-                if (s.bmp && s.page == (int)i) { bmp = s.bmp; have = s.width; }
-            if (visible) {
-                const int drawY = (int)y; /* visible implies it fits the client RECT range */
-                if (bmp) g.DrawImage(bmp, x, drawY, w, h); /* old width: scaled until re-rendered */
-                else g.FillRectangle(&paper, x, drawY, w, h);
-                if (have != renderW && want < 0) want = (int)i;
-            } else {
-                after = have == renderW ? (int)d->pages : (int)i; /* pre-render the next page */
+    /* Find the first page whose bottom is below the scroll position. The
+       previous implementation walked every page on every WM_PAINT (up to
+       100,000 pages); Fenwick prefixes reduce lookup to O(log^2 blocks) plus
+       the pages that can intersect the viewport. */
+    UINT lo = 0, hi = d->ratioBlocks;
+    while (lo < hi) {
+        const UINT mid = lo + (hi - lo) / 2;
+        const long long bottom = PdfBlockPrefix(d, mid + 1);
+        if (bottom > *scrollY) hi = mid;
+        else lo = mid + 1;
+    }
+
+    int want = -1, after = -1, shown = 0;
+    size_t shownBytes = 0;   /* cache used by what is on screen */
+    float afterRatio = 0;
+    if (lo < d->ratioBlocks) {
+        const UINT firstPage = lo * PDF_RATIO_BLOCK;
+        const int x = cr.left + (cw - w) / 2 + *scrollX;
+        long long y = (long long)cr.top + PDF_GAP + PdfBlockPrefix(d, lo) - *scrollY;
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, cr.left, cr.top, cr.right, cr.bottom);
+        const HBRUSH paper = (HBRUSH)GetStockObject(WHITE_BRUSH);
+        for (UINT i = firstPage; i < d->pages; ++i) {
+            const int h = MaxVal(1, (int)((double)w * (double)d->ratio[i]));
+            const long long pageBottom = y + h;
+            const BOOL visible = pageBottom > cr.top && y < cr.bottom;
+            if (visible || (y >= cr.bottom && after < 0)) {
+                const PageImg* bmp = nullptr; int have = 0;
+                for (auto& slot : d->slot) {
+                    if (slot.img && slot.page == (int)i) { bmp = slot.img; have = slot.width; break; }
+                }
+                if (visible) {
+                    const int drawY = (int)y; /* visible implies it fits the client RECT range */
+                    if (bmp) {
+                        /* 1 px of float rounding must not turn a copy into a resample */
+                        const BOOL exact = abs(w - bmp->w) <= 1 && abs(h - bmp->h) <= 1;
+                        /* a stale width (zoom in progress) is drawn fast; the final one smooth */
+                        if (!exact && have == renderW) {
+                            SetStretchBltMode(dc, HALFTONE);
+                            SetBrushOrgEx(dc, 0, 0, nullptr);
+                        } else
+                            SetStretchBltMode(dc, COLORONCOLOR);
+                        StretchDIBits(dc, x, drawY, exact ? bmp->w : w, exact ? bmp->h : h,
+                                      0, 0, bmp->w, bmp->h, bmp->bits, &bmp->hdr.info,
+                                      DIB_RGB_COLORS, SRCCOPY);
+                        ++shown;
+                        shownBytes += bmp->bytes;
+                    } else {
+                        const RECT pr = { x, drawY, x + w, drawY + h };
+                        FillRect(dc, &pr, paper);
+                    }
+                    if (have != renderW && want < 0) want = (int)i;
+                } else {
+                    after = have == renderW ? (int)d->pages : (int)i;
+                    afterRatio = d->ratio[i];
+                }
             }
+            y = pageBottom + PDF_GAP;
+            if (y >= cr.bottom && after >= 0) break;
         }
-        y = pageBottom + PDF_GAP;
-        if (y >= cr.bottom && after >= 0) break;
+        RestoreDC(dc, saved);
     }
     ReleaseSRWLockShared(&d->lock);
-    if (want < 0 && after >= 0 && after < (int)d->pages) want = after;
+    /* Read ahead only if it fits next to the visible pages. Otherwise it evicts
+       one of them, which is re-rendered, which evicts the read-ahead: forever. */
+    if (want < 0 && after >= 0 && after < (int)d->pages && shown < PDF_SLOTS) {
+        const double px = (double)renderW * (double)renderW * (double)afterRatio;
+        if (shownBytes + (size_t)(MinVal(px, 8000000.0) * 4.0) <= PDF_CACHE_MAX) want = after;
+    }
     if (want >= 0) QueuePage(d, want, renderW, notify);
 }
 

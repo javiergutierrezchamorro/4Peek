@@ -67,7 +67,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-#define APP_VERSION     L"1.07"
+#define APP_VERSION     L"1.12"
 #define APP_NAME        L"4Peek"
 #define APP_AUTHOR      L"Javier Guti\u00E9rrez Chamorro"
 #define APP_YEAR        L"2026"
@@ -96,6 +96,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 #define WM_HANDLER_FAILED (WM_APP + 11) /* host thread: handler start failed (wp = load tag) */
 
 #define WM_PDF_PAGE     (WM_APP + 12)  /* 4PeekPdf.cpp: a page finished rendering */
+#define WM_THUMB_READY  (WM_APP + 13)  /* slow Shell thumbnail, after the quick result */
 
 #define ID_TRAY_QUIT    1001
 #define ID_TRAY_ABOUT   1003
@@ -235,6 +236,13 @@ void PreviewWarmComplete(BOOL success, LONG gen); /* UI-thread completion from W
 BOOL PreviewWarmPending();          /* TRUE while the warm-up worker runs */
 /* maxEdge: decode so the longest side is <= maxEdge (0 = full size) */
 BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
+BOOL LoadImageFileNoShell(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
+/* first-slide picture stored inside a legacy PPT (no Shell provider needed) */
+BOOL LoadCfbThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
+BOOL LoadOoxPackageThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
+/* Allocate GDI+ bitmaps through GdiplusBase's class allocator. Returns nullptr
+   on invalid dimensions or allocation/construction failure. */
+Gdiplus::Bitmap* CreateGdipBitmap(INT width, INT height, Gdiplus::PixelFormat format) noexcept;
 /* thumbOnly: fail instead of returning the file-type icon */
 BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, BOOL thumbOnly = FALSE, BOOL cacheOnly = FALSE, BOOL iconOnly = FALSE);
 void GetFileMeta(const WCHAR* path, FileMeta* m);
@@ -316,7 +324,6 @@ BOOL IsZipListPath(const WCHAR* path);
 struct PdfDoc;
 PdfDoc* PdfOpen(const WCHAR* path, int pageWidth);
 UINT PdfPageCount(PdfDoc* d); /* 0 when unknown */
-void PdfClose(PdfDoc* d);
 void PdfClose(PdfDoc* d);
 int  PdfPageWidth(const RECT& cr, int dpi);
 void PdfZoom(PdfDoc* d, double f, int* scrollY);

@@ -808,6 +808,10 @@ BYTE CodeStateAfterLine(const CodeLang* L, const WCHAR* s, int len, BYTE in)
         return in == 1 ? 0 : in;                  /* preserve block comments / XML tags */
     }
     if (L->mode == 6) return 0; /* diff runs are line-local */
+    /* no block comments, strings, tags, fences or directives: nothing can carry
+       to the next line, so plain text and logs skip the character walk */
+    if (in == 0 && !L->bsN && !L->preproc && L->mode != 2 && L->mode != 3 && !HasStrings(L))
+        return 0;
     if (L->mode == 3) {
         if (in == 6) return MarkdownFenceLine(s, len, TRUE) ? 0 : 6;
         if (MarkdownFenceLine(s, len, FALSE)) return 6;
@@ -815,6 +819,9 @@ BYTE CodeStateAfterLine(const CodeLang* L, const WCHAR* s, int len, BYTE in)
     if (L->preproc && (in == 3 || (in == 0 && IsPreprocessorLine(s, len))))
         return PreprocessorContinues(s, len) ? 3 : 0;
 
+    const BOOL strings = HasStrings(L);
+    const WCHAR bs0 = L->bsN ? L->bs[0] : 0;
+    const WCHAR lc1 = L->lc1N ? L->lc1[0] : 0, lc2 = L->lc2N ? L->lc2[0] : 0;
     int i = 0;
     while (i < len) {
         WCHAR c = s[i];
@@ -841,16 +848,17 @@ BYTE CodeStateAfterLine(const CodeLang* L, const WCHAR* s, int len, BYTE in)
             continue;
         }
         /* Check block openers first: Lua's --[[ also begins with its -- line comment. */
-        if (L->bsN && i + L->bsN <= len && !wmemcmp(s + i, L->bs, L->bsN)) { i += L->bsN; in = 2; continue; }
-        if (L->lc1N && i + L->lc1N <= len && !wmemcmp(s + i, L->lc1, L->lc1N)) return 0;
-        if (L->lc2N && i + L->lc2N <= len && !wmemcmp(s + i, L->lc2, L->lc2N)) return 0;
+        /* first-character test before the call: it rejects almost every position */
+        if (c == bs0 && L->bsN && i + L->bsN <= len && !wmemcmp(s + i, L->bs, L->bsN)) { i += L->bsN; in = 2; continue; }
+        if (c == lc1 && L->lc1N && i + L->lc1N <= len && !wmemcmp(s + i, L->lc1, L->lc1N)) return 0;
+        if (c == lc2 && L->lc2N && i + L->lc2N <= len && !wmemcmp(s + i, L->lc2, L->lc2N)) return 0;
         if (L->mode == 2 && c == L'<') {
             int j = i + 1;
             if (j < len && (s[j] == L'/' || s[j] == L'!' || s[j] == L'?')) ++j;
             while (j < len && (IsIdentCh(s[j]) || s[j] == L':' || s[j] == L'-')) ++j;
             if (j > i + 1) { i = j; in = 4; continue; }
         }
-        if (HasStrings(L) && (c == L'"' || c == L'\'' || c == L'`')) { in = 1; ++i; continue; }
+        if (strings && (c == L'"' || c == L'\'' || c == L'`')) { in = 1; ++i; continue; }
         ++i;
     }
     return in == 1 ? 0 : in;

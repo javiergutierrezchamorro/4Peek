@@ -5,7 +5,6 @@
 #include <propsys.h>
 #include <string.h>
 #include <stdlib.h>
-#include <new>
 #include <stddef.h>
 #include <string>
 #include <vector>
@@ -57,7 +56,7 @@ static Gdiplus::Bitmap* NewGdipBitmap(const WCHAR* path) noexcept
     catch (...) { return nullptr; }
 }
 
-static Gdiplus::Bitmap* NewGdipBitmap(INT width, INT height, Gdiplus::PixelFormat format) noexcept
+Gdiplus::Bitmap* CreateGdipBitmap(INT width, INT height, Gdiplus::PixelFormat format) noexcept
 {
     if (width <= 0 || height <= 0) return nullptr;
     try { return new Gdiplus::Bitmap(width, height, format); }
@@ -70,6 +69,7 @@ static Gdiplus::Bitmap* NewGdipBitmap(INT width, INT height, Gdiplus::PixelForma
    paths stay human-readable: callers keep the original and prefix on the fly. */
 BOOL ToLongPath(const WCHAR* in, WCHAR* out, size_t cch)
 {
+    if (!out || !cch) return FALSE;
     size_t n = in ? wcslen(in) : 0;
     if (!n || n >= cch) { if (cch) out[0] = 0; return FALSE; }
     /* Already extended-length */
@@ -168,7 +168,7 @@ static const WCHAR* coreImg[] = {
     L".tif", L".tiff",
     L".webp",                          /* often present via WebP Image Extension / Win11 */
     L".jxr", L".wdp", L".hdp",         /* JPEG XR / HD Photo — native WIC */
-    L".dds",                           /* DirectDraw Surface — native WIC */
+    L".dds", L".psd",                  /* PSD uses the embedded JPEG thumbnail */
     L".emf", L".wmf",                  /* GDI+ metafile decoders */
     nullptr
 };
@@ -250,6 +250,9 @@ Kind DetectKind(const WCHAR* path)
 static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
 {
     *out = nullptr;
+    /* The decoder returns a GDI+ Bitmap, even though the pixels are decoded by
+       WIC. Do not rely on an earlier viewer startup path to initialize GDI+. */
+    GdiplusEnsure();
 
     IWICImagingFactory* fac = nullptr;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
@@ -311,7 +314,7 @@ static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
         BYTE* pixels = (BYTE*)HeapAlloc(GetProcessHeap(), 0, bufSz);
         if (pixels && SUCCEEDED(conv->CopyPixels(nullptr, stride, bufSz, pixels))) {
             /* Gdiplus Bitmap that owns a copy of the pixels. */
-            Gdiplus::Bitmap* bmp = NewGdipBitmap((INT)dw, (INT)dh, PixelFormat32bppPARGB);
+            Gdiplus::Bitmap* bmp = CreateGdipBitmap((INT)dw, (INT)dh, PixelFormat32bppPARGB);
             if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
                 Gdiplus::BitmapData bd = {};
                 Gdiplus::Rect r(0, 0, (INT)dw, (INT)dh);
@@ -379,7 +382,7 @@ static BOOL GdipLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge
     const int dw = MaxVal(1, (int)(fw * scale));
     const int dh = MaxVal(1, (int)(fh * scale));
 
-    Gdiplus::Bitmap* scaled = NewGdipBitmap(dw, dh, PixelFormat32bppPARGB);
+    Gdiplus::Bitmap* scaled = CreateGdipBitmap(dw, dh, PixelFormat32bppPARGB);
     if (!scaled || scaled->GetLastStatus() != Gdiplus::Ok) {
         delete scaled;
         *out = full;
@@ -408,7 +411,7 @@ static BOOL PargbFromBits(int w, int h, const BYTE* bits, size_t stride, Gdiplus
     GdiplusEnsure();
     if (w < 1 || h < 1 || !bits || stride < (size_t)w * 4u ||
         (size_t)h > SIZE_MAX / stride) return FALSE;
-    Gdiplus::Bitmap* bmp = NewGdipBitmap(w, h, PixelFormat32bppPARGB);
+    Gdiplus::Bitmap* bmp = CreateGdipBitmap(w, h, PixelFormat32bppPARGB);
     if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) { delete bmp; return FALSE; }
     Gdiplus::BitmapData bd = {};
     Gdiplus::Rect r(0, 0, w, h);
@@ -536,7 +539,8 @@ static BOOL HiconToBitmapPargb(HICON hico, Gdiplus::Bitmap** out)
 }
 
 /* Multi-size .ico/.cur — GDI+/WIC often fail; extract the best icon frame. */
-static BOOL LoadIconFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+static BOOL LoadIconFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
+                         BOOL allowShellFallback)
 {
     *out = nullptr;
     GdiplusEnsure();
@@ -552,7 +556,7 @@ static BOOL LoadIconFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
         hico = (HICON)LoadImageW(nullptr, lp, IMAGE_ICON, want, want,
                                  LR_LOADFROMFILE | LR_DEFAULTSIZE);
     }
-    if (!hico) {
+    if (!hico && allowShellFallback) {
         /* Last resort: system association icon via SHGetFileInfo */
         SHFILEINFOW sfi = {};
         if (SHGetFileInfoW(path, 0, &sfi, sizeof(sfi),
@@ -579,6 +583,7 @@ static BOOL LoadIconFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
 BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
                         BOOL thumbOnly, BOOL cacheOnly, BOOL iconOnly)
 {
+    if (!out) return FALSE;
     *out = nullptr;
     if (!path || !path[0]) return FALSE;
 
@@ -627,15 +632,341 @@ BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
     return TRUE;
 }
 
-BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+static unsigned PsdBE32(const BYTE* p)
 {
+    return ((unsigned)p[0] << 24) | ((unsigned)p[1] << 16) |
+           ((unsigned)p[2] << 8) | (unsigned)p[3];
+}
+
+static BOOL PsdReadAt(HANDLE file, ULONGLONG offset, void* dst, DWORD bytes)
+{
+    LARGE_INTEGER pos; pos.QuadPart = (LONGLONG)offset;
+    if (!SetFilePointerEx(file, pos, nullptr, FILE_BEGIN)) return FALSE;
+    BYTE* p = (BYTE*)dst;
+    DWORD done = 0;
+    while (done < bytes) {
+        DWORD got = 0;
+        if (!ReadFile(file, p + done, bytes - done, &got, nullptr) || !got) return FALSE;
+        done += got;
+    }
+    return TRUE;
+}
+
+static bool ImageFileRead(void* ctx, unsigned long long off, void* dst, size_t bytes)
+{
+    HANDLE file = (HANDLE)ctx;
+    BYTE* p = (BYTE*)dst;
+    size_t done = 0;
+    while (done < bytes) {
+        if ((unsigned long long)done > 0x7FFFFFFFFFFFFFFFULL - off) return false;
+        const DWORD chunk = (DWORD)MinVal(bytes - done, (size_t)MAXDWORD);
+        if (!PsdReadAt(file, off + (unsigned long long)done, p + done, chunk)) return false;
+        done += chunk;
+    }
+    return true;
+}
+
+static Gdiplus::Bitmap* DecodeEmbeddedImage(const void* data, size_t bytes, int maxEdge)
+{
+    if (!data || bytes < 8 || bytes > MAXDWORD) return nullptr;
+    GdiplusEnsure();
+    IStream* stream = SHCreateMemStream((const BYTE*)data, (UINT)bytes);
+    if (!stream) return nullptr;
+    Gdiplus::Bitmap* source = nullptr;
+    try { source = new Gdiplus::Bitmap(stream, FALSE); }
+    catch (...) { source = nullptr; }
+    Gdiplus::Bitmap* target = nullptr;
+    if (source && source->GetLastStatus() == Gdiplus::Ok) {
+        const UINT sw = source->GetWidth(), sh = source->GetHeight();
+        if (sw && sh && sw <= 32768 && sh <= 32768) {
+            UINT dw = sw, dh = sh;
+            if (maxEdge > 0 && (sw > (UINT)maxEdge || sh > (UINT)maxEdge)) {
+                const double scale = MinVal((double)maxEdge / sw, (double)maxEdge / sh);
+                dw = MaxVal(1u, (UINT)(sw * scale));
+                dh = MaxVal(1u, (UINT)(sh * scale));
+            }
+            target = CreateGdipBitmap((INT)dw, (INT)dh, PixelFormat32bppPARGB);
+            if (target && target->GetLastStatus() == Gdiplus::Ok) {
+                Gdiplus::Graphics graphics(target);
+                graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                if (graphics.DrawImage(source, Gdiplus::Rect(0, 0, (INT)dw, (INT)dh),
+                    0, 0, (INT)sw, (INT)sh, Gdiplus::UnitPixel) != Gdiplus::Ok) {
+                    delete target;
+                    target = nullptr;
+                }
+            } else {
+                delete target;
+                target = nullptr;
+            }
+        }
+    }
+    delete source; /* stream must remain alive until the source bitmap is gone */
+    stream->Release();
+    return target;
+}
+
+/* OOXML presentation packages often carry docProps/thumbnail.jpeg. Prefer
+   that embedded slide image when Explorer's cached thumbnail is unavailable;
+   this avoids starting PowerPoint or its preview handler. */
+BOOL LoadOoxPackageThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+{
+    if (!out || !path || !*path) return FALSE;
     *out = nullptr;
+    WCHAR lp[LONG_PATH];
+    if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    HANDLE file = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    LARGE_INTEGER size = {};
+    BOOL ok = FALSE;
+    if (GetFileSizeEx(file, &size) && size.QuadPart > 0) {
+        try {
+            std::vector<OoxZipEntry> entries;
+            if (OoxZipEntries(ImageFileRead, file, (unsigned long long)size.QuadPart, entries)) {
+                static const WCHAR* names[] = {
+                    L"docProps/thumbnail.jpeg", L"docProps/thumbnail.png",
+                    L"Thumbnails/thumbnail.png", L"Thumbnails/thumbnail.jpeg", nullptr
+                };
+                for (const WCHAR** name = names; *name && !ok; ++name) {
+                    for (const OoxZipEntry& entry : entries) {
+                        if (!_wcsicmp(entry.name.c_str(), *name) && entry.size >= 8 && entry.size <= (16u << 20)) {
+                            std::string bytes;
+                            if (OoxZipMember(ImageFileRead, file, (unsigned long long)size.QuadPart,
+                                             entry.name, bytes) && bytes.size() == entry.size) {
+                                *out = DecodeEmbeddedImage(bytes.data(), bytes.size(), maxEdge);
+                                ok = *out != nullptr;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        } catch (...) { ok = FALSE; }
+    }
+    CloseHandle(file);
+    return ok;
+}
+
+/* PSD stores a JPEG preview as an Image Resource block (1033/1036). This is
+   far cheaper than decoding Photoshop's layered composite and works even
+   when Windows has no PSD codec. A normal GDI+ bitmap is returned, so the
+   existing image viewer, zoom and film strip need no PSD-specific code. */
+static BOOL MetafileToBitmap(HENHMETAFILE emf, double aspect, Gdiplus::Bitmap** out, int maxEdge)
+{
+    if (!emf) return FALSE;
+    if (!(aspect > 0.1 && aspect < 10.0)) aspect = 4.0 / 3.0;
+    const int w = aspect >= 1.0 ? maxEdge : MaxVal(1, (int)(maxEdge * aspect));
+    const int h = aspect >= 1.0 ? MaxVal(1, (int)(maxEdge / aspect)) : maxEdge;
+    GdiplusEnsure();
+    Gdiplus::Bitmap* bmp = CreateGdipBitmap(w, h, PixelFormat32bppPARGB);
+    BOOL ok = FALSE;
+    if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
+        Gdiplus::Metafile mf(emf, FALSE);
+        Gdiplus::Graphics g(bmp);
+        g.Clear(Gdiplus::Color(255, 255, 255, 255));
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+        ok = mf.GetLastStatus() == Gdiplus::Ok && g.DrawImage(&mf, 0, 0, w, h) == Gdiplus::Ok;
+    }
+    if (ok) *out = bmp; else delete bmp;
+    return ok;
+}
+
+BOOL LoadCfbThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+{
+    if (!out) return FALSE;
+    *out = nullptr;
+    WCHAR lp[LONG_PATH];
+    if (!path || !ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    std::vector<unsigned char> d;
+    unsigned format = 0;
+    LARGE_INTEGER sz = {};
+    FileReadCache cache = {};
+    BOOL ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 0 &&
+              FileReadCacheInit(&cache, h, (ULONGLONG)sz.QuadPart) &&
+              CfbThumbnail(FileReadAtCached, &cache, (ULONGLONG)sz.QuadPart, d, format);
+    FileReadCacheDestroy(&cache);
+    CloseHandle(h);
+    if (!ok) return FALSE;
+
+    ok = FALSE;
+    if (format == CF_METAFILEPICT && d.size() > 8 + sizeof(METAHEADER)) {
+        short ext[3]; /* 16-bit METAFILEPICT: mm, xExt, yExt, hMF */
+        memcpy(ext, d.data(), sizeof(ext));
+        METAFILEPICT mp = { MM_ANISOTROPIC, ext[1], ext[2], nullptr };
+        HENHMETAFILE emf = SetWinMetaFileBits((UINT)(d.size() - 8), d.data() + 8, nullptr, &mp);
+        ok = MetafileToBitmap(emf, ext[2] ? (double)ext[1] / ext[2] : 0.0, out, maxEdge);
+        if (emf) DeleteEnhMetaFile(emf);
+    } else if (format == CF_ENHMETAFILE && d.size() > sizeof(ENHMETAHEADER)) {
+        HENHMETAFILE emf = SetEnhMetaFileBits((UINT)d.size(), d.data());
+        ENHMETAHEADER eh = {};
+        if (emf && GetEnhMetaFileHeader(emf, sizeof(eh), &eh)) {
+            const LONG fh = eh.rclFrame.bottom - eh.rclFrame.top;
+            ok = MetafileToBitmap(emf, fh ? (double)(eh.rclFrame.right - eh.rclFrame.left) / fh : 0.0,
+                                  out, maxEdge);
+        }
+        if (emf) DeleteEnhMetaFile(emf);
+    } else if (format == CF_DIB && d.size() > sizeof(BITMAPINFOHEADER) && d.size() < (8u << 20)) {
+        BITMAPINFOHEADER ih;
+        memcpy(&ih, d.data(), sizeof(ih));
+        if (ih.biSize >= sizeof(ih) && ih.biSize < d.size()) {
+            const DWORD colors = ih.biClrUsed ? ih.biClrUsed
+                               : ih.biBitCount <= 8 ? 1u << ih.biBitCount : 0;
+            const ULONGLONG bits = (ULONGLONG)ih.biSize + (ULONGLONG)colors * 4 +
+                (ih.biCompression == BI_BITFIELDS && ih.biSize == sizeof(ih) ? 12 : 0);
+            if (colors <= 256 && bits < d.size()) { /* wrap as a .bmp */
+                BITMAPFILEHEADER fh = {};
+                fh.bfType = 0x4D42;
+                fh.bfSize = (DWORD)(sizeof(fh) + d.size());
+                fh.bfOffBits = (DWORD)(sizeof(fh) + bits);
+                d.insert(d.begin(), (const unsigned char*)&fh, (const unsigned char*)&fh + sizeof(fh));
+                *out = DecodeEmbeddedImage(d.data(), d.size(), maxEdge);
+                ok = *out != nullptr;
+            }
+        }
+    }
+    return ok;
+}
+
+static BOOL LoadPsdThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+{
+    if (!out || !path || !*path) return FALSE;
+    *out = nullptr;
+    WCHAR lp[LONG_PATH];
+    if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    HANDLE file = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return FALSE;
+    LARGE_INTEGER fileSize = {};
+    BOOL ok = FALSE;
+    do {
+        if (!GetFileSizeEx(file, &fileSize) || fileSize.QuadPart < 42) break;
+        BYTE head[30] = {};
+        if (!PsdReadAt(file, 0, head, sizeof(head)) || memcmp(head, "8BPS", 4) ||
+            head[4] != 0 || head[5] != 1) break; /* PSD v1; PSB uses different lengths */
+        const ULONGLONG colorLen = PsdBE32(head + 26);
+        ULONGLONG pos = 30ull + colorLen;
+        if (pos > (ULONGLONG)fileSize.QuadPart - 4) break;
+        BYTE lenBuf[4] = {};
+        if (!PsdReadAt(file, pos, lenBuf, 4)) break;
+        const ULONGLONG resourcesLen = PsdBE32(lenBuf);
+        pos += 4;
+        if (resourcesLen > (ULONGLONG)fileSize.QuadPart - pos) break;
+        const ULONGLONG end = pos + resourcesLen;
+        for (unsigned blocks = 0; pos + 12 <= end && blocks < 65536; ++blocks) {
+            BYTE bh[7] = {};
+            if (!PsdReadAt(file, pos, bh, sizeof(bh))) break;
+            if (memcmp(bh, "8BIM", 4) && memcmp(bh, "MeSa", 4)) break;
+            const unsigned id = ((unsigned)bh[4] << 8) | bh[5];
+            const unsigned nameLen = bh[6];
+            const ULONGLONG namePadded = (1ull + nameLen + 1ull) & ~1ull;
+            const ULONGLONG sizePos = pos + 6ull + namePadded;
+            if (sizePos + 4 > end) break;
+            BYTE sizeBuf[4] = {};
+            if (!PsdReadAt(file, sizePos, sizeBuf, 4)) break;
+            const ULONGLONG dataLen = PsdBE32(sizeBuf);
+            const ULONGLONG dataPos = sizePos + 4;
+            if (dataLen > end - dataPos) break;
+            if ((id == 1033 || id == 1036) && dataLen >= 28) {
+                BYTE th[28] = {};
+                if (PsdReadAt(file, dataPos, th, sizeof(th))) {
+                    const unsigned format = PsdBE32(th);
+                    const unsigned width = PsdBE32(th + 4);
+                    const unsigned height = PsdBE32(th + 8);
+                    const unsigned rowBytes = PsdBE32(th + 12);
+                    const unsigned totalSize = PsdBE32(th + 16);
+                    const unsigned compressed = PsdBE32(th + 20);
+                    const unsigned bitsPerPixel = ((unsigned)th[24] << 8) | th[25];
+                    const unsigned planes = ((unsigned)th[26] << 8) | th[27];
+                    if (width && height && width <= 32768 && height <= 32768 &&
+                        (unsigned long long)width * height <= 16000000ull) {
+                        if (format == 1 && compressed >= 4 && compressed <= (32u << 20) &&
+                            compressed <= dataLen - 28) {
+                            std::vector<BYTE> jpeg;
+                            try { jpeg.resize(compressed); }
+                            catch (...) { break; }
+                            if (!PsdReadAt(file, dataPos + 28, jpeg.data(), compressed)) break;
+                            *out = DecodeEmbeddedImage(jpeg.data(), jpeg.size(), maxEdge);
+                            ok = *out != nullptr;
+                            if (ok) break;
+                        } else if (format == 0 && bitsPerPixel == 24 && planes == 1 &&
+                                   (unsigned long long)width * height <= 4000000ull &&
+                                   rowBytes >= (unsigned long long)width * 3ull &&
+                                   (unsigned long long)rowBytes * height <= totalSize &&
+                                   totalSize <= dataLen - 28 && totalSize <= (12u << 20)) {
+                            /* Photoshop's alternate thumbnail resource stores
+                               uncompressed top-down RGB. Convert it once to the
+                               same opaque PARGB surface as JPEG thumbnails. */
+                            const size_t srcBytes = (size_t)rowBytes * height;
+                            const size_t dstStride = (size_t)width * 4u;
+                            if (height <= SIZE_MAX / dstStride && srcBytes <= 12u << 20) {
+                                std::vector<BYTE> rgb, bgra;
+                                try { rgb.resize(srcBytes); bgra.resize(dstStride * height); }
+                                catch (...) { break; }
+                                if (!PsdReadAt(file, dataPos + 28, rgb.data(), (DWORD)srcBytes)) break;
+                                for (unsigned y = 0; y < height; ++y) {
+                                    const BYTE* src = rgb.data() + (size_t)y * rowBytes;
+                                    BYTE* dst = bgra.data() + (size_t)y * dstStride;
+                                    for (unsigned x = 0; x < width; ++x) {
+                                        dst[(size_t)x * 4] = src[(size_t)x * 3 + 2];
+                                        dst[(size_t)x * 4 + 1] = src[(size_t)x * 3 + 1];
+                                        dst[(size_t)x * 4 + 2] = src[(size_t)x * 3];
+                                        dst[(size_t)x * 4 + 3] = 0xFF;
+                                    }
+                                }
+                                Gdiplus::Bitmap* raw = nullptr;
+                                if (PargbFromBits((int)width, (int)height, bgra.data(), dstStride, &raw)) {
+                                    const UINT edge = maxEdge > 0 ? (UINT)maxEdge : 0u;
+                                    const UINT largest = std::max(width, height);
+                                    if (edge && largest > edge) {
+                                        const double scale = (double)edge / largest;
+                                        const UINT dw = std::max(1u, (UINT)(width * scale));
+                                        const UINT dh = std::max(1u, (UINT)(height * scale));
+                                        Gdiplus::Bitmap* scaled = CreateGdipBitmap((INT)dw, (INT)dh, PixelFormat32bppPARGB);
+                                        if (scaled && scaled->GetLastStatus() == Gdiplus::Ok) {
+                                            Gdiplus::Graphics graphics(scaled);
+                                            graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                                            if (graphics.DrawImage(raw, Gdiplus::Rect(0, 0, (INT)dw, (INT)dh),
+                                                0, 0, (INT)width, (INT)height, Gdiplus::UnitPixel) == Gdiplus::Ok) {
+                                                delete raw; raw = scaled;
+                                            } else { delete scaled; }
+                                        } else delete scaled;
+                                    }
+                                    if (raw && raw->GetLastStatus() == Gdiplus::Ok) { *out = raw; ok = TRUE; }
+                                    else delete raw;
+                                }
+                            }
+                            if (ok) break;
+                        }
+                    }
+                }
+            }
+            pos = dataPos + dataLen + (dataLen & 1ull);
+        }
+    } while (false);
+    CloseHandle(file);
+    return ok;
+}
+
+static BOOL LoadImageFileInternal(const WCHAR* path, Gdiplus::Bitmap** out,
+                                 int maxEdge, BOOL allowShellFallback)
+{
+    if (!out) return FALSE;
+    *out = nullptr;
+    if (!path || !path[0]) return FALSE;
     const WCHAR* e = PathFindExtensionW(path);
+
+    /* Photoshop: use its embedded JPEG preview before asking optional codecs
+       or Shell. This path reads only the Image Resources section, not layers. */
+    if (e && !_wcsicmp(e, L".psd") && LoadPsdThumbnail(path, out, maxEdge)) return TRUE;
 
     /* ICO/CUR: dedicated extractor — WIC/GDI+ are unreliable here */
     if (e && (!_wcsicmp(e, L".ico") || !_wcsicmp(e, L".cur"))) {
-        if (LoadIconFile(path, out, maxEdge)) return TRUE;
-        if (LoadShellThumbnail(path, out, maxEdge > 0 ? maxEdge : 256)) return TRUE;
+        if (LoadIconFile(path, out, maxEdge, allowShellFallback)) return TRUE;
+        if (allowShellFallback && LoadShellThumbnail(path, out, maxEdge > 0 ? maxEdge : 256))
+            return TRUE;
         return FALSE;
     }
 
@@ -653,7 +984,10 @@ BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
         }
         if (full && full->GetLastStatus() == Gdiplus::Ok) {
             const UINT fw = full->GetWidth(), fh = full->GetHeight();
-            if (fw > 0 && fh > 0 && (ULONGLONG)fw * (ULONGLONG)fh <= 8000000ull) { *out = full; return TRUE; }
+            if (fw > 0 && fh > 0 && (ULONGLONG)fw * (ULONGLONG)fh <= 8000000ull) {
+                *out = full;
+                return TRUE;
+            }
             delete full;
         } else {
             delete full;
@@ -661,18 +995,29 @@ BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
     }
 
     /* WIC: HEIC/AVIF/RAW/WebP/JXR/DDS + standard formats when codec present */
-    if (WicLoadScaled(path, out, maxEdge))
-        return TRUE;
+    if (WicLoadScaled(path, out, maxEdge)) return TRUE;
     /* GDI+: JPEG/PNG/GIF/TIFF/BMP/EMF/WMF */
-    if (GdipLoadScaled(path, out, maxEdge))
-        return TRUE;
-    /* Shell thumbnail as last image path */
-    return LoadShellThumbnail(path, out, maxEdge > 0 ? maxEdge : 1280);
+    if (GdipLoadScaled(path, out, maxEdge)) return TRUE;
+    /* Shell thumbnail is optional: PGO and deterministic local decode skip it. */
+    return allowShellFallback
+        ? LoadShellThumbnail(path, out, maxEdge > 0 ? maxEdge : 1280)
+        : FALSE;
+}
+
+BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+{
+    return LoadImageFileInternal(path, out, maxEdge, TRUE);
+}
+
+BOOL LoadImageFileNoShell(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+{
+    return LoadImageFileInternal(path, out, maxEdge, FALSE);
 }
 
 /* Archives rendered as an Explorer-like list (folder card with columns) */
 BOOL IsZipListPath(const WCHAR* path)
 {
+    if (!path || !path[0]) return FALSE;
     static const WCHAR* exts[] = {
         L".zip", L".jar", L".apk", L".vsix", L".nupkg", L".whl", L".xpi", L".oxt",
         L".cbz", L".kmz", L".war", L".ear", L".appx", L".msix", L".appxbundle", L".msixbundle",
@@ -688,10 +1033,11 @@ BOOL IsZipListPath(const WCHAR* path)
 /* Grid-rendered kinds: no word wrap, Shift+wheel scrolls sideways. */
 BOOL IsSheetPath(const WCHAR* path)
 {
+    if (!path || !path[0]) return FALSE;
     static const WCHAR* exts[] = {
         L".xlsx", L".xlsm", L".xltx", L".xltm", L".xlam",
         L".xls", L".xlt", L".ods", L".ots", L".fods", L".csv", L".tsv", L".tab", L".psv", L".dsv",
-        L".dbf", L".accdb", L".ndjson", L".jsonl", nullptr
+        L".dbf", L".accdb", L".mdb", L".ndjson", L".jsonl", L".json", nullptr
     };
     const size_t pathLen = wcslen(path);
     if ((pathLen >= 7 && !_wcsicmp(path + pathLen - 7, L".dbf.gz")) ||
@@ -705,6 +1051,7 @@ BOOL IsSheetPath(const WCHAR* path)
 /* Extension -> structured reader kind (OOXML / ODF / ZIP / legacy Office). */
 int DocKindForPath(const WCHAR* path)
 {
+    if (!path || !path[0]) return DOC_NONE;
     static const struct { const WCHAR* ext; int k; } t[] = {
         { L".docx", DOC_DOCX }, { L".docm", DOC_DOCX }, { L".dotx", DOC_DOCX }, { L".dotm", DOC_DOCX },
         { L".odt", DOC_ODT }, { L".ott", DOC_ODT }, { L".fodt", DOC_ODT }, { L".odm", DOC_ODT }, { L".oth", DOC_ODT },
@@ -718,6 +1065,7 @@ int DocKindForPath(const WCHAR* path)
 
 OoxKind OoxKindForPath(const WCHAR* path)
 {
+    if (!path || !path[0]) return OOX_NONE;
     /* Compound extensions must be tested before PathFindExtension. */
     const size_t pathLen = wcslen(path);
     if ((pathLen >= 7 && !_wcsicmp(path + pathLen - 7, L".dbf.gz")) ||
@@ -744,17 +1092,33 @@ OoxKind OoxKindForPath(const WCHAR* path)
         { L".epub", OOX_EPUB },
         { L".ppt", OOX_PPT }, { L".pps", OOX_PPT }, { L".pot", OOX_PPT },
         { L".xls", OOX_XLS }, { L".xlt", OOX_XLS },
-            { L".msg", OOX_MSG },
+        { L".doc", OOX_DOC },
+        { L".msg", OOX_MSG },
         { L".csv", OOX_CSV }, { L".tsv", OOX_CSV }, { L".tab", OOX_CSV }, { L".psv", OOX_CSV }, { L".dsv", OOX_CSV },
         { L".rtf", OOX_RTF },
         { L".eml", OOX_EML }, { L".mht", OOX_EML }, { L".mhtml", OOX_EML },
         { L".tar", OOX_TAR },
-        { L".dbf", OOX_DBF }, { L".accdb", OOX_ACCDB },
+        { L".dbf", OOX_DBF }, { L".accdb", OOX_ACCDB }, { L".mdb", OOX_ACCDB },
     };
     const WCHAR* e = PathFindExtensionW(path);
     for (const auto& x : t)
         if (!_wcsicmp(e, x.ext)) return x.k;
     return OOX_NONE;
+}
+
+/* ZIP/CFB containers make repeated non-sequential reads. Raw formats and
+   compressed streams are consumed in order and should not allocate the 256 KiB
+   random-read cache. */
+static BOOL OoxKindNeedsRandomAccess(OoxKind kind)
+{
+    switch (kind) {
+    case OOX_WORD: case OOX_SHEET: case OOX_SLIDES:
+    case OOX_ODF_TEXT: case OOX_ODF_SHEET: case OOX_ODF_SLIDES:
+    case OOX_EPUB: case OOX_PPT: case OOX_XLS: case OOX_MSG: case OOX_DOC:
+        return TRUE;
+    default:
+        return FALSE;
+    }
 }
 
 static bool ReadAt(void* ctx, unsigned long long off, void* dst, size_t n)
@@ -852,18 +1216,19 @@ static BOOL LoadStructured(const WCHAR* path, HANDLE h, unsigned long long size,
     const size_t cap = (size_t)(g_settings.MaxTextBytes > 0 ? g_settings.MaxTextBytes : (4 << 20));
     const OoxKind k = OoxKindForPath(path);
     FileReadCache cache = {};
-    const BOOL cached = FileReadCacheInit(&cache, h, size);
+    const BOOL cached = OoxKindNeedsRandomAccess(k) && FileReadCacheInit(&cache, h, size);
     void* readCtx = cached ? (void*)&cache : (void*)h;
     auto readFn = cached ? FileReadAtCached : ReadAt;
     std::wstring s;
-    const bool ok = k == OOX_PPT || k == OOX_MSG
+    int pages = -1, slides = -1;
+    const bool ok = k == OOX_PPT || k == OOX_MSG || k == OOX_DOC
         ? CfbToText(readFn, readCtx, size, k, cap, s)
-        : OoxmlToText(readFn, readCtx, size, k, cap, s);
+        : OoxmlToText(readFn, readCtx, size, k, cap, s,
+                      fmtInfo && fmtCch ? &pages : nullptr,
+                      fmtInfo && fmtCch ? &slides : nullptr);
     if (!ok) { if (cached) FileReadCacheDestroy(&cache); return FALSE; }
     if (fmtInfo && fmtCch) { /* format-specific tooltip line: Pages / Slides */
         fmtInfo[0] = 0;
-        int pages = -1, slides = -1;
-        OoxDocProps(readFn, readCtx, size, k, &pages, &slides);
         if (pages > 0) swprintf_s(fmtInfo, fmtCch, L"%s: %d", Tr(L"Pages"), pages);
         else if (slides > 0) swprintf_s(fmtInfo, fmtCch, L"%s: %d", Tr(L"Slides"), slides);
     }
@@ -928,8 +1293,8 @@ static BOOL DecodeTextBytes(char* buf, DWORD rd, LONGLONG total, WCHAR** out, si
     return *out != nullptr;
 }
 
-/* ACCDB has no built-in Win32 reader. Use the optional Microsoft Access
-   ODBC driver when installed; the app itself still ships no extra DLLs. */
+/* Access databases use the installed Microsoft Access ODBC driver. No ACE DLL
+   is bundled: ODBC resolves the driver matching this process architecture. */
 static std::vector<SQLWCHAR> OdbcSqlText(const std::wstring& value)
 {
     std::vector<SQLWCHAR> result;
@@ -945,6 +1310,93 @@ static std::wstring OdbcWideText(const SQLWCHAR* value)
     return result;
 }
 
+static BOOL OdbcConnectAccess(SQLHENV env, const WCHAR* path, SQLHDBC* connected)
+{
+    if (!env || !path || !connected) return FALSE;
+    *connected = SQL_NULL_HDBC;
+    std::vector<std::wstring> drivers;
+    SQLWCHAR desc[512] = {}, attrs[2048] = {};
+    SQLSMALLINT descLen = 0, attrsLen = 0;
+    SQLRETURN dr = SQLDriversW(env, SQL_FETCH_FIRST, desc, (SQLSMALLINT)_countof(desc),
+                               &descLen, attrs, (SQLSMALLINT)_countof(attrs), &attrsLen);
+    while (SQL_SUCCEEDED(dr)) {
+        desc[_countof(desc) - 1] = 0;
+        std::wstring name = OdbcWideText(desc);
+        if (name.find(L"Microsoft Access Driver") != std::wstring::npos)
+            drivers.push_back(std::move(name));
+        dr = SQLDriversW(env, SQL_FETCH_NEXT, desc, (SQLSMALLINT)_countof(desc),
+                         &descLen, attrs, (SQLSMALLINT)_countof(attrs), &attrsLen);
+    }
+    /* Driver enumeration may be unavailable on older Driver Managers. */
+    const WCHAR* known[] = {
+        L"Microsoft Access Driver (*.mdb, *.accdb)",
+        L"Microsoft Access Driver (*.mdb)", nullptr
+    };
+    for (int i = 0; known[i]; ++i) {
+        bool seen = false;
+        for (const auto& d : drivers) if (!_wcsicmp(d.c_str(), known[i])) { seen = true; break; }
+        if (!seen) drivers.emplace_back(known[i]);
+    }
+
+    /* ODBC connection-string values use braces; a literal closing brace is doubled. */
+    std::wstring dbq;
+    dbq.reserve(wcslen(path) + 32);
+    for (const WCHAR* p = path; *p; ++p) { dbq += *p; if (*p == L'}') dbq += L'}'; }
+    for (const std::wstring& driver : drivers) {
+        /* Build the potentially-allocating connection string before acquiring
+           an ODBC handle, so std::bad_alloc cannot leak a live DBC. */
+        const std::wstring cs = L"DRIVER={" + driver + L"};DBQ={" + dbq + L"};READONLY=1;";
+        std::vector<SQLWCHAR> sqlCs = OdbcSqlText(cs);
+        SQLHDBC dbc = SQL_NULL_HDBC;
+        if (!SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc))) continue;
+        SQLSetConnectAttr(dbc, SQL_ATTR_LOGIN_TIMEOUT, (SQLPOINTER)(INT_PTR)5, 0);
+        SQLSetConnectAttr(dbc, SQL_ATTR_CONNECTION_TIMEOUT, (SQLPOINTER)(INT_PTR)8, 0);
+        SQLSetConnectAttr(dbc, SQL_ATTR_ACCESS_MODE, (SQLPOINTER)(INT_PTR)SQL_MODE_READ_ONLY, 0);
+        SQLWCHAR outConn[1024] = {};
+        SQLSMALLINT outLen = 0;
+        const SQLRETURN rc = SQLDriverConnectW(dbc, nullptr, sqlCs.data(), SQL_NTS,
+            outConn, (SQLSMALLINT)_countof(outConn), &outLen, SQL_DRIVER_NOPROMPT);
+        if (SQL_SUCCEEDED(rc)) { *connected = dbc; return TRUE; }
+        SQLDisconnect(dbc);
+        SQLFreeHandle(SQL_HANDLE_DBC, dbc);
+    }
+    return FALSE;
+}
+
+/* SQLGetData may return a long value in multiple SQL_SUCCESS_WITH_INFO chunks.
+   Bound each cell and the whole sheet while still draining the column so the
+   next column can be fetched safely. */
+static BOOL OdbcGetWide(SQLHSTMT stmt, SQLUSMALLINT column,
+                        std::wstring& value, size_t& budget, BOOL& clipped)
+{
+    value.clear();
+    constexpr size_t CHUNK_CHARS = 1024;
+    constexpr size_t CELL_LIMIT = 8192;
+    SQLWCHAR chunk[CHUNK_CHARS] = {};
+    for (unsigned part = 0; part < 128; ++part) {
+        ZeroMemory(chunk, sizeof(chunk));
+        SQLLEN indicator = 0;
+        const SQLRETURN rc = SQLGetData(stmt, column, SQL_C_WCHAR,
+            chunk, (SQLLEN)sizeof(chunk), &indicator);
+        if (indicator == SQL_NULL_DATA) { value.clear(); return TRUE; }
+        if (rc == SQL_NO_DATA) return TRUE;
+        if (!SQL_SUCCEEDED(rc)) return FALSE;
+        size_t count = 0;
+        while (count < CHUNK_CHARS && chunk[count]) ++count;
+        const size_t roomCell = CELL_LIMIT > value.size() ? CELL_LIMIT - value.size() : 0;
+        const size_t take = std::min(count, std::min(roomCell, budget));
+        if (take) value.append((const WCHAR*)chunk, take);
+        budget -= take;
+        if (take < count) clipped = TRUE;
+        if (rc != SQL_SUCCESS_WITH_INFO) return TRUE;
+        if (!count) return TRUE;
+        if (!budget || value.size() >= CELL_LIMIT) clipped = TRUE;
+        /* Continue draining a truncated cell while budget remains available. */
+        if (part == 127) clipped = TRUE;
+    }
+    return TRUE;
+}
+
 static BOOL LoadAccdbOdbc(const WCHAR* path, OoxSheet* out)
 {
     if (!path || !out) return FALSE;
@@ -952,26 +1404,13 @@ static BOOL LoadAccdbOdbc(const WCHAR* path, OoxSheet* out)
     SQLHDBC dbc = SQL_NULL_HDBC;
     SQLHSTMT stmt = SQL_NULL_HSTMT;
     BOOL ok = FALSE;
+    try {
     do {
         if (!SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_ENV, SQL_NULL_HANDLE, &env))) break;
         if (!SQL_SUCCEEDED(SQLSetEnvAttr(env, SQL_ATTR_ODBC_VERSION, (SQLPOINTER)(INT_PTR)SQL_OV_ODBC3, 0))) break;
-        if (!SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_DBC, env, &dbc))) break;
-        SQLSetConnectAttr(dbc, SQL_LOGIN_TIMEOUT, (SQLPOINTER)(INT_PTR)3, 0);
-        SQLSetConnectAttr(dbc, SQL_ATTR_ACCESS_MODE, (SQLPOINTER)(INT_PTR)SQL_MODE_READ_ONLY, 0);
-
-        /* Braced DBQ value preserves spaces, semicolons and closing braces. */
-        std::wstring dbq;
-        dbq.reserve(wcslen(path) + 32);
-        for (const WCHAR* p = path; *p; ++p) { dbq += *p; if (*p == L'}') dbq += L'}'; }
-        std::wstring cs = L"DRIVER={Microsoft Access Driver (*.mdb, *.accdb)};DBQ={" + dbq + L"};READONLY=1;";
-        std::vector<SQLWCHAR> sqlCs = OdbcSqlText(cs);
-        SQLWCHAR outConn[1024] = {};
-        SQLSMALLINT outLen = 0;
-        if (!SQL_SUCCEEDED(SQLDriverConnectW(dbc, nullptr, sqlCs.data(), SQL_NTS,
-                                             outConn, (SQLSMALLINT)_countof(outConn), &outLen,
-                                             SQL_DRIVER_NOPROMPT))) break;
+        if (!OdbcConnectAccess(env, path, &dbc) || dbc == SQL_NULL_HDBC) break;
         if (!SQL_SUCCEEDED(SQLAllocHandle(SQL_HANDLE_STMT, dbc, &stmt))) break;
-        SQLSetStmtAttr(stmt, SQL_ATTR_QUERY_TIMEOUT, (SQLPOINTER)(INT_PTR)8, 0);
+        SQLSetStmtAttr(stmt, SQL_ATTR_QUERY_TIMEOUT, (SQLPOINTER)(INT_PTR)12, 0);
 
         SQLWCHAR tableType[] = { 'T', 'A', 'B', 'L', 'E', 0 };
         if (!SQL_SUCCEEDED(SQLTablesW(stmt, nullptr, 0, nullptr, 0, nullptr, 0,
@@ -979,22 +1418,26 @@ static BOOL LoadAccdbOdbc(const WCHAR* path, OoxSheet* out)
         std::vector<std::wstring> tables;
         for (;;) {
             const SQLRETURN tableFetch = SQLFetch(stmt);
+            if (tableFetch == SQL_NO_DATA) break;
             if (!SQL_SUCCEEDED(tableFetch)) break;
-            SQLWCHAR name[256] = {};
+            SQLWCHAR name[512] = {};
             SQLLEN ind = 0;
-            SQLRETURN rc = SQLGetData(stmt, 3, SQL_C_WCHAR, name, sizeof(name), &ind);
+            const SQLRETURN rc = SQLGetData(stmt, 3, SQL_C_WCHAR, name, (SQLLEN)sizeof(name), &ind);
             name[_countof(name) - 1] = 0;
             if (!SQL_SUCCEEDED(rc) || ind == SQL_NULL_DATA || !name[0]) continue;
-            std::wstring t = OdbcWideText(name);
-            if (t.empty() || t[0] == L'~' || !_wcsnicmp(t.c_str(), L"MSys", 4)) continue;
-            if (tables.size() < 24) tables.push_back(std::move(t));
+            std::wstring table = OdbcWideText(name);
+            if (table.empty() || table[0] == L'~' || !_wcsnicmp(table.c_str(), L"MSys", 4)) continue;
+            bool duplicate = false;
+            for (const auto& old : tables) if (!_wcsicmp(old.c_str(), table.c_str())) { duplicate = true; break; }
+            if (!duplicate && tables.size() < 24) tables.push_back(std::move(table));
         }
         SQLCloseCursor(stmt);
         if (tables.empty()) break;
 
         size_t used = 0;
+        size_t charBudget = 16u << 20; /* hard bound across every table */
         for (const std::wstring& table : tables) {
-            if (used >= 16) break;
+            if (used >= 16 || !charBudget) break;
             std::wstring query = L"SELECT * FROM [";
             for (WCHAR c : table) { query += c; if (c == L']') query += L']'; }
             query += L"]";
@@ -1011,44 +1454,46 @@ static BOOL LoadAccdbOdbc(const WCHAR* path, OoxSheet* out)
             const SQLSMALLINT showCols = (SQLSMALLINT)std::min<int>(cols, 60);
             OoxGrid grid;
             OoxGrid::value_type header;
+            BOOL tableClipped = cols > showCols;
             for (SQLSMALLINT c = 1; c <= showCols; ++c) {
                 SQLWCHAR colName[256] = {};
                 SQLSMALLINT nameLen = 0, dataType = 0, scale = 0, nullable = 0;
                 SQLULEN colSize = 0;
-                if (SQL_SUCCEEDED(SQLDescribeColW(stmt, (SQLUSMALLINT)c, colName, (SQLSMALLINT)_countof(colName),
-                                                  &nameLen, &dataType, &colSize, &scale, &nullable))) {
+                if (SQL_SUCCEEDED(SQLDescribeColW(stmt, (SQLUSMALLINT)c, colName,
+                    (SQLSMALLINT)_countof(colName), &nameLen, &dataType, &colSize, &scale, &nullable))) {
                     colName[_countof(colName) - 1] = 0;
                     header.push_back(OdbcWideText(colName));
-                }
-                else header.emplace_back(L"Column");
+                } else header.emplace_back(L"Column");
             }
             grid.push_back(std::move(header));
             for (int r = 0; r < 2000; ++r) {
-                SQLRETURN fr = SQLFetch(stmt);
+                const SQLRETURN fr = SQLFetch(stmt);
                 if (fr == SQL_NO_DATA) break;
-                if (!SQL_SUCCEEDED(fr)) break;
+                if (!SQL_SUCCEEDED(fr)) { tableClipped = TRUE; break; }
                 OoxGrid::value_type row;
                 row.reserve(showCols);
                 for (SQLSMALLINT c = 1; c <= showCols; ++c) {
-                    SQLWCHAR value[2048] = {};
-                    SQLLEN ind = 0;
-                    SQLRETURN vr = SQLGetData(stmt, (SQLUSMALLINT)c, SQL_C_WCHAR, value, sizeof(value), &ind);
-                    value[_countof(value) - 1] = 0;
-                    if (ind == SQL_NULL_DATA) row.emplace_back();
-                    else if (!SQL_SUCCEEDED(vr) && !value[0]) row.emplace_back(L"(unsupported / binary)");
-                    else row.push_back(OdbcWideText(value));
+                    std::wstring value;
+                    if (!OdbcGetWide(stmt, (SQLUSMALLINT)c, value, charBudget, tableClipped))
+                        value = L"(unsupported / binary)";
+                    row.push_back(std::move(value));
                 }
                 grid.push_back(std::move(row));
+                if (!charBudget) { tableClipped = TRUE; break; }
             }
+            if (grid.size() == 2001) tableClipped = TRUE;
             SQLCloseCursor(stmt);
-            if (!grid.empty()) {
-                OoxSheetAdd(*out, table, grid, grid.size() >= 2001);
+            if (grid.size() > 1) {
+                OoxSheetAdd(*out, table, grid, tableClipped);
                 ++used;
             }
         }
         out->firstRowNames = true;
         ok = used != 0;
     } while (false);
+    } catch (...) {
+        ok = FALSE; /* vector/string allocation failures still release every ODBC handle */
+    }
 
     if (stmt != SQL_NULL_HSTMT) SQLFreeHandle(SQL_HANDLE_STMT, stmt);
     if (dbc != SQL_NULL_HDBC) {
@@ -1258,10 +1703,13 @@ BOOL LoadSheetFile(const WCHAR* path, OoxSheet* s)
     if (k == OOX_ACCDB) return LoadAccdbOdbc(path, s);
     WCHAR lp[LONG_PATH];
     if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    const bool jsonCandidate = k == OOX_NONE && !_wcsicmp(PathFindExtensionW(path), L".json");
+    const DWORD scanHint = (k == OOX_DBF_GZ || k == OOX_DBF ||
+                            k == OOX_CSV || k == OOX_NDJSON || jsonCandidate)
+        ? FILE_FLAG_SEQUENTIAL_SCAN : FILE_FLAG_RANDOM_ACCESS;
     HANDLE h = CreateFileW(lp, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | scanHint, nullptr);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
     LARGE_INTEGER sz = {};
     if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0) { CloseHandle(h); return FALSE; }
@@ -1278,7 +1726,8 @@ BOOL LoadSheetFile(const WCHAR* path, OoxSheet* s)
         ok = OoxGzipDbfToGrid(readFn, readCtx, (unsigned long long)sz.QuadPart, *s) ? TRUE : FALSE;
     } else if (k == OOX_DBF) {
         ok = OoxDbfToGrid(readFn, readCtx, (unsigned long long)sz.QuadPart, *s) ? TRUE : FALSE;
-    } else if (k == OOX_CSV || k == OOX_NDJSON) {
+    } else if (k == OOX_CSV || k == OOX_NDJSON ||
+               (k == OOX_NONE && !_wcsicmp(PathFindExtensionW(path), L".json"))) {
         const int configured = g_settings.MaxTextBytes;
         const size_t cap = (size_t)(configured > 0 ? configured : (4 << 20));
         const size_t n = (size_t)MinVal((ULONGLONG)sz.QuadPart, (ULONGLONG)cap);
@@ -1289,8 +1738,9 @@ BOOL LoadSheetFile(const WCHAR* path, OoxSheet* s)
                 WCHAR* txt = nullptr;
                 size_t chars = 0;
                 if (DecodeTextBytes(buf, (DWORD)n, sz.QuadPart, &txt, &chars)) {
-                    ok = k == OOX_CSV ? (OoxCsvToGrid(txt, chars, *s) ? TRUE : FALSE)
-                                      : (OoxNdjsonToGrid(txt, chars, *s) ? TRUE : FALSE);
+                    if (k == OOX_CSV) ok = OoxCsvToGrid(txt, chars, *s) ? TRUE : FALSE;
+                    else if (k == OOX_NDJSON) ok = OoxNdjsonToGrid(txt, chars, *s) ? TRUE : FALSE;
+                    else ok = OoxJsonLinesToGrid(txt, chars, *s) ? TRUE : FALSE;
                     if (ok && (ULONGLONG)n < (ULONGLONG)sz.QuadPart && !s->trunc.empty())
                         s->trunc[0] = 1;
                     HeapFree(GetProcessHeap(), 0, txt);
@@ -1313,29 +1763,32 @@ BOOL LoadSheetFile(const WCHAR* path, OoxSheet* s)
 BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marTw,
                 WCHAR* fmtInfo, size_t fmtCch)
 {
+    if (!out || !n || !path || !path[0]) return FALSE;
     *out = nullptr; *n = 0;
     const int doc = DocKindForPath(path);
     if (!doc) return FALSE;
     WCHAR lp[LONG_PATH];
     if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    const DWORD scanHint = (doc == DOC_DOCX || doc == DOC_ODT)
+        ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN;
     HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | scanHint, nullptr);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
     LARGE_INTEGER sz;
     std::string rtf;
     BOOL ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 0;
     FileReadCache cache = {};
-    const BOOL cached = ok ? FileReadCacheInit(&cache, h, (unsigned long long)sz.QuadPart) : FALSE;
+    const BOOL wantsCache = doc == DOC_DOCX || doc == DOC_ODT;
+    const BOOL cached = ok && wantsCache
+        ? FileReadCacheInit(&cache, h, (unsigned long long)sz.QuadPart) : FALSE;
     void* readCtx = cached ? (void*)&cache : (void*)h;
     auto readFn = cached ? FileReadAtCached : ReadAt;
+    int pages = -1;
     if (ok) ok = OoxToRtf(readFn, readCtx, (unsigned long long)sz.QuadPart,
-                          doc, rtf, pageTw, marTw);
-    if (ok && (doc == DOC_DOCX || doc == DOC_ODT)) {
-        int pages = -1, slides = -1;
-        OoxDocProps(readFn, readCtx, (unsigned long long)sz.QuadPart,
-                    OoxKindForPath(path), &pages, &slides);
-        if (pages > 0) swprintf_s(fmtInfo, fmtCch, L"%s: %d", Tr(L"Pages"), pages);
-    }
+                          doc, rtf, pageTw, marTw,
+                          (doc == DOC_DOCX || doc == DOC_ODT) ? &pages : nullptr);
+    if (ok && pages > 0 && fmtInfo && fmtCch)
+        swprintf_s(fmtInfo, fmtCch, L"%s: %d", Tr(L"Pages"), pages);
     if (cached) FileReadCacheDestroy(&cache);
     CloseHandle(h);
     if (!ok) return FALSE;
@@ -1349,28 +1802,31 @@ BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marT
 BOOL LoadTextFile(const WCHAR* path, WCHAR** out, size_t* chars,
                   WCHAR* fmtInfo, size_t fmtCch)
 {
+    if (!out || !chars || !path || !path[0]) return FALSE;
     *out = nullptr; *chars = 0;
     if (fmtInfo && fmtCch) fmtInfo[0] = 0;
     WCHAR lp[LONG_PATH];
     if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    const OoxKind kind = OoxKindForPath(path);
+    const DWORD scanHint = OoxKindNeedsRandomAccess(kind)
+        ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN;
     HANDLE h = CreateFileW(lp, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | scanHint, nullptr);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
 
     LARGE_INTEGER sz;
     if (!GetFileSizeEx(h, &sz) || sz.QuadPart == 0) { CloseHandle(h); return FALSE; }
 
-    if (OoxKindForPath(path) != OOX_NONE && !IsSheetPath(path)) {
+    if (kind != OOX_NONE && !IsSheetPath(path)) {
         const BOOL ok = LoadStructured(path, h, (unsigned long long)sz.QuadPart, out, chars,
                                        fmtInfo, fmtCch);
         CloseHandle(h);
         return ok;
     }
-    if (IsSheetPath(path)) {
+    if (IsSheetPath(path) && _wcsicmp(PathFindExtensionW(path), L".json")) {
         CloseHandle(h);
-        return FALSE; /* spreadsheets load through LoadSheetFile (grid) */
+        return FALSE; /* tabular formats load through LoadSheetFile (grid) */
     }
 
     const int cap = g_settings.MaxTextBytes > 0 ? g_settings.MaxTextBytes : (512 << 10);
@@ -1412,6 +1868,7 @@ BOOL LoadTextFile(const WCHAR* path, WCHAR** out, size_t* chars,
 
 void GetFileMeta(const WCHAR* path, FileMeta* m)
 {
+    if (!m) return;
     memset(m, 0, sizeof(*m));
     WCHAR lp[LONG_PATH];
     if (!ToLongPath(path, lp, LONG_PATH)) return;
@@ -1429,7 +1886,9 @@ void GetFileMeta(const WCHAR* path, FileMeta* m)
 
 void ReadFileDetails(const WCHAR* path, FileDetails* d, const FileMeta* meta)
 {
+    if (!d) return;
     memset(d, 0, sizeof(*d));
+    if (!path || !path[0]) return;
     GetTypeDescW(path, d->type, _countof(d->type));
 
     WCHAR lp[LONG_PATH] = {};
@@ -1549,9 +2008,12 @@ void ApplyExifOrientation(const WCHAR* path, Gdiplus::Bitmap* bmp)
         UINT sz = bmp->GetPropertyItemSize(PropertyTagOrientation);
         if (sz >= sizeof(Gdiplus::PropertyItem)) {
             Gdiplus::PropertyItem* pi = (Gdiplus::PropertyItem*)HeapAlloc(GetProcessHeap(), 0, sz);
-            if (pi && bmp->GetPropertyItem(PropertyTagOrientation, sz, pi) == Gdiplus::Ok
-                && pi->value && pi->length >= 2)
-                o = *(SHORT*)pi->value;
+            if (pi && bmp->GetPropertyItem(PropertyTagOrientation, sz, pi) == Gdiplus::Ok &&
+                pi->value && pi->length >= sizeof(SHORT)) {
+                SHORT orientation = 0;
+                memcpy(&orientation, pi->value, sizeof(orientation));
+                o = (int)orientation;
+            }
             if (pi) HeapFree(GetProcessHeap(), 0, pi);
         }
     }
@@ -1583,8 +2045,8 @@ static int FolderCmp(const void* a, const void* b)
 
 int CollectFolderEntries(const WCHAR* dir, FolderEntry* out, int cap, BOOL* truncated)
 {
-    *truncated = FALSE;
-    if (!dir || !dir[0]) return 0;
+    if (truncated) *truncated = FALSE;
+    if (!dir || !dir[0] || !out || cap <= 0) return 0;
     WCHAR pat[LONG_PATH + 4];
     if (!ToLongPath(dir, pat, _countof(pat))) return 0;
     size_t pathChars = wcslen(pat);
@@ -1600,7 +2062,7 @@ int CollectFolderEntries(const WCHAR* dir, FolderEntry* out, int cap, BOOL* trun
     int n = 0;
     do {
         if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
-        if (n >= cap) { *truncated = TRUE; break; }
+        if (n >= cap) { if (truncated) *truncated = TRUE; break; }
         FolderEntry* e = &out[n];
         wcsncpy_s(e->name, fd.cFileName, _TRUNCATE);
         e->size = ((ULONGLONG)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
