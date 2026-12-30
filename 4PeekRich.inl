@@ -100,8 +100,20 @@ struct RtfOut {
         if (w > 9600) { h = (int)((long long)h * 9600 / w); w = 9600; }
         body += png ? "{\\pict\\pngblip" : "{\\pict\\jpegblip";
         Num("\\picwgoal", w); Num("\\pichgoal", h); body += ' ';
-        static const char* H = "0123456789abcdef";
-        for (unsigned char c : d) { body += H[c >> 4]; body += H[c & 15]; }
+        static char hx2[256][2];
+        static bool hxInit = false;
+        if (!hxInit) {
+            static const char dig[] = "0123456789abcdef";
+            for (int v = 0; v < 256; ++v) { hx2[v][0] = dig[v >> 4]; hx2[v][1] = dig[v & 15]; }
+            hxInit = true;
+        }
+        const size_t at = body.size();
+        body.resize(at + d.size() * 2);
+        char* dst = &body[at];
+        for (size_t i = 0; i < d.size(); ++i) {
+            const char* h = hx2[(unsigned char)d[i]];
+            dst[i * 2] = h[0]; dst[i * 2 + 1] = h[1];
+        }
         body += '}';
     }
     std::string Finish() {

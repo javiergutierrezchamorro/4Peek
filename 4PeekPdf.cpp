@@ -22,8 +22,8 @@ namespace Pdf = ABI::Windows::Data::Pdf;
 namespace Wf  = ABI::Windows::Foundation;
 using ABI::Windows::Storage::Streams::IRandomAccessStream;
 
-#define PDF_SLOTS 24 /* the byte budget below is the real limit */
-#define PDF_CACHE_MAX (64u << 20) /* keep decoded page bitmaps below 64 MiB */
+#define PDF_SLOTS 32 /* more slots so visible + prefetch pages stay resident */
+#define PDF_CACHE_MAX (96u << 20) /* 96 MiB: long documents keep more pages warm */
 #define PDF_GAP   12
 #define PDF_RATIO_BLOCK 64
 
@@ -117,8 +117,9 @@ static BOOL Await(Op* op, DWORD timeoutMs = 120000)
     }
     const BOOL completed = SUCCEEDED(hr) && st == AsyncStatus::Completed;
     if (!completed && st == AsyncStatus::Started) ai->Cancel();
-    /* Close every async operation, including failed/cancelled operations. */
-    ai->Close();
+    /* No Close() here: after it GetResults() is an illegal call, so the document
+       never loaded and every PDF fell back to the preview handler. Release
+       frees the operation. */
     ai->Release();
     if (done) done->Release();
     return completed;
@@ -192,6 +193,35 @@ static PageImg* PageFromBmp(IStream* mem)
     return out;
 }
 
+/* any BMP layout the fast reader does not take: let GDI+ decode it */
+static PageImg* PageFromGdiplus(IStream* mem)
+{
+    LARGE_INTEGER zero = {};
+    if (!mem || FAILED(mem->Seek(zero, STREAM_SEEK_SET, nullptr))) return nullptr;
+    GdiplusEnsure();
+    Gdiplus::Bitmap src(mem);
+    if (src.GetLastStatus() != Gdiplus::Ok) return nullptr;
+    const UINT w = src.GetWidth(), h = src.GetHeight();
+    if (!w || !h || w > 8192 || h > 8192) return nullptr;
+    const size_t base = (sizeof(PageImg) + 15) & ~(size_t)15;
+    const size_t bytes = (size_t)w * h * 4;
+    PageImg* p = (PageImg*)HeapAlloc(GetProcessHeap(), 0, base + bytes);
+    if (!p) return nullptr;
+    p->w = (int)w; p->h = (int)h; p->bytes = bytes; p->bits = (BYTE*)p + base;
+    ZeroMemory(&p->hdr, sizeof(p->hdr));
+    BITMAPINFOHEADER& ih = p->hdr.info.bmiHeader;
+    ih.biSize = sizeof(ih); ih.biWidth = (LONG)w; ih.biHeight = -(LONG)h;
+    ih.biPlanes = 1; ih.biBitCount = 32; ih.biCompression = BI_RGB;
+    Gdiplus::BitmapData bd = {};
+    bd.Width = w; bd.Height = h; bd.Stride = (INT)(w * 4);
+    bd.PixelFormat = PixelFormat32bppRGB; bd.Scan0 = p->bits;
+    Gdiplus::Rect r(0, 0, (INT)w, (INT)h);
+    if (src.LockBits(&r, Gdiplus::ImageLockModeRead | Gdiplus::ImageLockModeUserInputBuf,
+                     PixelFormat32bppRGB, &bd) != Gdiplus::Ok) { FreePage(p); return nullptr; }
+    src.UnlockBits(&bd);
+    return p;
+}
+
 /* stand-in for a damaged page */
 static PageImg* BlankPage()
 {
@@ -248,7 +278,10 @@ static PageImg* RenderPage(PdfDoc* d, UINT index, int width, float* ratio)
             SUCCEEDED(opt->put_BitmapEncoderId(bmpEncoder)) &&
             SUCCEEDED(page->RenderWithOptionsToStreamAsync(ras, opt, &act)) &&
             Await<Wf::IAsyncActionCompletedHandler>(act, 30000))
+        {
             out = PageFromBmp(mem);
+            if (!out) out = PageFromGdiplus(mem);
+        }
     }
     if (act) act->Release();
     if (ras) ras->Release();
@@ -499,6 +532,23 @@ void PdfZoom(PdfDoc* d, double f, int* scrollY)
     const double scaled = (double)*scrollY * (z / d->zoom);
     *scrollY = (int)MaxVal(0.0, MinVal((double)INT_MAX, scaled));
     d->zoom = z;
+}
+
+/* Same clamp PdfPaint applies, for keyboard HOME/END without waiting for paint. */
+void PdfClampScroll(PdfDoc* d, const RECT& cr, int dpi, int* scrollX, int* scrollY)
+{
+    if (!d || !scrollX || !scrollY || !d->ratio || !d->heightFenwick || !d->pages) return;
+    const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
+    const int w = MaxVal(50, (int)(PdfPageWidth(cr, dpi) * d->zoom));
+    AcquireSRWLockShared(&d->lock);
+    const long long total = d->cachedWidth == w ? d->cachedTotalHeight
+        : (long long)PDF_GAP + (long long)d->pages * (PDF_GAP + MaxVal(1, (int)((double)w * 1.414)));
+    ReleaseSRWLockShared(&d->lock);
+    const long long scrollMax = MaxVal(0LL, total - ch);
+    const int maxY = (int)MinVal((long long)INT_MAX, scrollMax);
+    const int maxX = MaxVal(0, (w - cw) / 2 + PDF_GAP);
+    *scrollY = MaxVal(0, MinVal(*scrollY, maxY));
+    *scrollX = MaxVal(-maxX, MinVal(*scrollX, maxX));
 }
 
 /* clamps *scrollX / *scrollY, draws the visible pages, asks for missing ones */

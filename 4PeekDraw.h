@@ -1,0 +1,116 @@
+/* Drawing helpers shared by the preview window and the hover card.
+   Each user owns its instances (the hover card runs on its own thread). */
+#pragma once
+#include "4Peek.h"
+
+/* off-screen surface that only grows, so resizing doesn't reallocate each step.
+   Padding is 64 px (was 256) to keep memory tighter while still absorbing
+   typical resize steps; we still refuse to shrink so rapid size changes do
+   not thrash the DIB. */
+struct BackBuffer {
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HGDIOBJ old = nullptr;
+    int w = 0, h = 0;
+
+    void Free()
+    {
+        if (dc && old) SelectObject(dc, old);
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+        dc = nullptr; bmp = nullptr; old = nullptr; w = h = 0;
+    }
+    HDC Ensure(HDC ref, int cx, int cy)
+    {
+        /* Reuse if we already cover the request and are not wildly oversized. */
+        if (dc && w >= cx && h >= cy && w <= cx * 2 + 64 && h <= cy * 2 + 64) return dc;
+        Free();
+        /* Align to 64 so small resizes rarely reallocate. */
+        const int bw = (cx + 63) & ~63, bh = (cy + 63) & ~63;
+        dc = CreateCompatibleDC(ref);
+        bmp = dc ? CreateCompatibleBitmap(ref, bw, bh) : nullptr;
+        old = bmp ? SelectObject(dc, bmp) : nullptr;
+        if (!old || old == HGDI_ERROR) { old = nullptr; Free(); return nullptr; }
+        w = bw; h = bh;
+        return dc;
+    }
+};
+
+/* a picture kept already scaled to its on-screen size: repaints are one blend.
+   Transient (cache=false) frames use nearest-neighbour GDI+ and skip the DIB
+   so rapid zoom/pan stays responsive; the sharp DIB is rebuilt once motion stops. */
+struct ScaledBitmap {
+    HBITMAP dib = nullptr;
+    int w = 0, h = 0;
+    const Gdiplus::Bitmap* src = nullptr;
+
+    void Drop()
+    {
+        if (dib) DeleteObject(dib);
+        dib = nullptr; src = nullptr; w = h = 0;
+    }
+    bool Matches(const Gdiplus::Bitmap* b, int cx, int cy) const { return dib && src == b && w == cx && h == cy; }
+    bool Build(Gdiplus::Bitmap* b, int cx, int cy)
+    {
+        Drop();
+        BITMAPINFO bi = {};
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = cx; bi.bmiHeader.biHeight = -cy;
+        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+        void* bits = nullptr;
+        dib = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!dib || !bits) { Drop(); return false; }
+        Gdiplus::Bitmap dst(cx, cy, cx * 4, PixelFormat32bppPARGB, (BYTE*)bits);
+        Gdiplus::Graphics g(&dst);
+        g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+        const UINT iw = b->GetWidth(), ih = b->GetHeight();
+        /* Prefer bilinear for downscales; nearest for 1:1 / upscales (cheaper). */
+        g.SetInterpolationMode((UINT)cx >= iw ? Gdiplus::InterpolationModeNearestNeighbor
+                                               : Gdiplus::InterpolationModeBilinear);
+        Gdiplus::ImageAttributes edge; /* no dark fringe on the borders */
+        edge.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+        if (g.DrawImage(b, Gdiplus::Rect(0, 0, cx, cy), 0, 0, (INT)iw, (INT)ih,
+                        Gdiplus::UnitPixel, &edge) != Gdiplus::Ok) { Drop(); return false; }
+        w = cx; h = cy; src = b;
+        return true;
+    }
+    /* cache=false: nearest-neighbour straight from the source, for transient frames */
+    void Draw(HDC dc, const RECT& clip, Gdiplus::Bitmap* b, int x, int y, int cx, int cy, bool cache = true)
+    {
+        if (!b || cx < 1 || cy < 1) return;
+        /* 16 MP cap keeps the scaled DIB under ~64 MiB. */
+        if (cache && (long long)cx * cy <= 16000000LL && (Matches(b, cx, cy) || Build(b, cx, cy))) {
+            HDC mem = CreateCompatibleDC(dc);
+            if (mem) {
+                const HGDIOBJ prev = SelectObject(mem, dib);
+                const RECT all = { x, y, x + cx, y + cy };
+                RECT v;
+                if (IntersectRect(&v, &all, &clip)) {
+                    const BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+                    AlphaBlend(dc, v.left, v.top, v.right - v.left, v.bottom - v.top,
+                               mem, v.left - x, v.top - y, v.right - v.left, v.bottom - v.top, bf);
+                }
+                SelectObject(mem, prev);
+                DeleteDC(mem);
+                return;
+            }
+        }
+        GdiplusEnsure();
+        Gdiplus::Graphics g(dc);
+        g.SetClip(Gdiplus::Rect(clip.left, clip.top, MaxVal(0, (int)(clip.right - clip.left)),
+                                MaxVal(0, (int)(clip.bottom - clip.top))));
+        g.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
+        g.DrawImage(b, x, y, cx, cy);
+    }
+    /* centred inside box, keeping the aspect ratio */
+    void DrawFit(HDC dc, const RECT& box, Gdiplus::Bitmap* b, bool upscale, bool top = false)
+    {
+        if (!b || !b->GetWidth() || !b->GetHeight()) return;
+        const int bw = box.right - box.left, bh = box.bottom - box.top;
+        double s = MinVal((double)bw / b->GetWidth(), (double)bh / b->GetHeight());
+        if (!upscale) s = MinVal(1.0, s);
+        const int cx = MaxVal(1, (int)(b->GetWidth() * s)), cy = MaxVal(1, (int)(b->GetHeight() * s));
+        Draw(dc, box, b, box.left + (bw - cx) / 2, top ? box.top : box.top + (bh - cy) / 2, cx, cy);
+    }
+};

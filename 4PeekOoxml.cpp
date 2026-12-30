@@ -8,6 +8,7 @@
  * styled painter restarts marker state at every line, so nothing leaks.
  */
 #include "4PeekOoxml.h"
+#include "4PeekRtfOut.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -2059,6 +2060,7 @@ static bool Epub(Zip& z, size_t maxChars, std::wstring& out)
 }
 
 #include "4PeekRich.inl"
+#include "4PeekPptx.inl"
 
 /* Remove leading/trailing LF markers in one pass. Repeated erase(begin())
    shifted the whole document for every leading blank line (quadratic on files
@@ -2090,6 +2092,25 @@ bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
             if (!z.Open() || !DocxRtf(z, rtf, pageTw, marTw)) return false;
             if (pages) DocPropsFromZip(z, OOX_WORD, pages, nullptr);
             return true;
+        }
+        if (doc == DOC_PPTX) {
+            int n = -1;
+            if (!z.Open() || !PptxRtf(z, rtf, pageTw, marTw, &n)) return false;
+            if (pages) *pages = n;
+            return true;
+        }
+        if (doc == DOC_WORD97 || doc == DOC_PPT) {
+            /* a .doc that is really RTF is common */
+            char head[5] = {};
+            if (doc == DOC_WORD97 && size > 5 && size <= (24u << 20) && read(ctx, 0, head, 5) &&
+                !memcmp(head, "{\\rtf", 5)) {
+                std::string d((size_t)size, 0);
+                if (!read(ctx, 0, d.data(), d.size())) return false;
+                RtfNeutralize(d, pageTw, marTw);
+                rtf.swap(d);
+                return true;
+            }
+            return CfbToRtf(read, ctx, size, doc == DOC_PPT, rtf, pageTw, marTw, pages);
         }
         if (doc == DOC_ODT && z.Open()) {
             const std::string c = z.Part("content.xml", 24u << 20);

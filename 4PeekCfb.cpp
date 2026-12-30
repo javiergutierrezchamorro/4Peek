@@ -8,6 +8,9 @@
  *   .msg      — Outlook message: subject, sender, delivery time, body.
  * Same OoxRead callback as the ZIP reader; self-contained, no Windows API.
  */
+#include <map>
+#include <algorithm>
+#include "4PeekRtfOut.h"
 #include "4PeekOoxml.h"
 #include <string.h>
 #include <stdlib.h>
@@ -121,13 +124,24 @@ struct Cfb {
         u32 s = start;
         const unsigned long long sectorLimit = size / sec;
         constexpr size_t MAX_DIRECTORY_BYTES = 64u << 20;
-        for (unsigned long long guard = 0;; ++guard) {
+        for (unsigned long long guard = 0;; ) {
             if (guard >= sectorLimit || s >= fat.size()) return false;
+            /* Same contiguous-run coalescing as Chain(): Office streams are
+               mostly sequential, so one ReadFile per run beats one per sector. */
+            size_t run = 1;
+            while (guard + run < sectorLimit && (size_t)s + run < fat.size() &&
+                   fat[s + run - 1] == s + (u32)run &&
+                   out.size() + (run + 1) * sec <= MAX_DIRECTORY_BYTES)
+                ++run;
             const size_t at = out.size();
-            if (at > MAX_DIRECTORY_BYTES - sec) return false;
-            out.resize(at + sec);
-            if (!ReadSec(s, &out[at])) return false;
-            s = fat[s];
+            if (at > MAX_DIRECTORY_BYTES - run * sec) return false;
+            out.resize(at + run * sec);
+            const unsigned long long off = ((unsigned long long)s + 1) * sec;
+            const unsigned long long len = (unsigned long long)run * sec;
+            if (off > size || len > size - off || !read(ctx, off, &out[at], (size_t)len))
+                return false;
+            guard += run;
+            s = fat[s + run - 1];
             if (s == 0xFFFFFFFEu) break;
             if (s == 0xFFFFFFFFu) return false;
         }
@@ -831,38 +845,7 @@ bool CfbToText(OoxRead read, void* ctx, unsigned long long size,
     } catch (...) { return false; } /* out of memory: let the handler try */
 }
 
-/* PIDSI_THUMBNAIL of \005SummaryInformation: PowerPoint stores a picture of
-   the first slide there, so no Office thumbnail provider has to start.
-   format is the clipboard id (3 = METAFILEPICT, 8 = DIB, 14 = EMF). */
-bool CfbThumbnail(OoxRead read, void* ctx, unsigned long long size,
-                  std::vector<unsigned char>& data, unsigned& format)
-{
-    try {
-        Cfb c;
-        c.read = read; c.ctx = ctx; c.size = size;
-        std::vector<u8> s;
-        if (!c.Open() || !c.Stream(L"\005SummaryInformation", s, 8u << 20)) return false;
-        if (s.size() < 48 || R16(s.data()) != 0xFFFE || !R32(&s[24])) return false;
-        const size_t sect = R32(&s[44]);
-        if (sect > s.size() - 8) return false;
-        const u32 count = R32(&s[sect + 4]);
-        if (count > (s.size() - sect - 8) / 8) return false;
-        for (u32 i = 0; i < count; ++i) {
-            if (R32(&s[sect + 8 + i * 8]) != 17) continue;
-            const size_t off = R32(&s[sect + 12 + i * 8]);
-            if (off > s.size() - sect || s.size() - sect - off < 16) return false;
-            const u8* v = s.data() + sect + off;
-            const size_t room = s.size() - sect - off - 8;
-            const u32 cb = R32(v + 4);
-            if ((R32(v) & 0xFFFF) != 0x47 /* VT_CF */ || cb <= 8 || cb > room ||
-                R32(v + 8) != 0xFFFFFFFFu /* built-in Windows format */) return false;
-            format = R32(v + 12);
-            data.assign(v + 16, v + 8 + cb);
-            return true;
-        }
-        return false;
-    } catch (...) { return false; }
-}
+#include "4PeekOffice97.inl"
 
 /* Excel workbook -> cell grid (the viewer paints it like a real sheet) */
 bool CfbSheetToGrid(OoxRead read, void* ctx, unsigned long long size,

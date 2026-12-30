@@ -83,6 +83,17 @@ jobs:
           $stage = Join-Path $outDir '4Peek.pgo-stage'
           if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force }
           if (-not (Test-Path -LiteralPath $exe)) { throw "Instrumented exe missing: $exe" }
+
+          # A /GENPROFILE binary imports pgort140.dll, which is not on PATH.
+          # Without it the loader shows an error box nobody can close, so the
+          # process never reaches wWinMain and the step only times out.
+          $arch = @{ Win32 = 'x86'; x64 = 'x64'; ARM64 = 'arm64' }['${{ matrix.platform }}']
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dll = & $vswhere -latest -prerelease -products * -find "VC\Tools\MSVC\**\bin\Host*\$arch\pgort140.dll" |
+                 Sort-Object -Descending | Select-Object -First 1
+          if (-not $dll) { throw "pgort140.dll for $arch not found" }
+          Write-Host "PGO runtime: $dll"
+          Copy-Item -LiteralPath $dll -Destination $outDir -Force
           # The instrumented runtime creates the PGD during execution and writes
           # its per-run PGC beside the executable (pinned explicitly here).
           $env:VCPROFILE_PATH = $outDir

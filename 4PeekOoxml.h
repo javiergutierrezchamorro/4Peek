@@ -55,7 +55,7 @@ enum OoxKind {
 };
 
 /* documents the RichEdit view renders (4PeekRich.inl) */
-enum { DOC_NONE, DOC_DOCX, DOC_ODT, DOC_RTF, DOC_MD, DOC_FB2 };
+enum { DOC_NONE, DOC_DOCX, DOC_ODT, DOC_RTF, DOC_MD, DOC_FB2, DOC_WORD97, DOC_PPT, DOC_PPTX };
 bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
               std::string& rtf, int* pageTw, int* marTw,
               int* pages = nullptr);
@@ -77,8 +77,9 @@ bool OoxZipEntries(OoxRead read, void* ctx, unsigned long long size,
                    std::vector<OoxZipEntry>& out);
 bool OoxZipMember(OoxRead read, void* ctx, unsigned long long size,
                   const std::wstring& name, std::string& data);
-bool CfbThumbnail(OoxRead read, void* ctx, unsigned long long size,
-                  std::vector<unsigned char>& data, unsigned& format);
+/* Word 97 (formatting, tables, pictures) or PowerPoint 97 (all slides) -> RTF */
+bool CfbToRtf(OoxRead read, void* ctx, unsigned long long size, bool presentation,
+              std::string& rtf, int* pageTw, int* marTw, int* slides);
 bool CfbToText(OoxRead read, void* ctx, unsigned long long size,
                OoxKind kind, size_t maxChars, std::wstring& out);
 

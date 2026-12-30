@@ -24,7 +24,8 @@ static const WCHAR kPhGuid[] = L"{8895b1c6-b41f-4c1c-a562-0d564250836f}";
    misses) keeps the registry walks to once per type. */
 
 static SRWLOCK s_clsLock = SRWLOCK_INIT;
-static struct { WCHAR ext[24]; WCHAR clsid[64]; BOOL ok; } s_clsCache[16];
+/* 32 slots: covers common Office + PDF + image + code associations in one session. */
+static struct { WCHAR ext[24]; WCHAR clsid[64]; BOOL ok; } s_clsCache[32];
 static int     s_clsNext = 0;
 
 static BOOL ReadDefaultSz(HKEY root, const WCHAR* sub, WCHAR* out, size_t cch)
@@ -124,7 +125,7 @@ BOOL GetPreviewHandlerClsid(const WCHAR* path, WCHAR* clsid, size_t cch)
 
     const BOOL ok = GetPreviewHandlerClsidUncached(path, clsid, cch);
     AcquireSRWLockExclusive(&s_clsLock);
-    auto& slot = s_clsCache[s_clsNext++ % 16];
+    auto& slot = s_clsCache[s_clsNext++ % _countof(s_clsCache)];
     wcscpy_s(slot.ext, low);
     slot.ok = ok;
     slot.clsid[0] = 0;
@@ -192,6 +193,30 @@ static DWORD WINAPI WarmWorker(LPVOID param)
     return 0;
 }
 
+/* Session set of CLSIDs already warmed successfully — more than one type
+   (PDF + DOCX + XLSX) can stay warm without re-starting prevhost for each. */
+static CLSID g_warmedIds[8] = {};
+static int   g_warmedN = 0;
+
+static BOOL AlreadyWarmed(REFCLSID clsid)
+{
+    for (int i = 0; i < g_warmedN; ++i)
+        if (IsEqualCLSID(g_warmedIds[i], clsid)) return TRUE;
+    return FALSE;
+}
+
+static void RememberWarmed(REFCLSID clsid)
+{
+    if (AlreadyWarmed(clsid)) return;
+    if (g_warmedN < (int)_countof(g_warmedIds))
+        g_warmedIds[g_warmedN++] = clsid;
+    else {
+        /* Ring: drop the oldest. */
+        for (int i = 1; i < g_warmedN; ++i) g_warmedIds[i - 1] = g_warmedIds[i];
+        g_warmedIds[g_warmedN - 1] = clsid;
+    }
+}
+
 void PreviewWarm(const WCHAR* path)
 {
     if (!path || !path[0]) return;
@@ -199,8 +224,8 @@ void PreviewWarm(const WCHAR* path)
     if (!GetPreviewHandlerClsid(path, clsidStr, _countof(clsidStr))) return;
     CLSID clsid;
     if (FAILED(CLSIDFromString(clsidStr, &clsid))) return;
-    /* One successful activation per handler type is enough for the session.
-       Do not hold an unbalanced out-of-process server lock to keep it alive. */
+    /* Already warmed this handler type this session — skip. */
+    if (AlreadyWarmed(clsid)) return;
     if (g_warmClsidOk && IsEqualCLSID(g_warmClsid, clsid)) return;
     if (InterlockedCompareExchange(&g_warmBusy, 1, 0) != 0)
         return; /* one warm-up running: the next navigation retries */
@@ -223,6 +248,7 @@ void PreviewWarmComplete(BOOL success, LONG gen)
 {
     if (gen != InterlockedCompareExchange(&g_warmGen, 0, 0)) return;
     g_warmClsidOk = success ? TRUE : FALSE;
+    if (success) RememberWarmed(g_warmClsid);
 }
 
 BOOL PreviewWarmPending()
@@ -297,9 +323,10 @@ static HWND CreateHost(HWND parent, const RECT* pr)
 
 /* Holding the class factory keeps the surrogate (prevhost.exe) and its loaded
    libraries alive, so only the first preview of a type pays the start-up.
+   Eight slots cover the common Office + PDF + image handlers in one session.
    The cache belongs to the host STA and is drained before CoUninitialize. */
 struct PreviewFactoryEntry { CLSID id = {}; IClassFactory* cf = nullptr; };
-static PreviewFactoryEntry s_factoryCache[4];
+static PreviewFactoryEntry s_factoryCache[8];
 static unsigned s_factoryNext = 0;
 
 static IClassFactory* FactoryFor(REFCLSID clsid, BOOL drop = FALSE)

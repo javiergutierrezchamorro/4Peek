@@ -12,10 +12,34 @@ struct DocNoOle : IRichEditOleCallback {
     STDMETHODIMP QueryInterface(REFIID, void** p) override { *p = this; return S_OK; }
     STDMETHODIMP_(ULONG) AddRef() override { return 1; }
     STDMETHODIMP_(ULONG) Release() override { return 1; }
-    STDMETHODIMP GetNewStorage(LPSTORAGE*) override { return E_FAIL; }
+    /* RichEdit needs a storage for every picture it reads from RTF */
+    STDMETHODIMP GetNewStorage(LPSTORAGE* out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        ILockBytes* bytes = nullptr;
+        HRESULT hr = CreateILockBytesOnHGlobal(nullptr, TRUE, &bytes);
+        if (FAILED(hr)) return hr;
+        hr = StgCreateDocfileOnILockBytes(bytes, STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, out);
+        bytes->Release();
+        return hr;
+    }
     STDMETHODIMP GetInPlaceContext(LPOLEINPLACEFRAME*, LPOLEINPLACEUIWINDOW*, LPOLEINPLACEFRAMEINFO) override { return E_FAIL; }
     STDMETHODIMP ShowContainerUI(BOOL) override { return E_FAIL; }
-    STDMETHODIMP QueryInsertObject(LPCLSID, LPSTORAGE, LONG) override { return E_FAIL; }
+    /* RTF we generate holds only pictures. A .rtf from disk may embed real OLE
+       servers: let in nothing but the static picture classes. */
+    BOOL ownRtf = FALSE;
+    STDMETHODIMP QueryInsertObject(LPCLSID id, LPSTORAGE, LONG) override
+    {
+        if (ownRtf || !id) return S_OK;
+        static const GUID none = {};
+        if (IsEqualGUID(*id, none)) return S_OK;
+        for (DWORD d : { 0x315u, 0x316u, 0x319u }) { /* StaticMetafile, StaticDib, EnhMetafile */
+            const GUID g = { d, 0, 0, { 0xC0, 0, 0, 0, 0, 0, 0, 0x46 } };
+            if (IsEqualGUID(*id, g)) return S_OK;
+        }
+        return E_FAIL;
+    }
     STDMETHODIMP DeleteObject(LPOLEOBJECT) override { return S_OK; }
     STDMETHODIMP QueryAcceptData(LPDATAOBJECT, CLIPFORMAT*, DWORD, BOOL, HGLOBAL) override { return E_FAIL; }
     STDMETHODIMP ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
@@ -108,10 +132,13 @@ static BOOL DocCreate(HWND hwnd, const char* rtf, size_t n)
         WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_READONLY | ES_NOHIDESEL,
         0, 0, 100, 100, hwnd, nullptr, g_hInst, nullptr);
     if (!g_hDoc) return FALSE;
+    const int kind = DocKindForPath(g_path);
+    g_docNoOle.ownRtf = kind != DOC_RTF && kind != DOC_WORD97; /* a .doc may really be RTF */
     SendMessageW(g_hDoc, EM_SETOLECALLBACK, 0, (LPARAM)&g_docNoOle);
     SendMessageW(g_hDoc, EM_SETBKGNDCOLOR, 0, RGB(255, 255, 255));
     SendMessageW(g_hDoc, EM_EXLIMITTEXT, 0, 0x7FFFFFF);
     SendMessageW(g_hDoc, EM_SETTARGETDEVICE, 0, 0); /* wrap to the window */
+    SendMessageW(g_hDoc, EM_SETUNDOLIMIT, 0, 0); /* read-only: no undo copy of the stream */
     SetWindowSubclass(g_hDoc, DocSubclass, 1, 0);
     RevokeDragDrop(g_hDoc);
     DragAcceptFiles(g_hDoc, TRUE);

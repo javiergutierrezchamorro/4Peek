@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project>
+  <PropertyGroup>
+    <UseMultiToolTask>true</UseMultiToolTask>
+    <MultiProcessorCompilation>true</MultiProcessorCompilation>
+    <CL_MPCount>0</CL_MPCount>
+  </PropertyGroup>
+</Project>

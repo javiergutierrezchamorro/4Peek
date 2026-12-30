@@ -150,6 +150,7 @@ static const Str g_en[] = {
     { L"HoverCards",  L"Hover cards over files in Explorer" },
     { L"Find",        L"Search text (Ctrl+F)" },
     { L"FindPh",      L"Type to search \x2026 Enter: next \x2022 Esc: close" },
+    { L"NoSelection", L"No file selected in Explorer" },
     { L"HoverHint",   L"Space \x2014 open preview" },
     { L"TipTheme",    L"Follow Windows, or force light/dark for the preview window, title bar, strip and hover cards." },
     { L"TipLang",     L"Interface language. Automatic follows the system language; English is built in; the others load the matching 4Peek-*.ini next to the EXE." },
@@ -872,7 +873,7 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         g_hwndTray = hwnd;   /* BEFORE hook: hook posts to g_hwndTray */
         s_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
         TrayAdd(hwnd);
-        HookInstall();
+        HookInstall(); /* same thread as the main message pump */
         return 0;
     case WM_TRAYICON:
         if (lp == WM_RBUTTONUP) TrayMenu(hwnd);
@@ -906,14 +907,20 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                         MB_OK | MB_ICONINFORMATION);
         return 0;
     }
-    case WM_SHOW_PREVIEW: {
+        case WM_SHOW_PREVIEW: {
         /* wParam = Explorer HWND at Space time (monitor anchor) */
         ViewerSetAnchor((HWND)wp);
         WCHAR path[LONG_PATH] = {};
-        BOOL have = HoverGetPath(path, _countof(path)); /* hover + Space wins */
-        if (!have && GetSelectedPath(path, _countof(path)))
-            have = TRUE;
-        if (have) {
+        BOOL have = HoverGetPath(path, _countof(path));
+        if (!have)
+            have = GetSelectedPath(path, _countof(path));
+        if (!have) {
+            Sleep(30);
+            have = GetSelectedPath(path, _countof(path));
+        }
+        if (!have)
+            have = GetSelectedPathViaClipboard(path, _countof(path));
+        if (have && path[0]) {
             wcsncpy_s(g_path, path, _TRUNCATE);
             HookSetOpen(TRUE);
             HoverHide();
@@ -1196,6 +1203,12 @@ static int PgoTrain()
     return ok ? 0 : 1;
 }
 
+static DWORD WINAPI WicWarmWorker(LPVOID)
+{
+    WicPrewarmCodecs();
+    return 0;
+}
+
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
 {
     if (cmdLine) {
@@ -1208,7 +1221,15 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
 
     HANDLE mtx = CreateMutexW(nullptr, TRUE, APP_MUTEX);
     if (!mtx) return 1;
-    if (GetLastError() == ERROR_ALREADY_EXISTS) { CloseHandle(mtx); return 0; }
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        /* Another instance owns the tray. Activate it; do not leave a silent no-op. */
+        HWND existing = FindWindowW(APP_CLASS_TRAY, nullptr);
+        if (existing) {
+            PostMessageW(existing, WM_COMMAND, MAKEWPARAM(ID_TRAY_OPTIONS, 0), 0);
+        }
+        CloseHandle(mtx);
+        return 0;
+    }
 
     g_hInst = hInst;
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
@@ -1238,10 +1259,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
     }
     UpdateSetNotifyWindow(g_hwndTray);
     if (UpdateAutoDue()) UpdateStart(FALSE); /* throttled background check; never blocks startup */
-    HoverSetEnabled(g_settings.HoverCards); /* starts the Explorer poll */
+    /* Hover on unless the user disabled it in Options (default is on). */
+    HoverSetEnabled(g_settings.HoverCards);
     /* Prewarm (yunhuaCN/QuickPeek, peekie): boot the PDF preview surrogate in
        the background NOW, so the first PDF peek skips its start-up entirely. */
     PdfWarm(); /* native renderer: no prevhost.exe needed for PDF */
+    /* Optional image codecs off the UI thread so the first Space is not the
+       first WIC CreateComponentEnumerator. */
+    QueueUserWorkItem(WicWarmWorker, nullptr, WT_EXECUTEDEFAULT);
     /* Viewer is created on first Space — not at startup. */
     TrimWorkingSet();
 

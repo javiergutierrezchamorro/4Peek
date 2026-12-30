@@ -673,17 +673,17 @@ const CodeLang* CodeLangForPath(const WCHAR* path)
 
     if (ExtIs(e, L"c,h,cpp,cxx,cc,hpp,hxx,hh,ipp,inl,tpp,ixx,mm,m,cu,cuh,hlsl,hlsli,glsl,vert,frag,geom,tesc,tese,comp")) return &g_cpp;
     if (ExtIs(e, L"cs")) return &g_csh;
-    if (ExtIs(e, L"js,mjs,cjs,ts,tsx,jsx")) return &g_js;
-    if (ExtIs(e, L"py,pyw,pyi")) return &g_py;
-    if (ExtIs(e, L"json,geojson,jsonl,ndjson")) return &g_json;
+    if (ExtIs(e, L"js,mjs,cjs,ts,tsx,jsx,mts,cts")) return &g_js;
+    if (ExtIs(e, L"py,pyw,pyi,pyx,pxd")) return &g_py;
+    if (ExtIs(e, L"json,geojson,jsonl,ndjson,ipynb,webmanifest")) return &g_json;
     if (ExtIs(e, L"jsonc,json5")) return &g_jsonc;
-    if (ExtIs(e, L"md,markdown,mdown,mkd,mdx,rst,adoc")) return &g_md;
-    if (ExtIs(e, L"log,out,err,trace")) return &g_log;
-    if (ExtIs(e, L"ini,inf,cfg,conf,properties,editorconfig")) return &g_ini;
+    if (ExtIs(e, L"md,markdown,mdown,mkd,mkdn,mdx,rst,adoc,org,textile")) return &g_md;
+    if (ExtIs(e, L"log,out,err,trace,stacktrace")) return &g_log;
+    if (ExtIs(e, L"ini,inf,cfg,conf,properties,editorconfig,desktop,theme,npmrc")) return &g_ini;
     if (ExtIs(e, L"toml")) return &g_toml;
     if (ExtIs(e, L"yaml,yml")) return &g_yaml;
     if (ExtIs(e, L"ps1,ps1xml,psd1,psm1")) return &g_ps;
-    if (ExtIs(e, L"sh,bash,zsh,ksh,bat,cmd")) return &g_sh;
+    if (ExtIs(e, L"sh,bash,zsh,ksh,fish,bat,cmd")) return &g_sh;
     if (ExtIs(e, L"java")) return &g_java;
     if (ExtIs(e, L"go")) return &g_go;
     if (ExtIs(e, L"rs")) return &g_rust;

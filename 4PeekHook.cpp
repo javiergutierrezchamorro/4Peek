@@ -10,9 +10,17 @@
 #include "4Peek.h"
 #include <exdisp.h>
 #include <shobjidl.h>
+#include <shlobj.h>
 #include <shlguid.h>
+#include <uiautomation.h>
+#include <shldisp.h>
+#include <WinInet.h>
+#pragma comment(lib, "wininet.lib")
+#pragma comment(lib, "ole32.lib")
+#include <ole2.h>
 
 static HHOOK   g_hook = nullptr;
+
 static volatile LONG g_open = FALSE;
 static inline BOOL HookIsOpen() { return InterlockedCompareExchange(&g_open, 0, 0) != 0; }
 static DWORD   g_hookThread = 0;
@@ -90,12 +98,14 @@ static BOOL IsUserTypingText(HWND fg)
     if (!GetGUIThreadInfo(GetWindowThreadProcessId(fg, nullptr), &gi) || !gi.hwndFocus)
         return FALSE;
     WCHAR c[96]; ClassOf(gi.hwndFocus, c, 96);
+    /* Only real edit controls. Win11 Explorer often focuses
+       Microsoft.UI.Content.DesktopChildSiteBridge for the *file list* too —
+       treating that as "typing" made Space do nothing. */
     static const WCHAR* edits[] = {
         L"Edit", L"RichEdit20W", L"RichEdit50W", L"RICHEDIT60W", L"RichEditD2DPT",
         L"Scintilla", L"TEdit", L"ComboBox", L"SearchEditBoxWrapperClass",
         L"AutoSuggest", L"REComboBox20W",
-        /* Windows 11 XAML address bar and search box */
-        L"Windows.UI.Input.InputSite.WindowClass", L"Microsoft.UI.Content.DesktopChildSiteBridge", nullptr
+        nullptr
     };
     for (int i = 0; edits[i]; ++i)
         if (!_wcsicmp(c, edits[i])) return TRUE;
@@ -104,6 +114,76 @@ static BOOL IsUserTypingText(HWND fg)
 
 /* ---- selection: PeekIt get_all_files_from_dispatch ---- */
 
+static BOOL PathFromShellItem(IShellItem* psi, WCHAR* out, size_t cch)
+{
+    if (!psi || !out || !cch) return FALSE;
+    out[0] = 0;
+    PWSTR path = nullptr;
+    if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path && path[0]) {
+        wcsncpy_s(out, cch, path, _TRUNCATE);
+        CoTaskMemFree(path);
+        return TRUE;
+    }
+    if (path) CoTaskMemFree(path);
+    path = nullptr;
+    if (SUCCEEDED(psi->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &path)) && path && path[0]) {
+        wcsncpy_s(out, cch, path, _TRUNCATE);
+        CoTaskMemFree(path);
+        return TRUE;
+    }
+    if (path) CoTaskMemFree(path);
+    return FALSE;
+}
+
+static BOOL PathFromDataObject(IDataObject* dao, WCHAR* out, size_t cch)
+{
+    if (!dao || !out || !cch) return FALSE;
+    out[0] = 0;
+    FORMATETC fe = { (CLIPFORMAT)RegisterClipboardFormatW(CFSTR_SHELLIDLIST), nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+    STGMEDIUM stg = {};
+    if (FAILED(dao->GetData(&fe, &stg)) || !stg.hGlobal) {
+        fe.cfFormat = CF_HDROP;
+        if (FAILED(dao->GetData(&fe, &stg)) || !stg.hGlobal) return FALSE;
+        HDROP drop = (HDROP)GlobalLock(stg.hGlobal);
+        BOOL ok = FALSE;
+        if (drop) {
+            if (DragQueryFileW(drop, 0, out, (UINT)cch) > 0) ok = TRUE;
+            GlobalUnlock(stg.hGlobal);
+        }
+        ReleaseStgMedium(&stg);
+        return ok;
+    }
+    CIDA* pida = (CIDA*)GlobalLock(stg.hGlobal);
+    BOOL ok = FALSE;
+    if (pida && pida->cidl >= 1) {
+        ITEMIDLIST* folder = (ITEMIDLIST*)((BYTE*)pida + pida->aoffset[0]);
+        ITEMIDLIST* item   = (ITEMIDLIST*)((BYTE*)pida + pida->aoffset[1]);
+        PIDLIST_ABSOLUTE full = ILCombine(folder, item);
+        if (full) {
+            IShellItem* psi = nullptr;
+            if (SUCCEEDED(SHCreateItemFromIDList(full, IID_PPV_ARGS(&psi))) && psi) {
+                PWSTR path = nullptr;
+                if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path && path[0]) {
+                    ok = (wcsncpy_s(out, cch, path, _TRUNCATE) == 0);
+                    CoTaskMemFree(path);
+                }
+                if (!ok) {
+                    path = nullptr;
+                    if (SUCCEEDED(psi->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &path)) && path && path[0]) {
+                        ok = (wcsncpy_s(out, cch, path, _TRUNCATE) == 0);
+                        CoTaskMemFree(path);
+                    }
+                }
+                psi->Release();
+            }
+            CoTaskMemFree(full);
+        }
+    }
+    if (pida) GlobalUnlock(stg.hGlobal);
+    ReleaseStgMedium(&stg);
+    return ok;
+}
+
 static BOOL PathsFromShellBrowser(IShellBrowser* sb, WCHAR* out, size_t cch)
 {
     if (!sb) return FALSE;
@@ -111,8 +191,9 @@ static BOOL PathsFromShellBrowser(IShellBrowser* sb, WCHAR* out, size_t cch)
     if (FAILED(sb->QueryActiveShellView(&psv)) || !psv)
         return FALSE;
 
-    IFolderView* pfv = nullptr;
     BOOL ok = FALSE;
+    /* 1) Original: IFolderView + SVGIO_SELECTION */
+    IFolderView* pfv = nullptr;
     if (SUCCEEDED(psv->QueryInterface(IID_IFolderView, (void**)&pfv)) && pfv) {
         IShellItemArray* psia = nullptr;
         if (SUCCEEDED(pfv->Items(SVGIO_SELECTION, IID_PPV_ARGS(&psia))) && psia) {
@@ -137,6 +218,14 @@ static BOOL PathsFromShellBrowser(IShellBrowser* sb, WCHAR* out, size_t cch)
             psia->Release();
         }
         pfv->Release();
+    }
+    /* 2) QuickLook: IDataObject selection (works when IFolderView is empty) */
+    if (!ok) {
+        IDataObject* dao = nullptr;
+        if (SUCCEEDED(psv->GetItemObject(SVGIO_SELECTION, IID_IDataObject, (void**)&dao)) && dao) {
+            ok = PathFromDataObject(dao, out, cch);
+            dao->Release();
+        }
     }
     psv->Release();
     return ok;
@@ -169,7 +258,7 @@ static HWND HwndOfDispatch(IDispatch* disp)
 }
 
 /* Windows 11 tabs: one IShellWindows entry per tab, all with the same frame HWND.
-   The active tab is the first ShellTabWindowClass child in z-order. */
+   The active tab is the first ShellTabWindowClass child in z-order. (ORIGINAL) */
 BOOL IsActiveTab(IDispatch* disp, HWND root)
 {
     HWND active = FindWindowExW(root, nullptr, L"ShellTabWindowClass", nullptr);
@@ -188,23 +277,143 @@ BOOL IsActiveTab(IDispatch* disp, HWND root)
     return ok;
 }
 
-BOOL GetSelectedPath(WCHAR* out, size_t cch)
+/* Item `i` of the view, if `name` is its display name or its file name
+   (the list and the shell may disagree about showing the extension). */
+static BOOL ViewItemIs(IFolderView2* view, int i, const WCHAR* name, WCHAR* out, size_t cch)
+{
+    IShellItem* psi = nullptr;
+    if (FAILED(view->GetItem(i, IID_PPV_ARGS(&psi))) || !psi) return FALSE;
+    PWSTR disp = nullptr, path = nullptr;
+    psi->GetDisplayName(SIGDN_NORMALDISPLAY, &disp);
+    BOOL same = disp && !_wcsicmp(disp, name);
+    BOOL ok = FALSE;
+    if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
+        if (same || !_wcsicmp(PathFindFileNameW(path), name))
+            ok = wcsncpy_s(out, cch, path, _TRUNCATE) == 0;
+        CoTaskMemFree(path);
+    }
+    if (disp) CoTaskMemFree(disp);
+    psi->Release();
+    return ok;
+}
+
+/* `index` (Explorer's AutomationId) first, so two files that only differ in a
+   hidden extension resolve to the right one; else scan. Exact names only. */
+BOOL ViewFindItem(IFolderView2* view, const WCHAR* name, int index, WCHAR* out, size_t cch)
+{
+    if (!view || !name || !name[0] || !out || !cch) return FALSE;
+    int n = 0;
+    view->ItemCount(SVGIO_ALLVIEW, &n);
+    if (index >= 0 && index < n && ViewItemIs(view, index, name, out, cch)) return TRUE;
+    for (int i = 0; i < MinVal(n, 3000); ++i)
+        if (ViewItemIs(view, i, name, out, cch)) return TRUE;
+    return FALSE;
+}
+
+BOOL ResolveExplorerItemPath(HWND root, const WCHAR* name, int index, WCHAR* out, size_t cch)
 {
     if (!out || cch == 0) return FALSE;
     out[0] = 0;
-    HWND fg = nullptr;
-    if (!IsExplorerOrDesktopActive(&fg) || !fg)
-        return FALSE;
+    if (!root || !IsWindow(root) || !name || !name[0]) return FALSE;
 
-    HWND target = GetAncestor(fg, GA_ROOT);
-    if (!target) target = fg;
+    HWND target = GetAncestor(root, GA_ROOT);
+    if (!target) target = root;
 
     IShellWindows* psw = nullptr;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
                                 IID_IShellWindows, (void**)&psw)) || !psw)
         return FALSE;
 
-    /* Desktop first if FG is desktop */
+    long count = 0;
+    psw->get_Count(&count);
+
+    HWND hwndTab = FindWindowExW(target, nullptr, L"ShellTabWindowClass", nullptr);
+
+    BOOL seenActive = FALSE;
+    for (int pass = 0; pass < 2 && !seenActive; ++pass)
+    for (long i = 0; i < count; ++i) {
+        VARIANT v; VariantInit(&v);
+        v.vt = VT_I4; v.lVal = i;
+        IDispatch* disp = nullptr;
+        if (FAILED(psw->Item(v, &disp)) || !disp) continue;
+
+        HWND hwnd = HwndOfDispatch(disp);
+        HWND browserHwnd = nullptr;
+        IServiceProvider* sp = nullptr;
+        IShellBrowser* sb = nullptr;
+        if (SUCCEEDED(disp->QueryInterface(IID_IServiceProvider, (void**)&sp)) && sp) {
+            if (SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void**)&sb)) && sb)
+                sb->GetWindow(&browserHwnd);
+        }
+
+        BOOL match = hwnd == target || hwnd == root
+            || (hwnd && GetAncestor(hwnd, GA_ROOT) == target)
+            || browserHwnd == target || browserHwnd == root
+            || (hwndTab && browserHwnd == hwndTab);
+        /* Windows 11 tabs share the frame: the visible one first */
+        if (match && pass == 0) {
+            match = IsActiveTab(disp, target);
+            if (match) seenActive = TRUE;
+        }
+
+        if (!match) {
+            if (sb) sb->Release();
+            if (sp) sp->Release();
+            disp->Release();
+            continue;
+        }
+
+        BOOL ok = FALSE;
+        if (!sb && sp) {
+            sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void**)&sb);
+        }
+        if (sb) {
+            IShellView* psv = nullptr;
+            if (SUCCEEDED(sb->QueryActiveShellView(&psv)) && psv) {
+                IFolderView2* fv2 = nullptr;
+                if (SUCCEEDED(psv->QueryInterface(IID_IFolderView2, (void**)&fv2)) && fv2) {
+                    ok = ViewFindItem(fv2, name, index, out, cch);
+                    fv2->Release();
+                }
+                psv->Release();
+            }
+            sb->Release();
+        }
+        if (sp) sp->Release();
+        disp->Release();
+        if (ok) {
+            psw->Release();
+            return TRUE;
+        }
+    }
+    psw->Release();
+    return FALSE;
+}
+
+BOOL GetSelectedPath(WCHAR* out, size_t cch)
+{
+    if (!out || cch == 0) return FALSE;
+    out[0] = 0;
+
+    HWND fg = GetForegroundWindow();
+    if (!fg) return FALSE;
+    HWND target = GetAncestor(fg, GA_ROOT);
+    if (!target) target = fg;
+
+    IShellWindows* psw = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
+                                  IID_IShellWindows, (void**)&psw);
+    if (FAILED(hr) || !psw) {
+        return FALSE;
+    }
+
+    long count = 0;
+    psw->get_Count(&count);
+    if (count <= 0) {
+        psw->Release();
+        return FALSE;
+    }
+
     WCHAR cls[96]; ClassOf(target, cls, 96);
     if (!wcscmp(cls, L"Progman") || !wcscmp(cls, L"WorkerW")) {
         VARIANT vEmpty; VariantInit(&vEmpty);
@@ -215,13 +424,14 @@ BOOL GetSelectedPath(WCHAR* out, size_t cch)
             BOOL ok = PathsFromDispatch(desk, out, cch);
             desk->Release();
             psw->Release();
-            return ok;
+            return ok && out[0];
         }
     }
 
-    long count = 0;
-    psw->get_Count(&count);
+    HWND hwndTab = FindWindowExW(target, nullptr, L"ShellTabWindowClass", nullptr);
 
+    BOOL seenActive = FALSE;
+    for (int pass = 0; pass < 2 && !seenActive; ++pass)
     for (long i = 0; i < count; ++i) {
         VARIANT v; VariantInit(&v);
         v.vt = VT_I4; v.lVal = i;
@@ -229,25 +439,106 @@ BOOL GetSelectedPath(WCHAR* out, size_t cch)
         if (FAILED(psw->Item(v, &disp)) || !disp) continue;
 
         HWND hwnd = HwndOfDispatch(disp);
-        BOOL match = (hwnd == target || hwnd == fg
+        BOOL matchHwnd = (hwnd == target || hwnd == fg
             || (hwnd && GetAncestor(hwnd, GA_ROOT) == target));
 
-        /* only the active tab of the foreground window: previewing (and deleting)
-           a file selected somewhere else is worse than doing nothing */
-        if (match && IsActiveTab(disp, target)) {
-            BOOL ok = PathsFromDispatch(disp, out, cch);
-            disp->Release();
-            psw->Release();
-            return ok;
+        HWND browserHwnd = nullptr;
+        IServiceProvider* sp = nullptr;
+        IShellBrowser* sb = nullptr;
+        if (SUCCEEDED(disp->QueryInterface(IID_IServiceProvider, (void**)&sp)) && sp) {
+            if (SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void**)&sb)) && sb)
+                sb->GetWindow(&browserHwnd);
         }
+        BOOL matchTab = browserHwnd && (browserHwnd == target || browserHwnd == fg
+            || (hwndTab && browserHwnd == hwndTab));
+
+        if (!matchHwnd && !matchTab) {
+            if (sb) sb->Release();
+            if (sp) sp->Release();
+            disp->Release();
+            continue;
+        }
+        /* never take the selection of a hidden tab while the visible one is known */
+        if (pass == 0) {
+            if (!IsActiveTab(disp, target)) {
+                if (sb) sb->Release();
+                if (sp) sp->Release();
+                disp->Release();
+                continue;
+            }
+            seenActive = TRUE;
+        }
+
+        BOOL ok = FALSE;
+        if (sb) { ok = PathsFromShellBrowser(sb, out, cch); sb->Release(); }
+        if (sp) sp->Release();
+        if (!ok) ok = PathsFromDispatch(disp, out, cch);
         disp->Release();
+        if (ok && out[0]) {
+            psw->Release();
+            return TRUE;
+        }
     }
 
     psw->Release();
     return FALSE;
 }
 
-/* ---- hook thread ---- */
+/* Fallback when the shell view cannot be queried: ask Explorer to copy the
+   selection. Only a clipboard written after our Ctrl+C counts. Plain text that
+   was there before is put back. */
+BOOL GetSelectedPathViaClipboard(WCHAR* out, size_t cch)
+{
+    if (!out || cch == 0) return FALSE;
+    out[0] = 0;
+    HWND fg = GetForegroundWindow();
+    if (!fg) return FALSE;
+    WCHAR cls[96]; ClassOf(fg, cls, 96);
+    if (wcscmp(cls, L"CabinetWClass") && wcscmp(cls, L"Progman") && wcscmp(cls, L"WorkerW"))
+        return FALSE;
+
+    HGLOBAL saved = nullptr;
+    if (OpenClipboard(g_hwndTray)) {
+        HANDLE text = GetClipboardData(CF_UNICODETEXT);
+        const SIZE_T bytes = text ? GlobalSize(text) : 0;
+        const void* src = bytes ? GlobalLock(text) : nullptr;
+        if (src) {
+            saved = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            void* dst = saved ? GlobalLock(saved) : nullptr;
+            if (dst) { memcpy(dst, src, bytes); GlobalUnlock(saved); }
+            GlobalUnlock(text);
+        }
+        CloseClipboard();
+    }
+
+    const DWORD before = GetClipboardSequenceNumber();
+    INPUT inputs[4] = {};
+    for (int i = 0; i < 4; ++i) inputs[i].type = INPUT_KEYBOARD;
+    inputs[0].ki.wVk = VK_CONTROL;
+    inputs[1].ki.wVk = 'C';
+    inputs[2].ki.wVk = 'C'; inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    inputs[3].ki.wVk = VK_CONTROL; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(4, inputs, sizeof(INPUT));
+
+    BOOL ok = FALSE;
+    const ULONGLONG until = GetTickCount64() + 400;
+    while (!ok && GetTickCount64() < until) {
+        /* serve only sent messages: the keyboard hook lives on this thread */
+        MSG m;
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 20, QS_SENDMESSAGE);
+        PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        if (GetClipboardSequenceNumber() == before || !OpenClipboard(g_hwndTray)) continue;
+        HDROP drop = (HDROP)GetClipboardData(CF_HDROP);
+        ok = drop && DragQueryFileW(drop, 0, out, (UINT)cch) > 0;
+        if (ok && saved) {
+            EmptyClipboard();
+            if (SetClipboardData(CF_UNICODETEXT, saved)) saved = nullptr;
+        }
+        CloseClipboard();
+    }
+    if (saved) GlobalFree(saved);
+    return ok;
+}
 
 /* QuickPeek (yunhuaCN): a fullscreen game/app/presentation must not lose its
    Space keystroke. The desktop (Progman/WorkerW) covers the monitor too but is
@@ -300,12 +591,11 @@ static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
         || (vk == VK_SPACE && (GetAsyncKeyState(VK_MENU) < 0 || GetAsyncKeyState(VK_SHIFT) < 0)))
         return CallNextHookEx(g_hook, code, wp, lp);
 
+    /* Stale "open" flag (viewer crashed / never shown) must not trap Space in hide-only mode. */
+    if (HookIsOpen() && !(g_hwndViewer && IsWindowVisible(g_hwndViewer)))
+        HookSetOpen(FALSE);
+
     if (HookIsOpen()) {
-        /* Capture the foreground window once. The previous path queried it
-           independently in multiple helpers and the zoom branch for every
-           candidate key. Keep the exact ownership policy:
-           the viewer handles its own keys unless a Preview Handler owns them;
-           otherwise only Explorer/Desktop outside an edit control is ours. */
         HWND fg = GetForegroundWindow();
         const BOOL viewerFocused = g_hwndViewer && fg == g_hwndViewer;
         if (viewerFocused) {
@@ -316,7 +606,6 @@ static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
                 return CallNextHookEx(g_hook, code, wp, lp);
         }
         if (zoom) {
-            /* only with the viewer focused: in Explorer these are type-ahead */
             if (!viewerFocused)
                 return CallNextHookEx(g_hook, code, wp, lp);
             if (!PostMessageW(tray, WM_ZOOM_PREVIEW, (WPARAM)zoom, 0))
@@ -335,12 +624,11 @@ static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
     }
 
     if (vk == VK_SPACE) {
-        HWND fg = nullptr;
-        if (IsExplorerOrDesktopActive(&fg) && fg && !IsUserTypingText(fg)
-            && !IsFullScreenApp(fg)) {
-            /* No COM here — UI thread resolves the path (Peekie / PeekIt).
-               Don't eat Space if the tray window is already going away. */
-            if (PostMessageW(tray, WM_SHOW_PREVIEW, (WPARAM)fg, 0)) {
+        HWND fg = GetForegroundWindow();
+        if (fg && IsExplorerOrDesktopHwnd(fg)) {
+            if (!IsUserTypingText(fg)) {
+                /* Always queue the preview request; tip updates on the tray thread. */
+                PostMessageW(tray, WM_SHOW_PREVIEW, (WPARAM)fg, 0);
                 s_spaceTaken = TRUE;
                 return 1;
             }
@@ -349,66 +637,41 @@ static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
     return CallNextHookEx(g_hook, code, wp, lp);
 }
 
-static DWORD WINAPI HookThread(LPVOID)
-{
-    g_hookThread = GetCurrentThreadId();
-    g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, LLKey, GetModuleHandleW(nullptr), 0);
-    MSG msg;
-    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); /* ensure PostThreadMessage works */
-    if (g_hookReady) SetEvent(g_hookReady);
-
-    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    if (g_hook) { UnhookWindowsHookEx(g_hook); g_hook = nullptr; }
-    g_hookThread = 0;
-    return 0;
-}
-
+/* Install on the tray UI thread (same thread that pumps GetMessage in wWinMain).
+   A dedicated hook thread was fragile: if it stalled past the LL-hook timeout,
+   Windows silently dropped the hook and Space went straight to Explorer. */
 void HookInstall()
 {
+    if (g_hook) return;
+    g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, LLKey, GetModuleHandleW(nullptr), 0);
     if (g_hookThreadH) {
-        const DWORD state = WaitForSingleObject(g_hookThreadH, 0);
-        if (state == WAIT_TIMEOUT) return;
+        if (g_hookThread) PostThreadMessageW(g_hookThread, WM_QUIT, 0, 0);
+        WaitForSingleObject(g_hookThreadH, 500);
         CloseHandle(g_hookThreadH);
         g_hookThreadH = nullptr;
         g_hookThread = 0;
     }
-    g_hookReady = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!g_hookReady) return;
-    g_hookThreadH = CreateThread(nullptr, 128 * 1024, HookThread, nullptr, 0, nullptr);
-    if (g_hookThreadH) {
-        /* HIGHEST is plenty for LL-hook message pumping (the hook timeout
-           budget is ~300 ms); TIME_CRITICAL would starve multimedia threads. */
-        SetThreadPriority(g_hookThreadH, THREAD_PRIORITY_HIGHEST);
-        WaitForSingleObject(g_hookReady, INFINITE);
-    }
-    CloseHandle(g_hookReady);
-    g_hookReady = nullptr;
-    if (!g_hookThreadH || !g_hook) {
-        if (g_hookThreadH) {
-            PostThreadMessageW(g_hookThread, WM_QUIT, 0, 0);
-            WaitForSingleObject(g_hookThreadH, INFINITE);
-            CloseHandle(g_hookThreadH);
-            g_hookThreadH = nullptr;
-        }
-        g_hookThread = 0;
-    }
 }
 
+BOOL HookIsInstalled() { return g_hook != nullptr; }
 void HookNotifyClosed() { InterlockedExchange(&g_open, FALSE); }
 void HookSetOpen(BOOL on) { InterlockedExchange(&g_open, on ? TRUE : FALSE); }
 
 void HookUninstall()
 {
     InterlockedExchange(&g_open, FALSE);
-    if (g_hookThread)
+    if (g_hook) {
+        UnhookWindowsHookEx(g_hook);
+        g_hook = nullptr;
+    }
+    if (g_hookThread) {
         PostThreadMessageW(g_hookThread, WM_QUIT, 0, 0);
+        g_hookThread = 0;
+    }
     if (g_hookThreadH) {
-        WaitForSingleObject(g_hookThreadH, INFINITE);
+        WaitForSingleObject(g_hookThreadH, 1000);
         CloseHandle(g_hookThreadH);
         g_hookThreadH = nullptr;
     }
-    g_hookThread = 0;
 }
+

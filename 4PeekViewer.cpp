@@ -11,6 +11,7 @@
  */
 
 #include "4Peek.h"
+#include "4PeekDraw.h"
 #include "resource.h"
 #include <stdlib.h>
 #include <new>
@@ -23,6 +24,7 @@
 #include <string>
 
 #pragma comment(lib, "comdlg32.lib")
+#pragma comment(lib, "msimg32.lib") /* AlphaBlend */
 
 #define IDT_ANIM 2
 #define IDT_HANDLER 3 /* start the preview handler once input is idle */
@@ -70,6 +72,18 @@ static int    g_charW = 0, g_lineH = 0;
 static int    g_layoutW = 0;
 static BOOL   g_layoutDirty = FALSE; /* rebuild exactly once per invalidation */
 static const CodeLang* g_code = nullptr;
+/* Circular cache of tokenized visible lines — scrolling reuses CodeRuns
+   results instead of re-walking every character on each WM_PAINT.
+   96 slots ≈ several screens of typical code; large logs still benefit
+   because paint only touches visible rows. */
+struct CodeRunCacheEntry {
+    int line = -1;           /* logical line index */
+    int off = 0, len = 0;    /* slice of that line that was tokenized */
+    BYTE stIn = 0;           /* state at the start of the slice */
+    int nRuns = 0;
+    CodeRun runs[64];
+};
+static CodeRunCacheEntry g_runCache[96];
 struct RichRow {
     int off, len;    /* slice of g_txt (markers included) */
     int y, h;        /* vertical placement */
@@ -334,7 +348,6 @@ static void DrawFontPreview(HDC dc, const RECT& cr)
 static HBRUSH g_brBg = nullptr;
 static HBRUSH g_brHeadBg = nullptr;
 static HBRUSH g_brSelTint = nullptr;   /* header cell of the active row/column */
-static HBRUSH g_brListSel = nullptr;   /* list full-row selection (accent tint) */
 static HPEN  g_penGrid = nullptr;      /* cached sheet gridlines (hot path) */
 static HPEN  g_penSel = nullptr;       /* cached active-cell outline */
 static HPEN  g_penBorder = nullptr;    /* cached header/list borders */
@@ -356,8 +369,7 @@ static HWND   g_anchorMon = nullptr; /* Explorer HWND for monitor */
 static HWND   g_tip = nullptr;
 
 /* Reused paint DIB so we do not allocate a full-window bitmap every WM_PAINT. */
-static HBITMAP g_dib = nullptr;
-static int     g_dibW = 0, g_dibH = 0;
+static BackBuffer g_back;
 
 static void StartHandlerIfNeeded(HWND hwnd);
 static void QueueCard(const WCHAR* path);
@@ -366,7 +378,7 @@ static BOOL WordLike(const WCHAR* path); /* Word/ODF/RTF: rich document painter 
 static void SheetBuildPrefix();   /* prefix x of the active sheet (SheetColAt) */
 static void ClampScrolls(HWND hwnd);
 static COLORREF SelTint();        /* active header tint (used by EnsurePaintGdi) */
-static COLORREF ListSelBg();      /* list selection wash (used by EnsurePaintGdi) */
+
 static bool ReadAtFile(void* ctx, unsigned long long off, void* dst, size_t n);
 static inline BOOL StyledMark(WCHAR c);  /* style-marker walkers (rich layout) */
 static inline void StyledApply(WCHAR c, UINT& f, int& color);
@@ -489,7 +501,6 @@ static void EnsurePaintGdi()
         if (g_brHeadBg) { DeleteObject(g_brHeadBg); g_brHeadBg = nullptr; }
         if (g_brSelTint){ DeleteObject(g_brSelTint);g_brSelTint = nullptr; }
         if (g_brSelFill){ DeleteObject(g_brSelFill);g_brSelFill = nullptr; }
-        if (g_brListSel){ DeleteObject(g_brListSel);g_brListSel = nullptr; }
         if (g_penGrid)  { DeleteObject(g_penGrid);  g_penGrid = nullptr; }
         if (g_penSel)   { DeleteObject(g_penSel);   g_penSel = nullptr; }
         if (g_penBorder){ DeleteObject(g_penBorder);g_penBorder = nullptr; }
@@ -508,7 +519,6 @@ static void EnsurePaintGdi()
     if (!g_brHeadBg) g_brHeadBg = CreateSolidBrush(ThemeHeadBg());
     if (!g_brSelTint) g_brSelTint = CreateSolidBrush(SelTint());
     if (!g_brSelFill) g_brSelFill = CreateSolidBrush(ThemeSelBrd());
-    if (!g_brListSel) g_brListSel = CreateSolidBrush(ListSelBg());
     if (!g_penGrid)   g_penGrid = CreatePen(PS_SOLID, 1, ThemeGrid());
     if (!g_penSel)    g_penSel = CreatePen(PS_SOLID, MaxVal(1, MulDiv(2, g_dpi, 96)), ThemeSelBrd());
     if (!g_penBorder) g_penBorder = CreatePen(PS_SOLID, 1, ThemeBorder());
@@ -583,7 +593,6 @@ static void FreePaintGdi()
     if (g_brHeadBg) { DeleteObject(g_brHeadBg); g_brHeadBg = nullptr; }
     if (g_brSelTint){ DeleteObject(g_brSelTint);g_brSelTint = nullptr; }
     if (g_brSelFill){ DeleteObject(g_brSelFill);g_brSelFill = nullptr; }
-    if (g_brListSel){ DeleteObject(g_brListSel);g_brListSel = nullptr; }
     if (g_penGrid)  { DeleteObject(g_penGrid);  g_penGrid = nullptr; }
     if (g_penSel)   { DeleteObject(g_penSel);   g_penSel = nullptr; }
     if (g_penBorder){ DeleteObject(g_penBorder);g_penBorder = nullptr; }
@@ -604,8 +613,34 @@ static void InvalidateContent(HWND hwnd);
 
 static FileDetails g_det = {};
 
+/* One cache for whatever single picture is on screen (image, handler
+   placeholder or card thumbnail). */
+#define IDT_SHARP 0x5348
+static ScaledBitmap g_scaled;
+
+static void ImageCacheDrop() { g_scaled.Drop(); }
+
+/* draws g_bmp at x,y sized w×h, clipped to cr */
+static void DrawImageFast(HDC dc, const RECT& cr, int x, int y, int w, int h)
+{
+    /* animations change every frame: no cache */
+    bool cache = g_animN <= 1;
+    if (cache && !g_scaled.Matches(g_bmp, w, h)) {
+        /* zooming or resizing in quick steps: draw rough now, sharpen when it settles */
+        static ULONGLONG last = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (g_scaled.src == g_bmp && now - last < 120 && g_hwndViewer) {
+            cache = false;
+            SetTimer(g_hwndViewer, IDT_SHARP, 130, nullptr);
+        }
+        last = now;
+    }
+    g_scaled.Draw(dc, cr, g_bmp, x, y, w, h, cache);
+}
+
 static void FreeContent()
 {
+    ImageCacheDrop();
     if (g_det.icon) DestroyIcon(g_det.icon);
     memset(&g_det, 0, sizeof(g_det));
     if (g_hwndViewer) KillTimer(g_hwndViewer, IDT_ANIM);
@@ -628,6 +663,7 @@ static void FreeContent()
     g_fmtInfo[0] = 0;
     TextFreeLayoutPool();
     g_cpl = 0; g_layoutW = 0;
+    for (auto& e : g_runCache) e.line = -1;
     g_findOn = FALSE; g_findN = 0; g_findCount = 0; g_findCur = 0;
     HeapFree(GetProcessHeap(), 0, g_findOff); g_findOff = nullptr; g_findCap = 0;
     g_fldScroll = 0; g_fldTrunc = FALSE;
@@ -641,26 +677,12 @@ static void FreeContent()
 }
 
 /* Reused paint DC — Create/Delete per WM_PAINT added up during hover storms */
-static HDC     g_memDc = nullptr;
-static HBITMAP g_memOld = nullptr;
-
-static void FreeMemDc()
-{
-    if (g_memDc) {
-        if (g_memOld) { SelectObject(g_memDc, g_memOld); g_memOld = nullptr; }
-        DeleteDC(g_memDc);
-        g_memDc = nullptr;
-    }
-}
+static HDC     g_memDc = nullptr; /* g_back's DC, for in-place panning */
 
 static void FreeDib()
 {
-    if (g_memDc && g_memOld) { /* deselect before the bitmap can die */
-        SelectObject(g_memDc, g_memOld);
-        g_memOld = nullptr;
-    }
-    if (g_dib) { DeleteObject(g_dib); g_dib = nullptr; }
-    g_dibW = g_dibH = 0;
+    g_back.Free();
+    g_memDc = nullptr;
 }
 
 /* ---------- sibling list (nav) ---------- */
@@ -818,9 +840,10 @@ static BOOL TextScanLines(const CodeLang* lang, const WCHAR* t, size_t txtN,
     int* off = *pOff;
     BYTE* stt = *pSt;
     if (cap <= 0 || !off || !stt) {
-        cap = 4096;
-        off = (int*)HeapAlloc(GetProcessHeap(), 0, cap * sizeof(int));
-        stt = (BYTE*)HeapAlloc(GetProcessHeap(), 0, cap);
+        /* Estimate line count from file size so large logs grow fewer times. */
+        cap = (int)MinVal((size_t)65536, MaxVal((size_t)4096, txtN / 40 + 256));
+        off = (int*)HeapAlloc(GetProcessHeap(), 0, (size_t)cap * sizeof(int));
+        stt = (BYTE*)HeapAlloc(GetProcessHeap(), 0, (size_t)cap);
         if (!off || !stt) {
             HeapFree(GetProcessHeap(), 0, off);
             HeapFree(GetProcessHeap(), 0, stt);
@@ -992,19 +1015,16 @@ static DWORD WINAPI LoadWorker(LPVOID param)
             }
         } else if (want == K_TEXT) {
             const OoxKind structuredKind = OoxKindForPath(r->path);
-            const BOOL presentation = structuredKind == OOX_SLIDES || structuredKind == OOX_PPT ||
-                                      structuredKind == OOX_ODF_SLIDES;
-            /* PowerPoint/Impress: prefer the Explorer cache, then the image
-               embedded in the package, and finally ask the registered Shell
-               thumbnail provider on this worker thread. The UI thread never
-               waits for Office/Impress to render the first slide. */
+            /* PPT/PPTX show every slide in the document view; ODP only has this */
+            const BOOL presentation = !DocKindForPath(r->path) &&
+                (structuredKind == OOX_SLIDES || structuredKind == OOX_PPT ||
+                                      structuredKind == OOX_ODF_SLIDES);
+            /* PowerPoint/Impress: shared quick path (cache → package → own
+               decoder). The slow Shell provider runs only later as an upgrade
+               job so the UI never waits for Office/Impress. */
             BOOL presentationImage = FALSE, deckPending = FALSE;
             if (presentation) {
-                presentationImage = LoadShellThumbnail(r->path, &r->bmp, 1280, TRUE, TRUE);
-                if (!presentationImage && (structuredKind == OOX_SLIDES || structuredKind == OOX_ODF_SLIDES))
-                    presentationImage = LoadOoxPackageThumbnail(r->path, &r->bmp, 1280);
-                if (!presentationImage && structuredKind == OOX_PPT)
-                    presentationImage = LoadCfbThumbnail(r->path, &r->bmp, 1280);
+                presentationImage = LoadQuickThumbnail(r->path, &r->bmp, 1280);
                 deckPending = !presentationImage; /* provider: after the text */
             }
             if (presentation && presentationImage) {
@@ -1025,11 +1045,9 @@ static DWORD WINAPI LoadWorker(LPVOID param)
                         TextPrecomputeLines(r->txt, r->txtN, r->path,
                                             &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
                     } else if (structuredKind == OOX_XLS &&
-                               (LoadShellThumbnail(r->path, &r->bmp, 1280, TRUE, TRUE) ||
-                                LoadShellThumbnail(r->path, &r->bmp, 1280, TRUE, FALSE))) {
-                        /* If an uncommon BIFF variant cannot be parsed, show
-                           its registered first-sheet thumbnail rather than a
-                           blank fallback. This also runs off the UI thread. */
+                               LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
+                        /* Uncommon BIFF: show a visual thumbnail rather than a
+                           blank fallback (still off the UI thread). */
                         r->kind = K_IMAGE;
                     } else { /* encrypted / damaged: the handler can still try */
                         r->kind = HasPreviewHandler(r->path) ? K_HANDLER : K_FALLBACK;
@@ -1042,13 +1060,12 @@ static DWORD WINAPI LoadWorker(LPVOID param)
                 TextPrecomputeLines(r->txt, r->txtN, r->path,
                                     &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
                 if (deckPending) upgrade = UP_DECK;
-            } else if (deckPending && LoadShellThumbnail(r->path, &r->bmp, 1280, TRUE)) {
+            } else if (deckPending && LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
                 r->kind = K_IMAGE; /* no text to show first: just wait */
             } else if (structuredKind == OOX_DOC &&
-                       (LoadShellThumbnail(r->path, &r->bmp, 1280, TRUE, TRUE) ||
-                        LoadShellThumbnail(r->path, &r->bmp, 1280, TRUE, FALSE))) {
-                /* Word 6/95, protected or damaged DOC: retain a visual
-                   thumbnail fallback when the native text reader cannot parse it. */
+                       LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
+                /* Word 6/95, protected or damaged DOC: visual thumbnail when
+                   the native reader cannot parse it. */
                 r->kind = K_IMAGE;
             } else /* encrypted / unusual package: the handler can still try */
                 r->kind = OoxKindForPath(r->path) != OOX_NONE && HasPreviewHandler(r->path) ? K_HANDLER : K_FALLBACK;
@@ -1072,7 +1089,7 @@ static DWORD WINAPI LoadWorker(LPVOID param)
                                (unsigned long)r->bmp->GetHeight(),
                                (unsigned)((r->bmp->GetPixelFormat() >> 8) & 0xFF));
             }
-            else if (!LoadShellThumbnail(r->path, &r->bmp, 1280, TRUE, TRUE)) {
+            else if (!LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
                 r->kind = K_FALLBACK; /* details card now, picture when ready */
                 upgrade = UP_IMAGE;
             }
@@ -1080,21 +1097,16 @@ static DWORD WINAPI LoadWorker(LPVOID param)
         } else if (want != K_HANDLER) {
             /* generic card: real thumbnail if there is one, plus the details */
             r->kind = K_FALLBACK;
-            if (!LoadShellThumbnail(r->path, &r->bmp, 256, TRUE, TRUE))
+            if (!LoadQuickThumbnail(r->path, &r->bmp, 256))
                 upgrade = UP_CARD;
         }
         else {
-            /* K_HANDLER: INSTANT placeholder, ZERO provider runs. Explorer's
-               cached thumbnail paints when present; on a miss the ICON-ONLY
-               request answers at once. A plain 256 px request used to run
-               the Office/Adobe thumbnail provider on uncached documents —
-               the same document DoPreview is about to parse — stalling the
-               placeholder for seconds. Now the document is parsed exactly
-               once, by DoPreview. */
-            LoadShellThumbnail(r->path, &r->bmp, 1280, TRUE, TRUE);
-            if (r->bmp && !(r->bmp->GetWidth() < 256 && r->bmp->GetHeight() < 256)) {
-                /* good cached thumbnail — first paint is ready */
-            } else {
+            /* K_HANDLER: INSTANT placeholder via the shared quick path
+               (cache → package → own decoder). Never runs a provider so the
+               same document is parsed only once by DoPreview. On a miss show
+               the type icon immediately. */
+            if (!LoadQuickThumbnail(r->path, &r->bmp, 256) ||
+                (r->bmp && r->bmp->GetWidth() < 128 && r->bmp->GetHeight() < 128)) {
                 delete r->bmp; r->bmp = nullptr;
                 LoadShellThumbnail(r->path, &r->bmp, 256, FALSE, FALSE, TRUE);
             }
@@ -1177,6 +1189,25 @@ static DWORD WINAPI PrefetchWorker(LPVOID param)
         }
     }
 
+    /* Always prime the shared thumbnail path for the neighbour so the next
+       Space / arrow paints a real image immediately (viewer + hover LRU). */
+    WCHAR* warm = nullptr;
+    if (j->gen == LoadGeneration()) {
+        const DWORD attr = GetFileAttributesW(j->path);
+        const DWORD cloud = FILE_ATTRIBUTE_OFFLINE | 0x00400000u /* RECALL_ON_DATA_ACCESS */;
+        if (attr != INVALID_FILE_ATTRIBUTES && !(attr & (cloud | FILE_ATTRIBUTE_DIRECTORY))) {
+            if (!j->bmp && !j->txt && !j->pdf && DetectKind(j->path) == K_TEXT &&
+                DocKindForPath(j->path)) {
+                char* rtf = nullptr; size_t n = 0; int pageTw = 0, marTw = 0;
+                if (LoadDocRtf(j->path, &rtf, &n, &pageTw, &marTw, nullptr, 0) && rtf)
+                    HeapFree(GetProcessHeap(), 0, rtf);
+            }
+            /* Even when the full image/text/pdf was prefetched, still warm the
+               quick thumbnail so hover and the first placeholder stay free. */
+            warm = _wcsdup(j->path);
+        }
+    }
+
     HWND viewer = g_hwndViewer;
     if (!(viewer && (j->bmp || j->txt || j->pdf) &&
           PostMessageW(viewer, WM_PREFETCH_READY, 0, (LPARAM)j))) {
@@ -1186,13 +1217,26 @@ static DWORD WINAPI PrefetchWorker(LPVOID param)
         HeapFree(GetProcessHeap(), 0, j);
     }
     InterlockedExchange(&g_pfBusy, 0);
+    if (warm) { /* one at a time, so a hung provider can't pile up threads */
+        static volatile LONG warming = 0;
+        if (InterlockedCompareExchange(&warming, 1, 0) == 0) {
+            Gdiplus::Bitmap* bmp = nullptr;
+            /* Shared path: cache → package → own decoder; fills Shell LRU when
+               a full provider result is needed later. */
+            if (!LoadQuickThumbnail(warm, &bmp, 320))
+                LoadShellThumbnail(warm, &bmp, 320, TRUE);
+            delete bmp;
+            InterlockedExchange(&warming, 0);
+        }
+        free(warm);
+    }
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;
 }
 
 static void KickPrefetch()
 {
-    if ((g_kind != K_IMAGE && g_kind != K_TEXT && g_kind != K_PDF) || SheetMode() || g_nFiles < 2 || g_idx < 0) return;
+    if (g_kind == K_NONE || g_nFiles < 2 || g_idx < 0) return;
     if (InterlockedCompareExchange(&g_pfBusy, 1, 0) != 0) return;
 
     int ni = (g_idx + g_navDir + g_nFiles) % g_nFiles;
@@ -1689,6 +1733,11 @@ static void ClampScrolls(HWND hwnd)
         if (g_scrollY < 0) g_scrollY = 0;
         if (g_scrollY > m) g_scrollY = m;
         g_scrollX = g_cpl ? 0 : MaxVal(0, MinVal(g_scrollX, 2600 * g_charW));
+        return;
+    }
+    if (g_kind == K_PDF && g_pdf) {
+        RECT cr = ContentRect(hwnd);
+        PdfClampScroll(g_pdf, cr, g_dpi, &g_scrollX, &g_scrollY);
         return;
     }
     if (g_kind == K_IMAGE && g_bmp) {
@@ -2282,14 +2331,8 @@ static void DrawFallbackCard(HDC dc, const RECT& cr)
     const int artX = cr.left + MulDiv(28, g_dpi, 96);
     const int artW = MulDiv(g_bmp ? 160 : 48, g_dpi, 96);
     if (g_bmp) {
-        const UINT iw = g_bmp->GetWidth(), ih = g_bmp->GetHeight();
-        if (iw && ih) {
-            const double sc = MinVal(1.0, MinVal((double)artW / iw, (double)artW / ih));
-            const int w = (int)(iw * sc), h = (int)(ih * sc);
-            Gdiplus::Graphics gx(dc);
-            gx.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            gx.DrawImage(g_bmp, artX + (artW - w) / 2, top, w, h);
-        }
+        const RECT art = { artX, top, artX + artW, top + artW };
+        g_scaled.DrawFit(dc, art, g_bmp, false, true);
     } else if (g_det.icon) {
         DrawIconEx(dc, artX, top, g_det.icon, artW, artW, 0, nullptr, DI_NORMAL);
     }
@@ -2418,7 +2461,8 @@ static void FindRebuild(HWND hwnd)
 static void FindSchedule(HWND hwnd)
 {
     KillTimer(hwnd, IDT_FIND);
-    if (!SetTimer(hwnd, IDT_FIND, 110, nullptr)) FindRebuild(hwnd);
+    /* 80 ms: still debounces rapid typing but feels snappier on short queries. */
+    if (!SetTimer(hwnd, IDT_FIND, 80, nullptr)) FindRebuild(hwnd);
 }
 
 static void FindNext(HWND hwnd, int dir)
@@ -2687,15 +2731,6 @@ static void RichPaintRow(HDC dc, const RECT& cr, int y, const WCHAR* line,
     flush();
 }
 
-/* Explorer list selection: a light accent wash over the row */
-static COLORREF ListSelBg()
-{
-    const COLORREF a = ThemeAccent(), b = ThemeBg();
-    return RGB((GetRValue(a) * 3 + GetRValue(b) * 7) / 10,
-               (GetGValue(a) * 3 + GetGValue(b) * 7) / 10,
-               (GetBValue(a) * 3 + GetBValue(b) * 7) / 10);
-}
-
 /* Excel tints the header cell of the active row/column with the green */
 static COLORREF SelTint()
 {
@@ -2955,9 +2990,7 @@ static void PaintContent(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& 
             const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
             const double sc = MinVal((double)cw / g_bmp->GetWidth(), (double)ch / g_bmp->GetHeight());
             const int w = (int)(g_bmp->GetWidth() * sc), h = (int)(g_bmp->GetHeight() * sc);
-            Gdiplus::Graphics gx(mem);
-            gx.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            gx.DrawImage(g_bmp, cr.left + (cw - w) / 2, cr.top + (ch - h) / 2, w, h);
+            DrawImageFast(mem, cr, cr.left + (cw - w) / 2, cr.top + (ch - h) / 2, w, h);
             if (!PreviewActive()) {
                 /* quiet hint (JingPeek): the real preview is being built —
                    the icon stays up and a dim dot line sits by the edge */
@@ -2992,17 +3025,11 @@ static void PaintContent(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& 
         DrawFontPreview(mem, cr);
     }
     else if (g_kind == K_IMAGE && g_bmp) {
-        Gdiplus::Graphics g(mem);
-        g.SetClip(Gdiplus::Rect(cr.left, cr.top,
-            MaxVal(0, cr.right - cr.left), MaxVal(0, cr.bottom - cr.top)));
-        g.SetInterpolationMode(g_zoom > 1.01 || (g_zoom > 0.999 && g_zoom < 1.001)
-            ? Gdiplus::InterpolationModeNearestNeighbor
-            : Gdiplus::InterpolationModeBilinear);
         const int w = (int)(g_bmp->GetWidth()  * g_zoom);
         const int h = (int)(g_bmp->GetHeight() * g_zoom);
         int x = cr.left + ((cr.right - cr.left) - w) / 2 + g_scrollX;
         int y = cr.top  + ((cr.bottom - cr.top) - h) / 2 + g_scrollY;
-        g.DrawImage(g_bmp, x, y, w, h);
+        DrawImageFast(mem, cr, x, y, w, h);
     }
     else if (SheetMode()) {
         if (g_layoutDirty) TextBuildLayout(hwnd);
@@ -3065,8 +3092,23 @@ static void PaintContent(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& 
                 RECT fr = cr; OffsetRect(&fr, -g_scrollX, 0);
                 DrawFindRects(mem, fr, g_lnOff[li] + off, len, y);
                 BYTE st = g_lnState[li];
-                CodeRun runs[64];
-                const int nRuns = CodeRuns(g_code, sl, len, &st, runs, 64);
+                /* Reuse a previously tokenized slice when the same line is
+                   still on screen (typical during scroll / partial invalidates). */
+                const CodeRun* runs = nullptr;
+                int nRuns = 0;
+                CodeRun local[64];
+                const unsigned slot = (unsigned)li % _countof(g_runCache);
+                CodeRunCacheEntry& ce = g_runCache[slot];
+                if (ce.line == li && ce.off == off && ce.len == len && ce.stIn == st) {
+                    runs = ce.runs;
+                    nRuns = ce.nRuns;
+                } else {
+                    nRuns = CodeRuns(g_code, sl, len, &st, local, 64);
+                    runs = local;
+                    ce.line = li; ce.off = off; ce.len = len; ce.stIn = g_lnState[li];
+                    ce.nRuns = nRuns;
+                    for (int k = 0; k < nRuns; ++k) ce.runs[k] = local[k];
+                }
                 for (int k = 0; k < nRuns; ++k) {
                     COLORREF cc = ThemeFg();
                     switch (runs[k].kind) {
@@ -3107,24 +3149,9 @@ static void Paint(HWND hwnd)
 
     EnsurePaintGdi();
 
-    if (!g_memDc) g_memDc = CreateCompatibleDC(hdc);
-    if (!g_memDc) { EndPaint(hwnd, &ps); return; } /* GDI exhausted — skip frame */
-    if (!g_dib || g_dibW != rc.right || g_dibH != rc.bottom) {
-        FreeDib();
-        HBITMAP candidate = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-        if (candidate) {
-            HGDIOBJ old = SelectObject(g_memDc, candidate);
-            if (old && old != HGDI_ERROR) {
-                g_dib = candidate;
-                g_memOld = (HBITMAP)old;
-                g_dibW = rc.right; g_dibH = rc.bottom;
-            } else {
-                DeleteObject(candidate);
-            }
-        }
-    }
-    if (!g_dib || !g_memOld) { EndPaint(hwnd, &ps); return; }
-    HDC mem = g_memDc;
+    HDC mem = g_back.Ensure(hdc, rc.right, rc.bottom);
+    g_memDc = mem; /* panning scrolls the buffer in place */
+    if (!mem) { EndPaint(hwnd, &ps); return; } /* GDI exhausted — skip frame */
 
     /* draw only what is dirty: hovering a bar no longer rescales the image or
        retokenizes the text (the back buffer keeps everything else) */
@@ -3206,6 +3233,7 @@ static void RotateImage(HWND hwnd, BOOL right)
         g_animN = g_animI = 0;
     }
     g_bmp->RotateFlip(right ? Gdiplus::Rotate90FlipNone : Gdiplus::Rotate270FlipNone);
+    ImageCacheDrop();
     FitToWindow(hwnd);
     InvalidateContent(hwnd);
 }
@@ -3575,6 +3603,7 @@ static void SetViewerFileIcon(HWND hwnd, const WCHAR* path, BOOL lister)
 /* One place for everything that happens once content is on screen. */
 static void ContentLoaded(HWND hwnd)
 {
+    ImageCacheDrop(); /* a new bitmap may reuse the old address */
     if (!hwnd) return;
     g_loading = FALSE;
     SetViewerFileIcon(hwnd, g_path, g_kind == K_FOLDER);
@@ -3766,7 +3795,7 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
         return;
     }
     if (IsZipListPath(path)) {
-        CollectDir(path); /* keep the film strip: arrows leave the archive */
+        CollectDir(path);
         g_zipDir[0] = 0;
         LoadZipCard(path);
         return;
@@ -3774,9 +3803,8 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
 
     CollectDir(path);
     Kind kind = DetectKind(path);
-    if (_wcsicmp(path, g_fullPath)) g_fullPath[0] = 0; /* F4 lasts while on that file */
+    if (_wcsicmp(path, g_fullPath)) g_fullPath[0] = 0;
     else if (HasPreviewHandler(path)) kind = K_HANDLER;
-    /* CollectDir no-ops when a dropped multi-file list is active */
     g_handlerDefers = 0;
     g_wantHandler = (kind == K_HANDLER);
 
@@ -4101,6 +4129,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_TIMER:
+        if (wp == IDT_SHARP) { KillTimer(hwnd, IDT_SHARP); InvalidateContent(hwnd); return 0; }
         if (wp == IDT_ANIM && g_animN > 1 && g_bmp && g_animDelays) {
             g_animI = (g_animI + 1) % g_animN;
             GUID dim = Gdiplus::FrameDimensionTime;
@@ -4154,28 +4183,68 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             break;
         }
         case VK_UP:
-            if (g_kind == K_FOLDER) { ListMoveSel(hwnd, -1); }
-            else if (g_hDoc) SendMessageW(g_hDoc, WM_VSCROLL, SB_LINEUP, 0);
-            else { g_scrollY += (g_kind == K_TEXT || g_kind == K_PDF) ? -40 : 40; ClampScrolls(hwnd); InvalidateContent(hwnd); }
+        case VK_DOWN: {
+            int steps = 1;
+            MSG m;
+            while (PeekMessageW(&m, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) && m.wParam == wp) {
+                PeekMessageW(&m, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE);
+                ++steps;
+            }
+            if (g_kind == K_FOLDER) {
+                for (int i = 0; i < steps; ++i) ListMoveSel(hwnd, wp == VK_UP ? -1 : 1);
+            } else if (g_hDoc) {
+                for (int i = 0; i < steps; ++i)
+                    SendMessageW(g_hDoc, WM_VSCROLL, wp == VK_UP ? SB_LINEUP : SB_LINEDOWN, 0);
+            } else {
+                const int dir = (g_kind == K_TEXT || g_kind == K_PDF) ? -1 : 1;
+                g_scrollY += (wp == VK_UP ? 40 : -40) * steps * dir;
+                ClampScrolls(hwnd); InvalidateContent(hwnd);
+            }
             break;
-        case VK_DOWN:
-            if (g_kind == K_FOLDER) { ListMoveSel(hwnd, 1); }
-            else if (g_hDoc) SendMessageW(g_hDoc, WM_VSCROLL, SB_LINEDOWN, 0);
-            else { g_scrollY -= (g_kind == K_TEXT || g_kind == K_PDF) ? -40 : 40; ClampScrolls(hwnd); InvalidateContent(hwnd); }
-            break;
+        }
         case VK_BACK: if (g_kind == K_FOLDER) ListGoUp(hwnd); break;
-        case VK_PRIOR: if (g_hDoc) { SendMessageW(g_hDoc, WM_VSCROLL, SB_PAGEUP, 0); break; }
-            g_scrollY += ((ContentRect(hwnd).bottom - ContentRect(hwnd).top) - 40) * ((g_kind == K_TEXT || g_kind == K_PDF) ? -1 : 1);
-            ClampScrolls(hwnd); InvalidateContent(hwnd); break;
-        case VK_NEXT:  if (g_hDoc) { SendMessageW(g_hDoc, WM_VSCROLL, SB_PAGEDOWN, 0); break; }
-            g_scrollY -= ((ContentRect(hwnd).bottom - ContentRect(hwnd).top) - 40) * ((g_kind == K_TEXT || g_kind == K_PDF) ? -1 : 1);
-            ClampScrolls(hwnd); InvalidateContent(hwnd); break;
-        case VK_HOME:
-            if (g_kind == K_FOLDER && g_listN) { ListMoveSel(hwnd, -g_listN); break; }
-            g_scrollY = 0; InvalidateContent(hwnd); break;
-        case VK_END:
-            if (g_kind == K_FOLDER && g_listN) { ListMoveSel(hwnd, g_listN); break; }
+        case VK_PRIOR:
+        case VK_NEXT: {
+            if (g_hDoc) {
+                SendMessageW(g_hDoc, WM_VSCROLL, wp == VK_PRIOR ? SB_PAGEUP : SB_PAGEDOWN, 0);
+                break;
+            }
+            int pages = 1;
+            MSG m;
+            while (PeekMessageW(&m, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) && m.wParam == wp) {
+                PeekMessageW(&m, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE);
+                ++pages;
+            }
+            const int page = (ContentRect(hwnd).bottom - ContentRect(hwnd).top) - 40;
+            const int dir = (g_kind == K_TEXT || g_kind == K_PDF) ? -1 : 1;
+            g_scrollY += page * pages * (wp == VK_PRIOR ? dir : -dir);
+            ClampScrolls(hwnd); InvalidateContent(hwnd);
             break;
+        }
+        case VK_HOME:
+        case VK_END: {
+            /* Coalesce autorepeat: HOME/END are absolute, so one action is enough. */
+            MSG m;
+            while (PeekMessageW(&m, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) && m.wParam == wp)
+                PeekMessageW(&m, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE);
+            if (g_kind == K_FOLDER && g_listN) {
+                ListMoveSel(hwnd, wp == VK_HOME ? -g_listN : g_listN);
+                break;
+            }
+            if (g_hDoc) {
+                SendMessageW(g_hDoc, WM_VSCROLL, wp == VK_HOME ? SB_TOP : SB_BOTTOM, 0);
+                break;
+            }
+            if (wp == VK_HOME) {
+                g_scrollY = 0; g_scrollX = 0;
+            } else {
+                /* Scroll to the absolute bottom for text/PDF/sheet/image. */
+                g_scrollY = 0x3FFFFFFF;
+            }
+            ClampScrolls(hwnd);
+            InvalidateContent(hwnd);
+            break;
+        }
         case VK_DELETE: DeleteCurrent(hwnd); break;
         case VK_RETURN:
             if (g_kind == K_FOLDER && g_listSel >= 0) OpenListItem(hwnd, g_listSel);
@@ -4556,7 +4625,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DESTROY:
-        FreeContent(); FreeFiles(); FreeMemDc(); FreeDib();
+        FreeContent(); FreeFiles(); FreeDib();
         g_tip = nullptr;
         g_hwndViewer = nullptr;
         return 0;
@@ -4620,40 +4689,33 @@ void ViewerShow(const WCHAR* path)
     HWND hwnd = g_hwndViewer;
     g_inShow = TRUE;
 
-    /* a preview closed in fullscreen restores its placement before reopening */
     if (g_fs) ToggleFullscreen(hwnd);
 
-    g_customList = FALSE; /* Space always previews in the file's folder context */
+    g_customList = FALSE;
     KillTimer(g_hwndTray, IDT_IDLE_TRIM);
 
-    /* Monitor of the Explorer window captured at Space time (g_anchorMon) */
     HWND anchor = g_anchorMon;
     if (!anchor || !IsWindow(anchor))
         anchor = GetForegroundWindow();
     HMONITOR mon = MonitorFromWindow(anchor ? anchor : hwnd, MONITOR_DEFAULTTONEAREST);
-    /* Sized for THIS monitor every time: a rectangle remembered from a small
-       screen must not follow the window to a large one. */
     RECT wr;
     if (g_pinned && g_pinRect.right > g_pinRect.left)
         wr = g_pinRect;
     else if (g_settings.AutoFitImage && g_imageRect.right > g_imageRect.left
              && MonitorFromRect(&g_imageRect, MONITOR_DEFAULTTONEAREST) == mon
-             && IsImageKindPath(path)) /* no registry probe on the UI thread */
+             && IsCoreImageExt(path)) /* no WIC probe on UI thread */
         wr = g_imageRect;
     else
         wr = MonitorWindowRect(mon);
     const int x = wr.left, y = wr.top, w = wr.right - wr.left, h = wr.bottom - wr.top;
 
-    /* Title of the file we are about to open (not the previous one) */
     SetTitleIfChanged(hwnd, PathFindFileNameW(path));
-    SetViewerFileIcon(hwnd, path, FALSE); /* replaced by 4Peek icon if this becomes a lister */
 
-    /* Topmost while pinned, else per setting (Peek "always on top") */
     HWND after = (g_pinned || g_settings.TopMost) ? HWND_TOPMOST : HWND_NOTOPMOST;
+    /* Show immediately — before icon/shell/load work. */
     SetWindowPos(hwnd, after, x, y, w, h, SWP_SHOWWINDOW | SWP_NOCOPYBITS);
+    ShowWindow(hwnd, SW_SHOW);
 
-    /* Steal focus reliably from Explorer; no control is focused, so a second
-       Space can never "press a button" (Peek FocusSink behavior). */
     HWND fg = GetForegroundWindow();
     DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
     DWORD myTid = GetCurrentThreadId();
@@ -4666,8 +4728,7 @@ void ViewerShow(const WCHAR* path)
     if (fgTid && fgTid != myTid)
         AttachThreadInput(fgTid, myTid, FALSE);
 
-    /* Decode after the window is visible. Skip UpdateWindow here — first real
-       paint happens on WM_CONTENT_READY so we never flash empty→content. */
+    SetViewerFileIcon(hwnd, path, FALSE);
     Load(path);
     TipsUpdate(hwnd);
     g_inShow = FALSE;
@@ -4716,9 +4777,9 @@ void ViewerDestroy()
     InterlockedIncrement(&g_loadGen); /* same in-flight discipline as hide */
     FreeContent();
     FreeFiles();
-    FreeMemDc();
     FreeDib();
     FreePaintGdi();
+    ShellThumbCacheClear();
     g_pinned = FALSE;
     if (g_pfBmp) { delete g_pfBmp; g_pfBmp = nullptr; }
     if (g_pfTxt) { HeapFree(GetProcessHeap(), 0, g_pfTxt); g_pfTxt = nullptr; }

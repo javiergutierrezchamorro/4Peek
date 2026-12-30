@@ -12,6 +12,7 @@
  */
 
 #include "4Peek.h"
+#include "4PeekDraw.h"
 #include <exdisp.h>
 #include <shobjidl.h>
 #include <uiautomation.h>
@@ -30,10 +31,8 @@ static HFONT  g_hvFontUi = nullptr;
 static HFONT  g_hvFontDim = nullptr;
 static HBRUSH g_hvBrushBg = nullptr;
 static HBRUSH g_hvBrushBorder = nullptr;
-static HDC    g_hvMem = nullptr;      /* card back-buffer, cached per size (HvPaint) */
-static HBITMAP g_hvMemBmp = nullptr;
-static HBITMAP g_hvMemOld = nullptr;
-static int    g_hvMemW = 0, g_hvMemH = 0;
+static BackBuffer g_hvBack;
+static ScaledBitmap g_hvScaled;
 static BOOL   g_hvDark = -1;
 static int    g_hvDpi = 96;
 
@@ -64,6 +63,33 @@ static void HvPublish(const WCHAR* path)
     ReleaseSRWLockExclusive(&g_hvLock);
 }
 
+/* ---------- diagnostics ---------- */
+
+/* Off unless a file named 4Peek-hover.log sits next to the EXE. */
+static WCHAR g_hvLogPath[MAX_PATH];
+
+static void HvLogInit()
+{
+    if (!GetModuleFileNameW(nullptr, g_hvLogPath, MAX_PATH)
+        || !PathRemoveFileSpecW(g_hvLogPath)
+        || !PathAppendW(g_hvLogPath, L"4Peek-hover.log")
+        || !PathFileExistsW(g_hvLogPath))
+        g_hvLogPath[0] = 0;
+}
+
+static void HvLog(const WCHAR* fmt, ...)
+{
+    if (!g_hvLogPath[0]) return;
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, g_hvLogPath, L"a, ccs=UTF-8") || !f) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vfwprintf(f, fmt, ap);
+    va_end(ap);
+    fputwc(L'\n', f);
+    fclose(f);
+}
+
 /* ---------- chrome bits ---------- */
 
 static int HvDpi()
@@ -75,18 +101,10 @@ static int HvDpi()
     return dpi > 0 ? dpi : 96;
 }
 
-/* Mirror of the viewer's FreeDib: deselect the bitmap before it can die. */
-static void HvFreeMem()
-{
-    if (g_hvMem && g_hvMemOld) { SelectObject(g_hvMem, g_hvMemOld); g_hvMemOld = nullptr; }
-    if (g_hvMemBmp) { DeleteObject(g_hvMemBmp); g_hvMemBmp = nullptr; }
-    if (g_hvMem)    { DeleteDC(g_hvMem); g_hvMem = nullptr; }
-    g_hvMemW = g_hvMemH = 0;
-}
-
 static void HvFreeGdi()
 {
-    HvFreeMem();
+    g_hvBack.Free();
+    g_hvScaled.Drop();
     if (g_hvFontUi)      { DeleteObject(g_hvFontUi);      g_hvFontUi = nullptr; }
     if (g_hvFontDim)     { DeleteObject(g_hvFontDim);     g_hvFontDim = nullptr; }
     if (g_hvBrushBg)     { DeleteObject(g_hvBrushBg);     g_hvBrushBg = nullptr; }
@@ -167,17 +185,21 @@ static IFolderView2* HvViewOfWindow(HWND root)
         g_hvShell = nullptr;
         return nullptr;
     }
+    HvLog(L"  shell windows: count=%ld", count);
     for (long i = 0; i < count && !view; ++i) {
         VARIANT v;
         VariantInit(&v);
         v.vt = VT_I4; v.lVal = i;
         disp = nullptr;
-        if (FAILED(g_hvShell->Item(v, &disp)) || !disp) continue;
+        const HRESULT hrItem = g_hvShell->Item(v, &disp);
+        if (FAILED(hrItem) || !disp) { HvLog(L"  item %ld: hr=0x%08lX", i, (unsigned long)hrItem); continue; }
         IWebBrowserApp* wba = nullptr;
         if (SUCCEEDED(disp->QueryInterface(IID_IWebBrowserApp, (void**)&wba)) && wba) {
             SHANDLE_PTR hp = 0;
             wba->get_HWND(&hp);
             wba->Release();
+            HvLog(L"  shell window %ld: hwnd=0x%p root=0x%p active tab=%d",
+                  i, (void*)(HWND)hp, (void*)root, IsActiveTab(disp, root));
             if ((HWND)hp == root && IsActiveTab(disp, root))
                 view = HvViewFromDispatch(disp);
         }
@@ -186,52 +208,120 @@ static IFolderView2* HvViewOfWindow(HWND root)
     return view;
 }
 
-/* item `i` of the view, if its display name is `name`: full file system path */
-static BOOL HvMatchItem(IFolderView2* view, int i, const WCHAR* name, WCHAR* out, size_t cch)
+/* Without the shell view: the visible tab's caption is the folder path when
+   Explorer shows full paths. A hidden extension must match a single file. */
+static BOOL HvPathFromTab(HWND root, const WCHAR* name, WCHAR* out, size_t cch)
 {
-    if (!view || !name || !out || cch == 0) return FALSE;
-    IShellItem* psi = nullptr;
-    if (FAILED(view->GetItem(i, IID_PPV_ARGS(&psi))) || !psi) return FALSE;
-    BOOL ok = FALSE;
-    PWSTR disp = nullptr;
-    if (SUCCEEDED(psi->GetDisplayName(SIGDN_NORMALDISPLAY, &disp)) && disp) {
-        if (!_wcsicmp(disp, name)) {
-            PWSTR path = nullptr;
-            if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path) {
-                ok = wcsncpy_s(out, cch, path, _TRUNCATE) == 0;
-                CoTaskMemFree(path);
-            }
-        }
-        CoTaskMemFree(disp);
-    }
-    psi->Release();
-    return ok;
+    HWND tab = FindWindowExW(root, nullptr, L"ShellTabWindowClass", nullptr);
+    static WCHAR dir[LONG_PATH], found[LONG_PATH]; /* hover thread only */
+    if (!GetWindowTextW(tab ? tab : root, dir, LONG_PATH) || PathIsRelativeW(dir)
+        || !PathIsDirectoryW(dir))
+        return FALSE;
+    const WCHAR* sep = dir[wcslen(dir) - 1] == L'\\' ? L"" : L"\\";
+    if (_snwprintf_s(out, cch, _TRUNCATE, L"%ls%ls%ls", dir, sep, name) < 0) return FALSE;
+    if (PathFileExistsW(out)) return TRUE;
+    if (_snwprintf_s(found, LONG_PATH, _TRUNCATE, L"%ls.*", out) < 0) return FALSE;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(found, &fd);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    const BOOL many = FindNextFileW(h, &fd);
+    FindClose(h);
+    if (many) return FALSE;
+    h = FindFirstFileW(found, &fd);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    FindClose(h);
+    return _snwprintf_s(out, cch, _TRUNCATE, L"%ls%ls%ls", dir, sep, fd.cFileName) >= 0;
 }
 
 /* The display name may hide the extension, so never build folder + name.
    `index` (Explorer's AutomationId) is tried first and verified; else scan. */
 static BOOL HvResolve(HWND root, const WCHAR* name, int index, WCHAR* out, size_t cch)
 {
+    if (!out || cch == 0) return FALSE;
+    out[0] = 0;
     IFolderView2* view = HvViewOfWindow(root);
-    if (!view) return FALSE;
-    BOOL ok = index >= 0 && HvMatchItem(view, index, name, out, cch);
-    if (!ok) {
-        int n = 0;
-        view->ItemCount(SVGIO_ALLVIEW, &n);
-        for (int i = 0; i < MinVal(n, 3000) && !ok; ++i)
-            ok = HvMatchItem(view, i, name, out, cch);
+    BOOL ok = FALSE;
+    if (view) {
+        ok = ViewFindItem(view, name, index, out, cch);
+        view->Release();
     }
-    view->Release();
-    return ok;
+    /* second chance: looser window matching (never used for the desktop) */
+    return ok || ResolveExplorerItemPath(root, name, index, out, cch)
+        || HvPathFromTab(root, name, out, cch);
 }
 
 /* ---------- item under the cursor (UI Automation) ---------- */
 
-static BOOL HvItemAt(POINT pt, WCHAR* item, size_t icch, int* index)
+
+/* Name and view index of a list row. In Details the name has its own cell
+   (System.ItemNameDisplay): read it, so no other column can leak into it. */
+static BOOL HvRowName(IUIAutomationElement* row, WCHAR* item, size_t icch, int* index)
 {
-    if (!item || icch == 0 || !index) return FALSE;
-    item[0] = 0;
-    *index = -1;
+    BOOL ok = FALSE;
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_BSTR;
+    v.bstrVal = SysAllocString(L"System.ItemNameDisplay");
+    IUIAutomationCondition* cond = nullptr;
+    if (v.bstrVal && SUCCEEDED(g_hvUia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v, &cond)) && cond) {
+        IUIAutomationElement* cell = nullptr;
+        if (SUCCEEDED(row->FindFirst(TreeScope_Children, cond, &cell)) && cell) {
+            VARIANT val;
+            VariantInit(&val);
+            if (SUCCEEDED(cell->GetCurrentPropertyValue(UIA_ValueValuePropertyId, &val))
+                && val.vt == VT_BSTR && val.bstrVal && val.bstrVal[0])
+                ok = wcsncpy_s(item, icch, val.bstrVal, _TRUNCATE) == 0;
+            VariantClear(&val);
+            cell->Release();
+        }
+        cond->Release();
+    }
+    VariantClear(&v);
+    if (!ok) { /* tiles, icons, list: the row's own name */
+        BSTR name = nullptr;
+        if (SUCCEEDED(row->get_CurrentName(&name)) && name && name[0])
+            ok = wcsncpy_s(item, icch, name, _TRUNCATE) == 0;
+        SysFreeString(name);
+    }
+    BSTR aid = nullptr;
+    if (ok && SUCCEEDED(row->get_CurrentAutomationId(&aid)) && aid && aid[0] >= L'0' && aid[0] <= L'9')
+        *index = _wtoi(aid);
+    SysFreeString(aid);
+    return ok;
+}
+
+/* Details: the hit can be the list (or a group) itself, between cells.
+   Find the row whose rectangle holds the point. */
+static BOOL HvRowAt(IUIAutomationElement* list, POINT pt, WCHAR* item, size_t icch, int* index)
+{
+    VARIANT v;
+    VariantInit(&v);
+    v.vt = VT_I4;
+    v.lVal = UIA_ListItemControlTypeId;
+    IUIAutomationCondition* cond = nullptr;
+    if (FAILED(g_hvUia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &cond)) || !cond)
+        return FALSE;
+    BOOL ok = FALSE;
+    IUIAutomationElementArray* rows = nullptr;
+    if (SUCCEEDED(list->FindAll(TreeScope_Children, cond, &rows)) && rows) {
+        int n = 0;
+        rows->get_Length(&n);
+        for (int i = 0; i < n && !ok; ++i) {
+            IUIAutomationElement* row = nullptr;
+            if (FAILED(rows->GetElement(i, &row)) || !row) continue;
+            RECT rc = {};
+            if (SUCCEEDED(row->get_CurrentBoundingRectangle(&rc)) && PtInRect(&rc, pt))
+                ok = HvRowName(row, item, icch, index);
+            row->Release();
+        }
+        rows->Release();
+    }
+    cond->Release();
+    return ok;
+}
+
+static BOOL HvItemAtUia(POINT pt, WCHAR* item, size_t icch, int* index)
+{
     if (!g_hvUia && FAILED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER,
                                             IID_IUIAutomation, (void**)&g_hvUia)))
         return FALSE;
@@ -239,23 +329,33 @@ static BOOL HvItemAt(POINT pt, WCHAR* item, size_t icch, int* index)
     if (FAILED(g_hvUia->ElementFromPoint(pt, &el)) || !el) return FALSE;
 
     IUIAutomationTreeWalker* walker = nullptr;
-    g_hvUia->get_ControlViewWalker(&walker);
+    /* Raw walker sees more of the Details-view hierarchy than Control walker. */
+    if (FAILED(g_hvUia->get_RawViewWalker(&walker)) || !walker)
+        g_hvUia->get_ControlViewWalker(&walker);
+
     BOOL ok = FALSE;
-    /* the hit is usually the text, icon or column cell inside the ListItem */
-    for (int depth = 0; el && depth < 5; ++depth) {
+    /* the hit is usually the text, icon or column cell inside the row */
+    for (int depth = 0; el && depth < 8 && !ok; ++depth) {
         CONTROLTYPEID type = 0;
         el->get_CurrentControlType(&type);
+        if (g_hvLogPath[0]) {
+            BSTR n = nullptr, c = nullptr, a = nullptr;
+            el->get_CurrentName(&n);
+            el->get_CurrentClassName(&c);
+            el->get_CurrentAutomationId(&a);
+            HvLog(L"  uia %d: type=%d class=%ls id=%ls name=%ls", depth, (int)type,
+                  c ? c : L"", a ? a : L"", n ? n : L"");
+            SysFreeString(n); SysFreeString(c); SysFreeString(a);
+        }
         if (type == UIA_ListItemControlTypeId || type == UIA_DataItemControlTypeId) {
-            BSTR name = nullptr;
-            if (SUCCEEDED(el->get_CurrentName(&name)) && name && name[0])
-                ok = wcsncpy_s(item, icch, name, _TRUNCATE) == 0;
-            SysFreeString(name);
-            BSTR aid = nullptr;
-            if (SUCCEEDED(el->get_CurrentAutomationId(&aid)) && aid && aid[0] >= L'0' && aid[0] <= L'9')
-                *index = _wtoi(aid);
-            SysFreeString(aid);
+            ok = HvRowName(el, item, icch, index);
             break;
         }
+        if (type == UIA_TreeItemControlTypeId || type == UIA_WindowControlTypeId)
+            break; /* navigation pane / top level: not a file in the view */
+        if (type == UIA_ListControlTypeId || type == UIA_GroupControlTypeId)
+            ok = HvRowAt(el, pt, item, icch, index);
+
         IUIAutomationElement* parent = nullptr;
         if (walker) walker->GetParentElement(el, &parent);
         el->Release();
@@ -263,7 +363,17 @@ static BOOL HvItemAt(POINT pt, WCHAR* item, size_t icch, int* index)
     }
     if (el) el->Release();
     if (walker) walker->Release();
-    return ok;
+    return ok && item[0];
+}
+
+static BOOL HvItemAt(POINT pt, WCHAR* item, size_t icch, int* index)
+{
+    if (!item || icch == 0 || !index) return FALSE;
+    item[0] = 0;
+    *index = -1;
+    /* UIA covers every view, desktop included. No LVM_* messages: their
+       pointers are not marshalled into explorer.exe. */
+    return HvItemAtUia(pt, item, icch, index);
 }
 
 /* ---------- thumbnail worker ---------- */
@@ -343,28 +453,8 @@ static void HvPaint(HWND hwnd)
     RECT rc; GetClientRect(hwnd, &rc);
     if (rc.right <= 0 || rc.bottom <= 0) { EndPaint(hwnd, &ps); return; }
 
-    /* back-buffer cached across paints (same pattern as the viewer's g_memDc):
-       recreated only when the card size changes (DPI change re-sizes it) */
-    if (!g_hvMem || !g_hvMemBmp || g_hvMemW != rc.right || g_hvMemH != rc.bottom) {
-        HvFreeMem();
-        g_hvMem = CreateCompatibleDC(hdc);
-        if (g_hvMem) {
-            HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-            if (bmp) {
-                HGDIOBJ old = SelectObject(g_hvMem, bmp);
-                if (old && old != HGDI_ERROR) {
-                    g_hvMemBmp = bmp;
-                    g_hvMemOld = (HBITMAP)old;
-                    g_hvMemW = rc.right;
-                    g_hvMemH = rc.bottom;
-                } else {
-                    DeleteObject(bmp);
-                }
-            }
-        }
-    }
-    if (!g_hvMem || !g_hvMemBmp) { EndPaint(hwnd, &ps); return; } /* GDI exhausted */
-    HDC mem = g_hvMem;
+    HDC mem = g_hvBack.Ensure(hdc, rc.right, rc.bottom);
+    if (!mem) { EndPaint(hwnd, &ps); return; } /* GDI exhausted */
     FillRect(mem, &rc, g_hvBrushBg);
     SetBkMode(mem, TRANSPARENT);
 
@@ -374,17 +464,7 @@ static void HvPaint(HWND hwnd)
 
     GdiplusEnsure();
     if (g_hvBmp) {
-        Gdiplus::Graphics gx(mem);
-        gx.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
-        const UINT iw = g_hvBmp->GetWidth(), ih = g_hvBmp->GetHeight();
-        if (iw && ih) {
-            double s = MinVal((double)(ta.right - ta.left) / iw,
-                              (double)(ta.bottom - ta.top) / ih);
-            const int w = MaxVal(1, (int)(iw * s));
-            const int hh = MaxVal(1, (int)(ih * s));
-            gx.DrawImage(g_hvBmp, ta.left + ((ta.right - ta.left) - w) / 2,
-                                ta.top + ((ta.bottom - ta.top) - hh) / 2, w, hh);
-        }
+        g_hvScaled.DrawFit(mem, ta, g_hvBmp, true);
     } else {
         HFONT of = (HFONT)SelectObject(mem, g_hvFontDim);
         COLORREF oc = SetTextColor(mem, ThemeDim());
@@ -437,7 +517,8 @@ static LRESULT CALLBACK HvProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_HOVER_READY: {
         HoverResult* r = (HoverResult*)lp;
         if (r->gen == HvGeneration() && r->bmp) {
-            if (g_hvBmp) delete g_hvBmp;
+            g_hvScaled.Drop();
+            delete g_hvBmp;
             g_hvBmp = r->bmp;
             InvalidateRect(hwnd, nullptr, FALSE);
         } else {
@@ -448,14 +529,14 @@ static LRESULT CALLBACK HvProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
     case WM_RBUTTONUP: PostThreadMessageW(g_hvTid, HVM_HIDE, 0, 0); return 0;
     case WM_DESTROY:
-        if (g_hvBmp) { delete g_hvBmp; g_hvBmp = nullptr; }
+        g_hvScaled.Drop();
+        delete g_hvBmp;
+        g_hvBmp = nullptr;
         g_hvCard = nullptr;
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
-
-static void HvHideNow();
 
 static void HvShow(int x, int y, const WCHAR* path)
 {
@@ -483,7 +564,9 @@ static void HvShow(int x, int y, const WCHAR* path)
     if (!g_hvCard) return;
 
     InterlockedIncrement(&g_hvGen);
-    if (g_hvBmp) { delete g_hvBmp; g_hvBmp = nullptr; }
+    g_hvScaled.Drop();
+    delete g_hvBmp;
+    g_hvBmp = nullptr;
     wcsncpy_s(g_hvPath, path, _TRUNCATE);
     WCHAR tyS[128] = L"?", szS[64] = L"?";
     GetTypeDescW(g_hvPath, tyS, 128);
@@ -522,12 +605,12 @@ static void HvHideNow()
     HvPublish(L"");
     if (g_hvCard && IsWindowVisible(g_hvCard))
         ShowWindow(g_hvCard, SW_HIDE);
-    if (g_hvBmp) { delete g_hvBmp; g_hvBmp = nullptr; }
+    g_hvScaled.Drop();
+    delete g_hvBmp;
+    g_hvBmp = nullptr;
     InterlockedIncrement(&g_hvGen);
 }
 
-/* The window under the cursor, not the foreground one: hovering an inactive
-   Explorer window works too. */
 static void HvPoll()
 {
     if (g_hwndViewer && IsWindowVisible(g_hwndViewer)) { HvHideNow(); return; }
@@ -568,7 +651,10 @@ static void HvPoll()
 
     WCHAR item[260] = {};
     int index = -1;
-    if (!HvItemAt(pt, item, _countof(item), &index)) { HvHideNow(); return; }
+    const BOOL found = HvItemAt(pt, item, _countof(item), &index);
+    HvLog(L"poll (%ld,%ld) under=0x%p root=%ls found=%d index=%d item=%ls",
+          pt.x, pt.y, (void*)under, cls, found, index, item);
+    if (!found) { HvHideNow(); return; }
     if (root != g_hvRoot || _wcsicmp(item, g_hvItem)) {
         /* another item: restart the dwell timer (hide first, it clears these) */
         HvHideNow();
@@ -581,7 +667,9 @@ static void HvPoll()
     if (++g_hvTicks != 3) return; /* ~250 ms at 100 ms poll; one attempt per item */
 
     static WCHAR full[LONG_PATH]; /* hover thread only */
-    if (!HvResolve(root, item, index, full, _countof(full))) return;
+    const BOOL resolved = HvResolve(root, item, index, full, _countof(full));
+    HvLog(L"resolve=%d path=%ls", resolved, resolved ? full : L"");
+    if (!resolved) return;
 
     HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     MONITORINFO mi = { sizeof(mi) };
@@ -603,6 +691,16 @@ static DWORD WINAPI HvThread(LPVOID ready)
     MSG msg;
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); /* create the queue */
     SetEvent((HANDLE)ready);
+    HvLogInit();
+    HvLog(L"--- 4Peek %ls hover, COM=0x%08lX", APP_VERSION, (unsigned long)co);
+    HANDLE token = nullptr;
+    TOKEN_ELEVATION el = {};
+    DWORD got = 0;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
+        GetTokenInformation(token, TokenElevation, &el, sizeof(el), &got);
+        CloseHandle(token);
+    }
+    HvLog(L"elevated=%lu", el.TokenIsElevated);
     if (FAILED(co)) return 1; /* COM is required by UIA and ShellWindows */
     const UINT_PTR timer = SetTimer(nullptr, 0, 100, nullptr);
     BOOL busy = FALSE; /* COM calls pump messages: never nest a poll */

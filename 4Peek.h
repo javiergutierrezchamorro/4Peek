@@ -67,7 +67,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-#define APP_VERSION     L"1.12"
+#define APP_VERSION     L"1.37"
 #define APP_NAME        L"4Peek"
 #define APP_AUTHOR      L"Javier Guti\u00E9rrez Chamorro"
 #define APP_YEAR        L"2026"
@@ -133,11 +133,15 @@ const WCHAR* Tr(const WCHAR* key);
 void ApplyLanguage();
 
 BOOL GetSelectedPath(WCHAR* out, size_t cch);
+BOOL ViewFindItem(IFolderView2* view, const WCHAR* name, int index, WCHAR* out, size_t cch);
+BOOL ResolveExplorerItemPath(HWND root, const WCHAR* name, int index, WCHAR* out, size_t cch);
 /* TRUE if hwnd (or its GA_ROOT) is Explorer / Desktop shell. */
 BOOL IsShellExplorerHwnd(HWND hwnd);
+BOOL GetSelectedPathViaClipboard(WCHAR* out, size_t cch);
 /* Windows 11 tabs: is this IShellWindows entry the visible tab of frame root? */
 BOOL IsActiveTab(IDispatch* disp, HWND root);
 void HookInstall();
+BOOL HookIsInstalled();
 void HookUninstall();
 void HookNotifyClosed();
 void HookSetOpen(BOOL on);
@@ -213,6 +217,8 @@ Kind DetectKind(const WCHAR* path);
    handler probe, so it is safe on the UI thread at open time. TRUE is exactly
    "DetectKind would answer K_IMAGE". */
 BOOL IsImageKindPath(const WCHAR* path);
+BOOL IsCoreImageExt(const WCHAR* path);
+void WicPrewarmCodecs();
 BOOL HasPreviewHandler(const WCHAR* path);
 BOOL GetPreviewHandlerClsid(const WCHAR* path, WCHAR* clsid, size_t cch);
 /* IPreviewHandler host on its own STA thread — the UI never blocks:
@@ -237,14 +243,17 @@ BOOL PreviewWarmPending();          /* TRUE while the warm-up worker runs */
 /* maxEdge: decode so the longest side is <= maxEdge (0 = full size) */
 BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
 BOOL LoadImageFileNoShell(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
-/* first-slide picture stored inside a legacy PPT (no Shell provider needed) */
-BOOL LoadCfbThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
+/* Everything that yields a picture without starting a Shell provider:
+   Explorer's cache, the file's own package/embedded thumbnail, our decoders.
+   Same source order for the preview window and the hover card. */
+BOOL LoadQuickThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
 BOOL LoadOoxPackageThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
 /* Allocate GDI+ bitmaps through GdiplusBase's class allocator. Returns nullptr
    on invalid dimensions or allocation/construction failure. */
 Gdiplus::Bitmap* CreateGdipBitmap(INT width, INT height, Gdiplus::PixelFormat format) noexcept;
 /* thumbOnly: fail instead of returning the file-type icon */
 BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, BOOL thumbOnly = FALSE, BOOL cacheOnly = FALSE, BOOL iconOnly = FALSE);
+void ShellThumbCacheClear(); /* drop process-local provider LRU (bitmaps) */
 void GetFileMeta(const WCHAR* path, FileMeta* m);
 
 /* Generic preview card: everything gathered on the worker, paint does no I/O. */
@@ -327,5 +336,6 @@ UINT PdfPageCount(PdfDoc* d); /* 0 when unknown */
 void PdfClose(PdfDoc* d);
 int  PdfPageWidth(const RECT& cr, int dpi);
 void PdfZoom(PdfDoc* d, double f, int* scrollY);
+void PdfClampScroll(PdfDoc* d, const RECT& cr, int dpi, int* scrollX, int* scrollY);
 void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scrollY, HWND notify);
 void PdfWarm();

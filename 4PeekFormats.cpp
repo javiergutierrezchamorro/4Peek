@@ -1,6 +1,8 @@
 #include "4Peek.h"
 #include "4PeekOoxml.h"
+#include "4PeekRtfOut.h"
 #include <shobjidl.h>
+#include <shlguid.h>
 #include <wincodec.h>
 #include <propsys.h>
 #include <string.h>
@@ -150,6 +152,7 @@ static void WicProbeCodecs()
 static BOOL WicKnowsExt(const WCHAR* e)
 {
     if (!e || !*e) return FALSE;
+    /* Workers may probe; UI path uses IsImageKindPath (core + prewarmed only). */
     InitOnceExecuteOnce(&g_wicOnce, [](PINIT_ONCE, PVOID, PVOID*) -> BOOL {
         WicProbeCodecs();
         return TRUE;
@@ -163,13 +166,16 @@ static BOOL WicKnowsExt(const WCHAR* e)
 
 /* Built-in GDI+ / WIC core (always available on Win10+). */
 static const WCHAR* coreImg[] = {
-    L".png", L".jpg", L".jpeg", L".jpe", L".jfif",
-    L".bmp", L".dib", L".gif", L".ico", L".cur",
+    L".png", L".apng",
+    L".jpg", L".jpeg", L".jpe", L".jfif", L".jfi", L".pjpeg", L".pjp",
+    L".bmp", L".dib", L".rle",
+    L".gif", L".ico", L".cur",
     L".tif", L".tiff",
-    L".webp",                          /* often present via WebP Image Extension / Win11 */
-    L".jxr", L".wdp", L".hdp",         /* JPEG XR / HD Photo — native WIC */
-    L".dds", L".psd",                  /* PSD uses the embedded JPEG thumbnail */
-    L".emf", L".wmf",                  /* GDI+ metafile decoders */
+    L".webp",
+    L".jxr", L".wdp", L".hdp",
+    L".jxl",
+    L".dds", L".psd", L".psb",
+    L".emf", L".wmf",
     nullptr
 };
 
@@ -179,8 +185,26 @@ BOOL IsImageKindPath(const WCHAR* path)
     if (!e || !*e) return FALSE;
     for (int i = 0; coreImg[i]; ++i)
         if (!_wcsicmp(e, coreImg[i])) return TRUE;
-    /* Store / optional codecs (HEIF, AVIF, RAW, …) — only if WIC lists them. */
+    /* Optional codecs (HEIF, AVIF, RAW…) — only if WIC lists them. */
     return WicKnowsExt(e);
+}
+
+/* Core-only check for UI hot path (never triggers WIC probe). */
+BOOL IsCoreImageExt(const WCHAR* path)
+{
+    const WCHAR* e = PathFindExtensionW(path);
+    if (!e || !*e) return FALSE;
+    for (int i = 0; coreImg[i]; ++i)
+        if (!_wcsicmp(e, coreImg[i])) return TRUE;
+    return FALSE;
+}
+
+void WicPrewarmCodecs()
+{
+    InitOnceExecuteOnce(&g_wicOnce, [](PINIT_ONCE, PVOID, PVOID*) -> BOOL {
+        WicProbeCodecs();
+        return TRUE;
+    }, nullptr, nullptr);
 }
 
 Kind DetectKind(const WCHAR* path)
@@ -191,13 +215,13 @@ Kind DetectKind(const WCHAR* path)
     if (IsImageKindPath(path))
         return K_IMAGE;
 
-    /* Private font preview: load into this process only, never install system-wide. */
     if (!_wcsicmp(e, L".otf") || !_wcsicmp(e, L".ttf") ||
-        !_wcsicmp(e, L".ttc")) return K_FONT;
+        !_wcsicmp(e, L".ttc") || !_wcsicmp(e, L".otc")) return K_FONT;
 
-    /* drawn by us: no Office / Adobe start-up (the handler stays as fallback) */
+    if (!_wcsicmp(e, L".lnk") || !_wcsicmp(e, L".torrent")) return K_TEXT;
+
     if (!_wcsicmp(e, L".pdf")) return K_PDF;
-    if (IsZipListPath(path)) return K_FOLDER; /* Explorer-like listing */
+    if (IsZipListPath(path)) return K_FOLDER;
     if (OoxKindForPath(path) != OOX_NONE) return K_TEXT;
 
     static const WCHAR* txt[] = {
@@ -218,27 +242,23 @@ Kind DetectKind(const WCHAR* path)
         L".gitignore", L".gitattributes", L".gitmodules", L".editorconfig",
         L".dockerfile",
         L".tex", L".bib", L".rst", L".adoc",
-        /* new: data, mail and playlist formats Windows shows as plain text */
         L".nfo", L".diz", L".url", L".reg", L".vcf", L".ics", L".text", L".asc", L".out", L".err", L".trace", L".stacktrace", L".lock", L".rej", L".dockerignore", L".npmrc", L".nvmrc",
         L".sln", L".wxs", L".pem", L".theme", L".desktop", L".contact",
         L".m3u", L".m3u8", L".pls", L".lrc",
         L".diff", L".patch",
-        /* new: project and manifest files that are XML / INI variants */
         L".csproj", L".vbproj", L".fsproj", L".props", L".targets",
         L".resx", L".xaml", L".plist", L".manifest", L".htaccess",
-        /* new: more source languages (highlighted when a language matches) */
-        L".asm", L".inc", L".s", L".pas", L".dpr", L".lpr",
-        L".f", L".for", L".f90", L".f95", L".adb", L".ads",
-        L".dart", L".jl", L".zig", L".v", L".sv", L".vhd",
-        L".coffee", L".pug", L".hbs", L".ejs", L".twig", L".erb",
-        L".nsi", L".iss",
+        L".asm", L".inc", L".s", L".pas", L".dpr",
+        L".f", L".for", L".f90", L".f95", L".f03", L".adb", L".ads",
+        L".dart", L".jl", L".zig", L".v", L".sv", L".vhd", L".vhdl",
+        L".coffee", L".pug", L".hbs", L".ejs", L".twig", L".erb", L".elm", L".purs", L".cr", L".raku", L".d",
+        L".nsi", L".iss", L".awk", L".sed", L".rake", L".gemspec",
         L".asp", L".aspx", L".jsp", L".hta", L".t",
         nullptr
     };
     for (int i = 0; txt[i]; ++i)
         if (!_wcsicmp(e, txt[i])) return K_TEXT;
 
-    /* Anything with a registered Windows preview handler (PDF, Office, …). */
     if (HasPreviewHandler(path))
         return K_HANDLER;
 
@@ -579,6 +599,86 @@ static BOOL LoadIconFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
     return TRUE;
 }
 
+/* Process-local LRU of the last few full (provider-backed) Shell thumbnails.
+   Avoids re-invoking Office/Adobe providers when the same file is hovered or
+   previewed again within a short window. Cache-only / icon-only requests skip
+   this path entirely. */
+struct ShellThumbEntry {
+    WCHAR path[LONG_PATH];
+    int edge;
+    Gdiplus::Bitmap* bmp;
+    ULONGLONG tick;
+    FILETIME written;       /* a modified file must not show its old picture */
+};
+static ShellThumbEntry g_shellThumbLru[6] = {};
+static SRWLOCK g_shellThumbLock = SRWLOCK_INIT;
+
+static Gdiplus::Bitmap* ShellThumbLruGet(const WCHAR* path, int edge)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a = {};
+    GetFileAttributesExW(path, GetFileExInfoStandard, &a);
+    /* exclusive: a GDI+ bitmap cannot be cloned by two threads at once */
+    AcquireSRWLockExclusive(&g_shellThumbLock);
+    Gdiplus::Bitmap* hit = nullptr;
+    for (auto& e : g_shellThumbLru) {
+        if (e.bmp && e.edge >= edge && !_wcsicmp(e.path, path)
+            && !CompareFileTime(&e.written, &a.ftLastWriteTime)) {
+            /* Clone so the caller owns a private copy; the LRU keeps its own. */
+            try { hit = e.bmp->Clone(0, 0, (INT)e.bmp->GetWidth(), (INT)e.bmp->GetHeight(),
+                                     PixelFormat32bppPARGB); }
+            catch (...) { hit = nullptr; }
+            if (hit && hit->GetLastStatus() != Gdiplus::Ok) { delete hit; hit = nullptr; }
+            e.tick = GetTickCount64();
+            break;
+        }
+    }
+    ReleaseSRWLockExclusive(&g_shellThumbLock);
+    return hit;
+}
+
+static void ShellThumbLruPut(const WCHAR* path, int edge, Gdiplus::Bitmap* src)
+{
+    if (!src || !path || !*path) return;
+    const UINT sw = src->GetWidth(), sh = src->GetHeight();
+    /* Skip caching multi-megapixel surfaces — the caller keeps *out; the LRU
+       is only for quick re-hover / re-preview of typical 256–1280 thumbs. */
+    if (!sw || !sh || (ULONGLONG)sw * sh > 1600000ull) return;
+    Gdiplus::Bitmap* copy = nullptr;
+    try { copy = src->Clone(0, 0, (INT)sw, (INT)sh, PixelFormat32bppPARGB); }
+    catch (...) { copy = nullptr; }
+    if (!copy || copy->GetLastStatus() != Gdiplus::Ok) { delete copy; return; }
+
+    AcquireSRWLockExclusive(&g_shellThumbLock);
+    int victim = 0;
+    ULONGLONG oldest = g_shellThumbLru[0].tick;
+    for (int i = 0; i < 6; ++i) {
+        if (!g_shellThumbLru[i].bmp) { victim = i; break; }
+        if (g_shellThumbLru[i].tick < oldest) { oldest = g_shellThumbLru[i].tick; victim = i; }
+    }
+    delete g_shellThumbLru[victim].bmp;
+    g_shellThumbLru[victim].bmp = copy;
+    WIN32_FILE_ATTRIBUTE_DATA a = {};
+    GetFileAttributesExW(path, GetFileExInfoStandard, &a);
+    g_shellThumbLru[victim].written = a.ftLastWriteTime;
+    g_shellThumbLru[victim].edge = edge;
+    g_shellThumbLru[victim].tick = GetTickCount64();
+    wcsncpy_s(g_shellThumbLru[victim].path, path, _TRUNCATE);
+    ReleaseSRWLockExclusive(&g_shellThumbLock);
+}
+
+void ShellThumbCacheClear()
+{
+    AcquireSRWLockExclusive(&g_shellThumbLock);
+    for (auto& e : g_shellThumbLru) {
+        delete e.bmp;
+        e.bmp = nullptr;
+        e.path[0] = 0;
+        e.edge = 0;
+        e.tick = 0;
+    }
+    ReleaseSRWLockExclusive(&g_shellThumbLock);
+}
+
 /* Explorer thumbnail cache — fast for PDF/Office/ICO/images (same as shell). */
 BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
                         BOOL thumbOnly, BOOL cacheOnly, BOOL iconOnly)
@@ -586,6 +686,15 @@ BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
     if (!out) return FALSE;
     *out = nullptr;
     if (!path || !path[0]) return FALSE;
+
+    const int edge = maxEdge > 0 ? maxEdge : 1280;
+    /* Full provider requests: try the process-local LRU first. */
+    if (!cacheOnly && !iconOnly) {
+        if (Gdiplus::Bitmap* hit = ShellThumbLruGet(path, edge)) {
+            *out = hit;
+            return TRUE;
+        }
+    }
 
     IShellItem* psi = nullptr;
     if (FAILED(SHCreateItemFromParsingName(path, nullptr, IID_IShellItem, (void**)&psi)) || !psi)
@@ -596,7 +705,6 @@ BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
     psi->Release();
     if (FAILED(hr) || !fac) return FALSE;
 
-    const int edge = maxEdge > 0 ? maxEdge : 1280;
     SIZE sz = { edge, edge };
     HBITMAP hbmp = nullptr;
     /* BIGGERSIZEOK: allow larger; RESIZETOFIT: fit in box; INCACHEONLY would be faster but may miss.
@@ -628,6 +736,9 @@ BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
         delete bmp;
         return FALSE;
     }
+    /* Remember full provider results so a later hover/preview is free. */
+    if (!cacheOnly && !iconOnly)
+        ShellThumbLruPut(path, edge, bmp);
     *out = bmp;
     return TRUE;
 }
@@ -751,82 +862,34 @@ BOOL LoadOoxPackageThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEd
    far cheaper than decoding Photoshop's layered composite and works even
    when Windows has no PSD codec. A normal GDI+ bitmap is returned, so the
    existing image viewer, zoom and film strip need no PSD-specific code. */
-static BOOL MetafileToBitmap(HENHMETAFILE emf, double aspect, Gdiplus::Bitmap** out, int maxEdge)
+static bool ShrinkForRtf(const unsigned char* data, size_t n, std::string& out)
 {
-    if (!emf) return FALSE;
-    if (!(aspect > 0.1 && aspect < 10.0)) aspect = 4.0 / 3.0;
-    const int w = aspect >= 1.0 ? maxEdge : MaxVal(1, (int)(maxEdge * aspect));
-    const int h = aspect >= 1.0 ? MaxVal(1, (int)(maxEdge / aspect)) : maxEdge;
-    GdiplusEnsure();
-    Gdiplus::Bitmap* bmp = CreateGdipBitmap(w, h, PixelFormat32bppPARGB);
-    BOOL ok = FALSE;
-    if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
-        Gdiplus::Metafile mf(emf, FALSE);
-        Gdiplus::Graphics g(bmp);
+    Gdiplus::Bitmap* src = DecodeEmbeddedImage(data, n, 1280);
+    if (!src) return false;
+    bool ok = false;
+    const INT w = (INT)src->GetWidth(), h = (INT)src->GetHeight();
+    Gdiplus::Bitmap* flat = CreateGdipBitmap(w, h, PixelFormat24bppRGB);
+    IStream* stream = nullptr;
+    if (flat && flat->GetLastStatus() == Gdiplus::Ok &&
+        SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) {
+        Gdiplus::Graphics g(flat);
         g.Clear(Gdiplus::Color(255, 255, 255, 255));
-        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
-        ok = mf.GetLastStatus() == Gdiplus::Ok && g.DrawImage(&mf, 0, 0, w, h) == Gdiplus::Ok;
-    }
-    if (ok) *out = bmp; else delete bmp;
-    return ok;
-}
-
-BOOL LoadCfbThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
-{
-    if (!out) return FALSE;
-    *out = nullptr;
-    WCHAR lp[LONG_PATH];
-    if (!path || !ToLongPath(path, lp, LONG_PATH)) return FALSE;
-    HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    std::vector<unsigned char> d;
-    unsigned format = 0;
-    LARGE_INTEGER sz = {};
-    FileReadCache cache = {};
-    BOOL ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 0 &&
-              FileReadCacheInit(&cache, h, (ULONGLONG)sz.QuadPart) &&
-              CfbThumbnail(FileReadAtCached, &cache, (ULONGLONG)sz.QuadPart, d, format);
-    FileReadCacheDestroy(&cache);
-    CloseHandle(h);
-    if (!ok) return FALSE;
-
-    ok = FALSE;
-    if (format == CF_METAFILEPICT && d.size() > 8 + sizeof(METAHEADER)) {
-        short ext[3]; /* 16-bit METAFILEPICT: mm, xExt, yExt, hMF */
-        memcpy(ext, d.data(), sizeof(ext));
-        METAFILEPICT mp = { MM_ANISOTROPIC, ext[1], ext[2], nullptr };
-        HENHMETAFILE emf = SetWinMetaFileBits((UINT)(d.size() - 8), d.data() + 8, nullptr, &mp);
-        ok = MetafileToBitmap(emf, ext[2] ? (double)ext[1] / ext[2] : 0.0, out, maxEdge);
-        if (emf) DeleteEnhMetaFile(emf);
-    } else if (format == CF_ENHMETAFILE && d.size() > sizeof(ENHMETAHEADER)) {
-        HENHMETAFILE emf = SetEnhMetaFileBits((UINT)d.size(), d.data());
-        ENHMETAHEADER eh = {};
-        if (emf && GetEnhMetaFileHeader(emf, sizeof(eh), &eh)) {
-            const LONG fh = eh.rclFrame.bottom - eh.rclFrame.top;
-            ok = MetafileToBitmap(emf, fh ? (double)(eh.rclFrame.right - eh.rclFrame.left) / fh : 0.0,
-                                  out, maxEdge);
-        }
-        if (emf) DeleteEnhMetaFile(emf);
-    } else if (format == CF_DIB && d.size() > sizeof(BITMAPINFOHEADER) && d.size() < (8u << 20)) {
-        BITMAPINFOHEADER ih;
-        memcpy(&ih, d.data(), sizeof(ih));
-        if (ih.biSize >= sizeof(ih) && ih.biSize < d.size()) {
-            const DWORD colors = ih.biClrUsed ? ih.biClrUsed
-                               : ih.biBitCount <= 8 ? 1u << ih.biBitCount : 0;
-            const ULONGLONG bits = (ULONGLONG)ih.biSize + (ULONGLONG)colors * 4 +
-                (ih.biCompression == BI_BITFIELDS && ih.biSize == sizeof(ih) ? 12 : 0);
-            if (colors <= 256 && bits < d.size()) { /* wrap as a .bmp */
-                BITMAPFILEHEADER fh = {};
-                fh.bfType = 0x4D42;
-                fh.bfSize = (DWORD)(sizeof(fh) + d.size());
-                fh.bfOffBits = (DWORD)(sizeof(fh) + bits);
-                d.insert(d.begin(), (const unsigned char*)&fh, (const unsigned char*)&fh + sizeof(fh));
-                *out = DecodeEmbeddedImage(d.data(), d.size(), maxEdge);
-                ok = *out != nullptr;
+        g.DrawImage(src, 0, 0, w, h);
+        static const CLSID jpeg = { 0x557cf401, 0x1a04, 0x11d3, { 0x9a, 0x73, 0, 0, 0xf8, 0x1e, 0xf3, 0x2e } };
+        STATSTG st = {};
+        HGLOBAL mem = nullptr;
+        if (flat->Save(stream, &jpeg, nullptr) == Gdiplus::Ok &&
+            SUCCEEDED(stream->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0 &&
+            st.cbSize.QuadPart < (4u << 20) && SUCCEEDED(GetHGlobalFromStream(stream, &mem))) {
+            if (const char* p = (const char*)GlobalLock(mem)) {
+                try { out.assign(p, (size_t)st.cbSize.QuadPart); ok = true; } catch (...) { }
+                GlobalUnlock(mem);
             }
         }
     }
+    if (stream) stream->Release();
+    delete flat;
+    delete src;
     return ok;
 }
 
@@ -1021,7 +1084,9 @@ BOOL IsZipListPath(const WCHAR* path)
     static const WCHAR* exts[] = {
         L".zip", L".jar", L".apk", L".vsix", L".nupkg", L".whl", L".xpi", L".oxt",
         L".cbz", L".kmz", L".war", L".ear", L".appx", L".msix", L".appxbundle", L".msixbundle",
-        L".aab", L".ipa", L".xap", L".pk3",
+        L".aab", L".ipa", L".xap", L".pk3", L".aar", L".egg", L".crx",
+        /* OOXML packages we do not fully render — package listing is free */
+        L".vsdx", L".vsdm", L".vstx", L".vstm",
         nullptr
     };
     const WCHAR* e = PathFindExtensionW(path);
@@ -1037,7 +1102,8 @@ BOOL IsSheetPath(const WCHAR* path)
     static const WCHAR* exts[] = {
         L".xlsx", L".xlsm", L".xltx", L".xltm", L".xlam",
         L".xls", L".xlt", L".ods", L".ots", L".fods", L".csv", L".tsv", L".tab", L".psv", L".dsv",
-        L".dbf", L".accdb", L".mdb", L".ndjson", L".jsonl", L".json", nullptr
+        L".dbf", L".accdb", L".mdb", L".ndjson", L".jsonl", L".json",
+        L".slk", L".dif", nullptr
     };
     const size_t pathLen = wcslen(path);
     if ((pathLen >= 7 && !_wcsicmp(path + pathLen - 7, L".dbf.gz")) ||
@@ -1055,7 +1121,13 @@ int DocKindForPath(const WCHAR* path)
     static const struct { const WCHAR* ext; int k; } t[] = {
         { L".docx", DOC_DOCX }, { L".docm", DOC_DOCX }, { L".dotx", DOC_DOCX }, { L".dotm", DOC_DOCX },
         { L".odt", DOC_ODT }, { L".ott", DOC_ODT }, { L".fodt", DOC_ODT }, { L".odm", DOC_ODT }, { L".oth", DOC_ODT },
-        { L".rtf", DOC_RTF }, { L".md", DOC_MD }, { L".markdown", DOC_MD }, { L".fb2", DOC_FB2 },
+        { L".rtf", DOC_RTF }, { L".md", DOC_MD }, { L".markdown", DOC_MD },
+        { L".mdown", DOC_MD }, { L".mkd", DOC_MD }, { L".mkdn", DOC_MD }, { L".fb2", DOC_FB2 },
+        { L".doc", DOC_WORD97 }, { L".dot", DOC_WORD97 },
+        { L".ppt", DOC_PPT }, { L".pps", DOC_PPT }, { L".pot", DOC_PPT },
+        { L".pptx", DOC_PPTX }, { L".pptm", DOC_PPTX }, { L".ppsx", DOC_PPTX },
+        { L".ppsm", DOC_PPTX }, { L".potx", DOC_PPTX }, { L".potm", DOC_PPTX },
+        { L".sldx", DOC_PPTX }, { L".sldm", DOC_PPTX },
     };
     const WCHAR* e = PathFindExtensionW(path);
     for (const auto& x : t)
@@ -1081,6 +1153,7 @@ OoxKind OoxKindForPath(const WCHAR* path)
         { L".xlsx", OOX_SHEET }, { L".xlsm", OOX_SHEET }, { L".xltx", OOX_SHEET }, { L".xltm", OOX_SHEET }, { L".xlam", OOX_SHEET },
         { L".pptx", OOX_SLIDES },{ L".pptm", OOX_SLIDES },{ L".ppsx", OOX_SLIDES },{ L".ppsm", OOX_SLIDES },
         { L".potx", OOX_SLIDES },{ L".potm", OOX_SLIDES },{ L".ppam", OOX_SLIDES },
+        { L".sldx", OOX_SLIDES },{ L".sldm", OOX_SLIDES },
         { L".odt", OOX_ODF_TEXT },   { L".ott", OOX_ODF_TEXT },
         { L".odm", OOX_ODF_TEXT },   { L".oth", OOX_ODF_TEXT },
         { L".odc", OOX_ODF_TEXT },   { L".odf", OOX_ODF_TEXT }, /* chart / formula */
@@ -1095,6 +1168,7 @@ OoxKind OoxKindForPath(const WCHAR* path)
         { L".doc", OOX_DOC },
         { L".msg", OOX_MSG },
         { L".csv", OOX_CSV }, { L".tsv", OOX_CSV }, { L".tab", OOX_CSV }, { L".psv", OOX_CSV }, { L".dsv", OOX_CSV },
+        { L".slk", OOX_CSV }, { L".dif", OOX_CSV },
         { L".rtf", OOX_RTF },
         { L".eml", OOX_EML }, { L".mht", OOX_EML }, { L".mhtml", OOX_EML },
         { L".tar", OOX_TAR },
@@ -1760,6 +1834,27 @@ BOOL LoadSheetFile(const WCHAR* path, OoxSheet* s)
     return ok;
 }
 
+/* Last few converted documents. The prefetch worker fills it, so stepping to a
+   neighbouring DOC/PPT (or back) skips the whole conversion. */
+struct DocCached {
+    std::wstring path, info;
+    std::string rtf;
+    ULONGLONG size = 0, stamp = 0;
+    int pageTw = 0, marTw = 0;
+};
+static DocCached g_docCache[3];
+static unsigned g_docCacheNext = 0;
+static SRWLOCK g_docCacheLock = SRWLOCK_INIT;
+
+static BOOL DocStamp(const WCHAR* lp, ULONGLONG* size, ULONGLONG* stamp)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(lp, GetFileExInfoStandard, &a)) return FALSE;
+    *size = (ULONGLONG)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+    *stamp = (ULONGLONG)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime;
+    return TRUE;
+}
+
 BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marTw,
                 WCHAR* fmtInfo, size_t fmtCch)
 {
@@ -1769,7 +1864,31 @@ BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marT
     if (!doc) return FALSE;
     WCHAR lp[LONG_PATH];
     if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
-    const DWORD scanHint = (doc == DOC_DOCX || doc == DOC_ODT)
+    ULONGLONG fileSize = 0, fileStamp = 0;
+    const BOOL stamped = DocStamp(lp, &fileSize, &fileStamp);
+    if (stamped) {
+        BOOL hit = FALSE;
+        AcquireSRWLockShared(&g_docCacheLock);
+        for (const DocCached& c : g_docCache) {
+            if (c.rtf.empty() || c.size != fileSize || c.stamp != fileStamp ||
+                _wcsicmp(c.path.c_str(), path)) continue;
+            *out = (char*)HeapAlloc(GetProcessHeap(), 0, c.rtf.size() + 1);
+            if (*out) {
+                memcpy(*out, c.rtf.c_str(), c.rtf.size() + 1);
+                *n = c.rtf.size();
+                *pageTw = c.pageTw; *marTw = c.marTw;
+                if (fmtInfo && fmtCch) wcsncpy_s(fmtInfo, fmtCch, c.info.c_str(), _TRUNCATE);
+                hit = TRUE;
+            }
+            break;
+        }
+        ReleaseSRWLockShared(&g_docCacheLock);
+        if (hit) return TRUE;
+    }
+    const BOOL deck = doc == DOC_PPT || doc == DOC_PPTX;
+    g_officeShrink = ShrinkForRtf;
+    const BOOL random = doc == DOC_DOCX || doc == DOC_ODT || doc == DOC_WORD97 || deck;
+    const DWORD scanHint = random
         ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN;
     HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | scanHint, nullptr);
@@ -1778,17 +1897,16 @@ BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marT
     std::string rtf;
     BOOL ok = GetFileSizeEx(h, &sz) && sz.QuadPart > 0;
     FileReadCache cache = {};
-    const BOOL wantsCache = doc == DOC_DOCX || doc == DOC_ODT;
-    const BOOL cached = ok && wantsCache
+    const BOOL cached = ok && random
         ? FileReadCacheInit(&cache, h, (unsigned long long)sz.QuadPart) : FALSE;
     void* readCtx = cached ? (void*)&cache : (void*)h;
     auto readFn = cached ? FileReadAtCached : ReadAt;
     int pages = -1;
     if (ok) ok = OoxToRtf(readFn, readCtx, (unsigned long long)sz.QuadPart,
                           doc, rtf, pageTw, marTw,
-                          (doc == DOC_DOCX || doc == DOC_ODT) ? &pages : nullptr);
+                          random ? &pages : nullptr);
     if (ok && pages > 0 && fmtInfo && fmtCch)
-        swprintf_s(fmtInfo, fmtCch, L"%s: %d", Tr(L"Pages"), pages);
+        swprintf_s(fmtInfo, fmtCch, L"%s: %d", Tr(deck ? L"Slides" : L"Pages"), pages);
     if (cached) FileReadCacheDestroy(&cache);
     CloseHandle(h);
     if (!ok) return FALSE;
@@ -1796,6 +1914,217 @@ BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marT
     if (!*out) return FALSE;
     memcpy(*out, rtf.c_str(), rtf.size() + 1);
     *n = rtf.size();
+    /* Cache only modest RTF (≤4 MiB): three slots of huge decks blow the
+       working set; the file on disk is still a cold load away. */
+    if (stamped && rtf.size() <= (4u << 20)) {
+        try {
+            DocCached c;
+            c.path = path; c.size = fileSize; c.stamp = fileStamp;
+            c.pageTw = *pageTw; c.marTw = *marTw;
+            if (pages > 0) {
+                WCHAR info[64];
+                swprintf_s(info, _countof(info), L"%s: %d", Tr(deck ? L"Slides" : L"Pages"), pages);
+                c.info = info;
+            }
+            c.rtf.swap(rtf);
+            AcquireSRWLockExclusive(&g_docCacheLock);
+            g_docCache[g_docCacheNext++ % 3] = std::move(c);
+            ReleaseSRWLockExclusive(&g_docCacheLock);
+        } catch (...) { }
+    }
+    return TRUE;
+}
+
+/* ---------- .lnk / .torrent → synthetic text (no external deps) ---------- */
+
+static BOOL AllocTextCopy(const std::wstring& w, WCHAR** out, size_t* chars)
+{
+    *out = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, (w.size() + 1) * sizeof(WCHAR));
+    if (!*out) return FALSE;
+    if (!w.empty()) memcpy(*out, w.data(), w.size() * sizeof(WCHAR));
+    (*out)[w.size()] = 0;
+    *chars = w.size();
+    return TRUE;
+}
+
+static BOOL LoadLnkSummary(const WCHAR* path, WCHAR** out, size_t* chars,
+                           WCHAR* fmtInfo, size_t fmtCch)
+{
+    IShellLinkW* sl = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_IShellLinkW, (void**)&sl)) || !sl)
+        return FALSE;
+    IPersistFile* pf = nullptr;
+    BOOL ok = FALSE;
+    std::wstring body;
+    if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile, (void**)&pf)) && pf) {
+        if (SUCCEEDED(pf->Load(path, STGM_READ))) {
+            WCHAR target[LONG_PATH] = {}, args[1024] = {}, dir[LONG_PATH] = {}, desc[1024] = {};
+            WIN32_FIND_DATAW fd = {};
+            sl->GetPath(target, _countof(target), &fd, SLGP_RAWPATH);
+            if (!target[0]) sl->GetPath(target, _countof(target), &fd, 0);
+            sl->GetArguments(args, _countof(args));
+            sl->GetWorkingDirectory(dir, _countof(dir));
+            sl->GetDescription(desc, _countof(desc));
+            int show = 0; sl->GetShowCmd(&show);
+            body.reserve(512);
+            body += L"Windows Shortcut (.lnk)\r\n\r\n";
+            body += L"Target:\r\n  "; body += target[0] ? target : L"(unresolved)";
+            body += L"\r\n";
+            if (args[0]) { body += L"\r\nArguments:\r\n  "; body += args; body += L"\r\n"; }
+            if (dir[0])  { body += L"\r\nStart in:\r\n  "; body += dir; body += L"\r\n"; }
+            if (desc[0]) { body += L"\r\nComment:\r\n  "; body += desc; body += L"\r\n"; }
+            if (fd.cFileName[0] || fd.nFileSizeLow || fd.nFileSizeHigh) {
+                WCHAR sz[64]; FormatSizeW(((ULONGLONG)fd.nFileSizeHigh << 32) | fd.nFileSizeLow, sz, _countof(sz));
+                body += L"\r\nTarget size: "; body += sz; body += L"\r\n";
+            }
+            ok = AllocTextCopy(body, out, chars);
+            if (ok && fmtInfo && fmtCch) wcsncpy_s(fmtInfo, fmtCch, L"Shortcut", _TRUNCATE);
+        }
+        pf->Release();
+    }
+    sl->Release();
+    return ok;
+}
+
+/* Minimal bencode walk: only string/int/list/dict tokens we need for a card. */
+static bool BenStr(const char*& p, const char* end, std::string& s)
+{
+    if (p >= end || *p < '0' || *p > '9') return false;
+    size_t len = 0;
+    while (p < end && *p >= '0' && *p <= '9') { len = len * 10 + (size_t)(*p - '0'); if (len > (8u << 20)) return false; ++p; }
+    if (p >= end || *p != ':') return false;
+    ++p;
+    if ((size_t)(end - p) < len) return false;
+    s.assign(p, len); p += len;
+    return true;
+}
+static bool BenSkip(const char*& p, const char* end, int depth = 0)
+{
+    if (p >= end || depth > 32) return false; /* nested lists must not blow the stack */
+    if (*p >= '0' && *p <= '9') { std::string s; return BenStr(p, end, s); }
+    if (*p == 'i') {
+        ++p;
+        while (p < end && *p != 'e') ++p;
+        if (p >= end) return false; ++p; return true;
+    }
+    if (*p == 'l' || *p == 'd') {
+        const char term = *p; ++p;
+        if (term == 'd') {
+            while (p < end && *p != 'e') {
+                std::string k; if (!BenStr(p, end, k) || !BenSkip(p, end, depth + 1)) return false;
+            }
+        } else {
+            while (p < end && *p != 'e') { if (!BenSkip(p, end, depth + 1)) return false; }
+        }
+        if (p >= end || *p != 'e') return false; ++p; return true;
+    }
+    return false;
+}
+static bool BenInt(const char*& p, const char* end, long long& v)
+{
+    if (p >= end || *p != 'i') return false;
+    ++p; v = 0; bool neg = false;
+    if (p < end && *p == '-') { neg = true; ++p; }
+    if (p >= end || *p < '0' || *p > '9') return false;
+    while (p < end && *p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
+    if (p >= end || *p != 'e') return false; ++p;
+    if (neg) v = -v;
+    return true;
+}
+
+static BOOL LoadTorrentSummary(const WCHAR* path, WCHAR** out, size_t* chars,
+                               WCHAR* fmtInfo, size_t fmtCch)
+{
+    WCHAR lp[LONG_PATH];
+    if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    LARGE_INTEGER sz = {};
+    if (!GetFileSizeEx(h, &sz) || sz.QuadPart <= 0 || sz.QuadPart > (4ll << 20)) {
+        CloseHandle(h); return FALSE;
+    }
+    std::string raw((size_t)sz.QuadPart, '\0');
+    DWORD got = 0;
+    BOOL rd = ReadFile(h, &raw[0], (DWORD)raw.size(), &got, nullptr);
+    CloseHandle(h);
+    if (!rd || got < 2 || raw[0] != 'd') return FALSE;
+    raw.resize(got);
+    const char* p = raw.data();
+    const char* end = raw.data() + raw.size();
+    ++p; /* 'd' */
+    std::string announce, name;
+    long long length = -1, pieceLen = -1;
+    int fileCount = 0;
+    std::wstring body;
+    body += L"BitTorrent metainfo (.torrent)\r\n\r\n";
+    while (p < end && *p != 'e') {
+        std::string key;
+        if (!BenStr(p, end, key)) break;
+        if (key == "announce") {
+            std::string v; if (!BenStr(p, end, v)) break;
+            announce = v;
+        } else if (key == "info") {
+            if (p >= end || *p != 'd') { BenSkip(p, end); continue; }
+            ++p;
+            while (p < end && *p != 'e') {
+                std::string ik;
+                if (!BenStr(p, end, ik)) break;
+                if (ik == "name") {
+                    std::string v; if (!BenStr(p, end, v)) break;
+                    name = v;
+                } else if (ik == "length") {
+                    if (!BenInt(p, end, length)) break;
+                } else if (ik == "piece length") {
+                    if (!BenInt(p, end, pieceLen)) break;
+                } else if (ik == "files") {
+                    if (p >= end || *p != 'l') { BenSkip(p, end); continue; }
+                    ++p;
+                    while (p < end && *p != 'e') {
+                        if (*p == 'd') {
+                            ++p; ++fileCount;
+                            while (p < end && *p != 'e') {
+                                std::string fk; if (!BenStr(p, end, fk) || !BenSkip(p, end)) break;
+                            }
+                            if (p < end && *p == 'e') ++p;
+                        } else if (!BenSkip(p, end)) break;
+                    }
+                    if (p < end && *p == 'e') ++p;
+                } else if (!BenSkip(p, end)) break;
+            }
+            if (p < end && *p == 'e') ++p;
+        } else if (!BenSkip(p, end)) break;
+    }
+    auto utf8 = [](const std::string& s) -> std::wstring {
+        if (s.empty()) return {};
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+        if (n <= 0) n = MultiByteToWideChar(CP_ACP, 0, s.data(), (int)s.size(), nullptr, 0);
+        std::wstring w(n > 0 ? n : 0, 0);
+        if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+        if (w.empty() && !s.empty()) {
+            n = MultiByteToWideChar(CP_ACP, 0, s.data(), (int)s.size(), nullptr, 0);
+            w.resize(n > 0 ? n : 0);
+            if (n > 0) MultiByteToWideChar(CP_ACP, 0, s.data(), (int)s.size(), &w[0], n);
+        }
+        return w;
+    };
+    if (!name.empty()) { body += L"Name:\r\n  "; body += utf8(name); body += L"\r\n"; }
+    if (!announce.empty()) { body += L"\r\nAnnounce:\r\n  "; body += utf8(announce); body += L"\r\n"; }
+    if (length >= 0) {
+        WCHAR szBuf[64]; FormatSizeW((ULONGLONG)length, szBuf, _countof(szBuf));
+        body += L"\r\nSize: "; body += szBuf; body += L"\r\n";
+    }
+    if (fileCount > 0) {
+        WCHAR nbuf[32]; swprintf_s(nbuf, L"%d", fileCount);
+        body += L"Files: "; body += nbuf; body += L"\r\n";
+    }
+    if (pieceLen > 0) {
+        WCHAR szBuf[64]; FormatSizeW((ULONGLONG)pieceLen, szBuf, _countof(szBuf));
+        body += L"Piece length: "; body += szBuf; body += L"\r\n";
+    }
+    if (!AllocTextCopy(body, out, chars)) return FALSE;
+    if (fmtInfo && fmtCch) wcsncpy_s(fmtInfo, fmtCch, L"Torrent", _TRUNCATE);
     return TRUE;
 }
 
@@ -1805,6 +2134,11 @@ BOOL LoadTextFile(const WCHAR* path, WCHAR** out, size_t* chars,
     if (!out || !chars || !path || !path[0]) return FALSE;
     *out = nullptr; *chars = 0;
     if (fmtInfo && fmtCch) fmtInfo[0] = 0;
+    const WCHAR* ext = PathFindExtensionW(path);
+    if (ext && !_wcsicmp(ext, L".lnk"))
+        return LoadLnkSummary(path, out, chars, fmtInfo, fmtCch);
+    if (ext && !_wcsicmp(ext, L".torrent"))
+        return LoadTorrentSummary(path, out, chars, fmtInfo, fmtCch);
     WCHAR lp[LONG_PATH];
     if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
     const OoxKind kind = OoxKindForPath(path);
@@ -2235,4 +2569,45 @@ void ReadFileVersionInfo(const WCHAR* path, FileVersionInfo* vi)
         vi->valid = any;
     }
     HeapFree(GetProcessHeap(), 0, data);
+}
+
+/* Shared thumbnail order used by both the preview window and hover cards.
+   1. Explorer cache only (near-zero cost, never runs a provider).
+   2. Package-embedded thumbnail (OOXML/ODF docProps or Thumbnails/).
+   3. Own image decoders (WIC/GDI+/PSD/ICO) without Shell.
+   4. Leave *out as the best so far (may be a small cache hit). Caller may
+      then request a full provider thumbnail on a background job.
+   Never invokes the slow Office/Adobe thumbnail provider. */
+BOOL LoadQuickThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+{
+    if (!path || !out) return FALSE;
+    *out = nullptr;
+    const int edge = maxEdge > 0 ? maxEdge : 320;
+
+    /* 1. Cache-only Shell thumbnail — never starts a provider. */
+    if (LoadShellThumbnail(path, out, edge, TRUE, TRUE) && *out) {
+        /* Accept if reasonably sharp for the requested edge. */
+        if ((int)(*out)->GetWidth() * 5 >= edge * 4 ||
+            (int)(*out)->GetHeight() * 5 >= edge * 4)
+            return TRUE;
+    }
+
+    Gdiplus::Bitmap* own = nullptr;
+    const DWORD attr = GetFileAttributesW(path);
+    const DWORD cloud = FILE_ATTRIBUTE_OFFLINE | 0x00400000u /* RECALL_ON_DATA_ACCESS */;
+    if (attr != INVALID_FILE_ATTRIBUTES && !(attr & (cloud | FILE_ATTRIBUTE_DIRECTORY))) {
+        const WCHAR* e = PathFindExtensionW(path);
+        /* 2. Embedded package thumbnail (PPTX/DOCX/ODP/…). */
+        if (OoxKindForPath(path) != OOX_NONE)
+            LoadOoxPackageThumbnail(path, &own, edge);
+        /* 3. Own decoders for images / PSD. */
+        if (!own && e && (!_wcsicmp(e, L".psd") || IsImageKindPath(path)))
+            LoadImageFileNoShell(path, &own, edge);
+    }
+    if (own) {
+        delete *out;
+        *out = own;
+        return TRUE;
+    }
+    return *out != nullptr;
 }
