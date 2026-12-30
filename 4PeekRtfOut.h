@@ -75,7 +75,41 @@ struct OfficeRtf {
     bool Picture(const unsigned char* p, size_t n, long wTw, long hTw, long maxW)
     {
         unsigned pw = 0, ph = 0; bool png = false;
-        std::string shrunk;
+        std::string shrunk, bmpWrap;
+        /* Raw DIB (BI_* header first): legacy Office blips store it WITHOUT a
+           BMP file header — wrap one so GDI+/WIC can decode the bitmap. */
+        if (!IsPngOrJpeg(p, n) && n > 44) {
+            auto rd32 = [&](size_t at) {
+                return (unsigned)p[at] | (unsigned)p[at + 1] << 8
+                     | (unsigned)p[at + 2] << 16 | (unsigned)p[at + 3] << 24;
+            };
+            const unsigned bi = rd32(0);
+            const long wD = (long)(int)rd32(4), hD = (long)(int)rd32(8);
+            const unsigned planes = (unsigned)p[12] | (unsigned)p[13] << 8;
+            const unsigned bits = (unsigned)p[14] | (unsigned)p[15] << 8;
+            const unsigned comp = rd32(16);
+            const unsigned clrUsed = rd32(32);
+            if ((bi == 40 || bi == 52 || bi == 56 || bi == 64 || bi == 108 || bi == 124)
+                && wD > 0 && wD <= 20000 && hD != 0 && hD > -20000 && hD < 20000
+                && planes == 1
+                && (bits == 1 || bits == 4 || bits == 8 || bits == 16 || bits == 24 || bits == 32)
+                && (comp == 0 || comp == 3)) {
+                unsigned clr = clrUsed;
+                if (!clr && bits <= 8) clr = 1u << bits;
+                const unsigned offBits = 14u + bi + clr * 4u;
+                if (offBits < n) {
+                    bmpWrap.reserve(14 + n);
+                    bmpWrap += 'B'; bmpWrap += 'M';
+                    const unsigned fs = (unsigned)(14 + n);
+                    for (int i = 0; i < 4; ++i) bmpWrap += (char)(fs >> (8 * i));
+                    for (int i = 0; i < 4; ++i) bmpWrap += '\0';
+                    for (int i = 0; i < 4; ++i) bmpWrap += (char)(offBits >> (8 * i));
+                    bmpWrap.append((const char*)p, n);
+                    p = (const unsigned char*)bmpWrap.data();
+                    n = bmpWrap.size();
+                }
+            }
+        }
         /* Re-encode when: not PNG/JPEG, larger than 600 KiB, or size unknown. */
         if (!Full() && g_officeShrink && n && n <= (32u << 20) &&
             (!IsPngOrJpeg(p, n) || n > (600u << 10) || !ImageSize(p, n, pw, ph, png))) {
@@ -128,6 +162,8 @@ struct OfficeRtf {
             o += "\\red" + std::to_string(c & 255) + "\\green" + std::to_string((c >> 8) & 255) +
                  "\\blue" + std::to_string((c >> 16) & 255) + ";";
         o += "}";
+        /* one exact reservation: the body (hex pictures included) is the bulk */
+        o.reserve(o.size() + body.size() + 8);
         o += body;
         o += "}";
         return o;

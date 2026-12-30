@@ -675,7 +675,7 @@ const CodeLang* CodeLangForPath(const WCHAR* path)
     if (ExtIs(e, L"cs")) return &g_csh;
     if (ExtIs(e, L"js,mjs,cjs,ts,tsx,jsx,mts,cts")) return &g_js;
     if (ExtIs(e, L"py,pyw,pyi,pyx,pxd")) return &g_py;
-    if (ExtIs(e, L"json,geojson,jsonl,ndjson,ipynb,webmanifest")) return &g_json;
+    if (ExtIs(e, L"json,geojson,jsonl,ndjson,ipynb,webmanifest,har,topojson")) return &g_json;
     if (ExtIs(e, L"jsonc,json5")) return &g_jsonc;
     if (ExtIs(e, L"md,markdown,mdown,mkd,mkdn,mdx,rst,adoc,org,textile")) return &g_md;
     if (ExtIs(e, L"log,out,err,trace,stacktrace")) return &g_log;

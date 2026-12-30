@@ -5,6 +5,7 @@
  * viewport are kept. Uses the plain ABI COM interfaces, without C++/WinRT projections.
  */
 #include "4Peek.h"
+#include <stdarg.h>
 #include <roapi.h>
 #include <winstring.h>
 #include <combaseapi.h>
@@ -15,8 +16,59 @@
 #include <cmath>
 #include <new>
 
-#pragma comment(lib, "runtimeobject.lib")
-#pragma comment(lib, "shcore.lib")
+/* The WinRT + shcore entry points are resolved with LoadLibrary +
+   GetProcAddress: runtimeobject.lib/shcore.lib would put static imports of
+   Windows 8+ DLLs in the table (no start on Vista/7/8.0), and /DELAYLOAD
+   cannot be carried by a #pragma (LNK4229), so the project file lists nothing
+   to delay for these DLLs either — there are simply no imports to delay. */
+#pragma comment(lib, "delayimp.lib")
+
+/* Every WinRT/shcore entry point the viewer needs, resolved once. Windows 7
+   ships combase.dll without RoInitialize, so LoadLibrary alone is not enough;
+   resolving by name also keeps the static import table free of Windows 8+
+   DLLs (no /DELAYLOAD dance, no LNK4199, start on Vista/7/8.0 by
+   construction). */
+struct WinRtApi {
+    HRESULT (WINAPI* RoInitialize)(RO_INIT_TYPE);
+    void    (WINAPI* RoUninitialize)();
+    HRESULT (WINAPI* RoGetActivationFactory)(HSTRING, REFIID, void**);
+    HRESULT (WINAPI* RoActivateInstance)(HSTRING, IInspectable**);
+    HRESULT (WINAPI* WindowsCreateStringReference)(PCWSTR, UINT32, HSTRING_HEADER*, HSTRING*);
+    HRESULT (WINAPI* CreateRandomAccessStreamOverStream)(IStream*, BSOS_OPTIONS, REFIID, void**);
+};
+static WinRtApi g_rt = {};
+static volatile LONG g_rtState = 0; /* 0 unknown, 1 no, 2 yes */
+
+/* T is deduced from the destination pointer */
+template<typename T>
+static void Resolve(T& fn, HMODULE m, const char* name)
+{
+    fn = m ? reinterpret_cast<T>(reinterpret_cast<void*>(GetProcAddress(m, name))) : nullptr;
+}
+
+static BOOL WinRtAvailable()
+{
+    const LONG s = InterlockedCompareExchange(&g_rtState, 0, 0);
+    if (s) return s == 2;
+    BOOL ok = FALSE;
+    HMODULE cb = LoadLibraryW(L"combase.dll");
+    HMODULE sc = LoadLibraryW(L"shcore.dll");
+    if (cb) {
+        Resolve(g_rt.RoInitialize, cb, "RoInitialize");
+        Resolve(g_rt.RoUninitialize, cb, "RoUninitialize");
+        Resolve(g_rt.RoGetActivationFactory, cb, "RoGetActivationFactory");
+        Resolve(g_rt.RoActivateInstance, cb, "RoActivateInstance");
+        Resolve(g_rt.WindowsCreateStringReference, cb, "WindowsCreateStringReference");
+    }
+    if (sc)
+        Resolve(g_rt.CreateRandomAccessStreamOverStream, sc, "CreateRandomAccessStreamOverStream");
+    ok = g_rt.RoInitialize && g_rt.RoUninitialize && g_rt.RoGetActivationFactory
+        && g_rt.RoActivateInstance && g_rt.WindowsCreateStringReference
+        && g_rt.CreateRandomAccessStreamOverStream;
+    if (!ok) g_rt = {};
+    InterlockedExchange(&g_rtState, ok ? 2 : 1);
+    return ok;
+}
 
 namespace Pdf = ABI::Windows::Data::Pdf;
 namespace Wf  = ABI::Windows::Foundation;
@@ -46,12 +98,14 @@ struct PdfDoc {
     Pdf::IPdfDocument* doc;
     IStream* file;               /* must outlive doc */
     UINT   pages;
+    UINT   startPage;            /* first page with rendered content (white covers) */
     float* ratio;                /* height / width per page */
     long long* heightFenwick;    /* block heights + gaps; O(log blocks) page updates */
     UINT ratioBlocks;
     int cachedWidth;             /* width represented by the Fenwick height index */
     long long cachedTotalHeight;
     SRWLOCK lock;                /* guards slots, byte count, ratios and Fenwick index */
+    volatile LONG busyPre;       /* read-ahead lane; `busy` is the visible lane */
     size_t cachedBytes;
     struct { int page, width; PageImg* img; size_t bytes; } slot[PDF_SLOTS];
     double zoom;                 /* UI thread only */
@@ -127,25 +181,33 @@ static BOOL Await(Op* op, DWORD timeoutMs = 120000)
 
 static HRESULT Activate(const WCHAR* cls, REFIID iid, void** out, BOOL factory)
 {
+    if (!g_rt.RoGetActivationFactory) return E_FAIL; /* Vista/7/8.0 */
     HSTRING_HEADER hh; HSTRING h;
-    HRESULT hr = WindowsCreateStringReference(cls, (UINT32)wcslen(cls), &hh, &h);
+    HRESULT hr = g_rt.WindowsCreateStringReference(cls, (UINT32)wcslen(cls), &hh, &h);
     if (FAILED(hr)) return hr;
-    if (factory) return RoGetActivationFactory(h, iid, out);
+    if (factory) return g_rt.RoGetActivationFactory(h, iid, out);
     IInspectable* insp = nullptr;
-    hr = RoActivateInstance(h, &insp);
+    hr = g_rt.RoActivateInstance(h, &insp);
     if (FAILED(hr)) return hr;
     hr = insp->QueryInterface(iid, out);
     insp->Release();
     return hr;
 }
 
-/* keeps the MTA (and the agile WinRT objects) alive between pool jobs */
+/* keeps the MTA (and the agile WinRT objects) alive between pool jobs.
+   CoIncrementMTAUsage is Windows 8+: resolve it dynamically, Windows 7 and
+   Vista simply keep per-thread MTA initialization. */
 static void PinMta()
 {
     static volatile LONG state = 0;
     static CO_MTA_USAGE_COOKIE cookie = 0;
     if (InterlockedCompareExchange(&state, 1, 0) != 0) return;
-    if (SUCCEEDED(CoIncrementMTAUsage(&cookie))) InterlockedExchange(&state, 2);
+    typedef HRESULT (WINAPI *PFN_CoIncrementMTAUsage)(CO_MTA_USAGE_COOKIE*);
+    HMODULE cb = LoadLibraryW(L"combase.dll");
+    const PFN_CoIncrementMTAUsage p = cb
+        ? (PFN_CoIncrementMTAUsage)(void*)GetProcAddress(cb, "CoIncrementMTAUsage")
+        : nullptr;
+    if (p && SUCCEEDED(p(&cookie))) InterlockedExchange(&state, 2);
     else InterlockedExchange(&state, 0);
 }
 
@@ -238,6 +300,34 @@ static PageImg* BlankPage()
     return p;
 }
 
+/* Sample a dense grid of pixels and look for a flat surface. Windows.Data.Pdf
+   "succeeds" on encrypted/unusual files with a surface where every sampled
+   pixel is the same value; a real page always moves the sampled luminance
+   range — even a lone page number does. No ink-percentage rule: sparse pages
+   are real content and must open in our viewer, not in the slow handler. */
+static BOOL PageIsMostlyBlank(const PageImg* p)
+{
+    if (!p || !p->bits || p->w < 1 || p->h < 1) return TRUE;
+    const int bpp = p->hdr.info.bmiHeader.biBitCount;
+    if (bpp != 24 && bpp != 32) return FALSE;
+    const size_t stride = (((size_t)p->w * bpp + 31) / 32) * 4;
+    const int stepX = MaxVal(1, p->w / 48);
+    const int stepY = MaxVal(1, p->h / 48);
+    int total = 0, lo = 255, hi = 0;
+    for (int y = 0; y < p->h; y += stepY) {
+        const BYTE* row = p->bits + (size_t)y * stride;
+        /* bottom-up DIBs: still fine for sampling uniformity */
+        for (int x = 0; x < p->w; x += stepX) {
+            const BYTE* px = row + (size_t)x * (bpp / 8);
+            const int lum = (px[2] * 77 + px[1] * 151 + px[0] * 28) >> 8;
+            if (lum < lo) lo = lum;
+            if (lum > hi) hi = lum;
+            ++total;
+        }
+    }
+    return !total || hi - lo <= 8;
+}
+
 static PageImg* RenderPage(PdfDoc* d, UINT index, int width, float* ratio)
 {
     if (!d || !d->doc || !ratio || width < 1) return nullptr;
@@ -271,7 +361,8 @@ static PageImg* RenderPage(PdfDoc* d, UINT index, int width, float* ratio)
         if (SUCCEEDED(Activate(RuntimeClass_Windows_Data_Pdf_PdfPageRenderOptions,
                                __uuidof(Pdf::IPdfPageRenderOptions), (void**)&opt, FALSE)) && opt &&
             SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &mem)) && mem &&
-            SUCCEEDED(CreateRandomAccessStreamOverStream(mem, BSOS_DEFAULT,
+            g_rt.CreateRandomAccessStreamOverStream &&
+            SUCCEEDED(g_rt.CreateRandomAccessStreamOverStream(mem, BSOS_DEFAULT,
                                __uuidof(IRandomAccessStream), (void**)&ras)) && ras &&
             SUCCEEDED(opt->put_DestinationWidth((UINT32)targetW)) &&
             SUCCEEDED(opt->put_DestinationHeight((UINT32)targetH)) &&
@@ -308,6 +399,26 @@ UINT PdfPageCount(PdfDoc* d)
     return d ? d->pages : 0;
 }
 
+/* first page with rendered content (tooltip: "content from page N") */
+UINT PdfStartPage(PdfDoc* d)
+{
+    return d ? d->startPage : 0;
+}
+
+/* Scroll offset (zoom 1, before the first paint) that shows the first content
+   page. Uses the probe ratios; PdfPaint rebuilds the same layout from them. */
+int PdfStartScrollY(PdfDoc* d, int w)
+{
+    if (!d || !d->ratio || d->startPage <= 0) return 0;
+    AcquireSRWLockShared(&d->lock);
+    long long y = PDF_GAP;
+    const UINT n = MinVal(d->startPage, d->pages);
+    for (UINT i = 0; i < n; ++i)
+        y += (long long)MaxVal(1, (int)((double)MaxVal(50, w) * (double)d->ratio[i])) + PDF_GAP;
+    ReleaseSRWLockShared(&d->lock);
+    return (int)MinVal((long long)INT_MAX, y);
+}
+
 void PdfClose(PdfDoc* d)
 {
     if (!d) return;
@@ -317,6 +428,7 @@ void PdfClose(PdfDoc* d)
 
 PdfDoc* PdfOpen(const WCHAR* path, int width)
 {
+    if (!WinRtAvailable()) return nullptr; /* Vista/7/8.0: preview handler */
     PinMta();
     PdfDoc* d = (PdfDoc*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(PdfDoc));
     if (!d) return nullptr;
@@ -356,7 +468,8 @@ PdfDoc* PdfOpen(const WCHAR* path, int width)
     IRandomAccessStream* ras = nullptr;
     Wf::IAsyncOperation<Pdf::PdfDocument*>* op = nullptr;
     if (d->file &&
-        SUCCEEDED(CreateRandomAccessStreamOverStream(d->file, BSOS_DEFAULT, __uuidof(IRandomAccessStream), (void**)&ras)) &&
+        g_rt.CreateRandomAccessStreamOverStream &&
+        SUCCEEDED(g_rt.CreateRandomAccessStreamOverStream(d->file, BSOS_DEFAULT, __uuidof(IRandomAccessStream), (void**)&ras)) &&
         SUCCEEDED(Activate(RuntimeClass_Windows_Data_Pdf_PdfDocument,
                            __uuidof(Pdf::IPdfDocumentStatics), (void**)&st, TRUE)) &&
         SUCCEEDED(st->LoadFromStreamAsync(ras, &op)) &&
@@ -366,31 +479,108 @@ PdfDoc* PdfOpen(const WCHAR* path, int width)
     if (st) st->Release();
     if (ras) ras->Release();
 
-    if (d->doc && SUCCEEDED(d->doc->get_PageCount(&d->pages)) &&
-        d->pages > 0 && d->pages <= 100000) {
-        d->ratioBlocks = (d->pages + PDF_RATIO_BLOCK - 1) / PDF_RATIO_BLOCK;
-        d->ratio = (float*)HeapAlloc(GetProcessHeap(), 0, (size_t)d->pages * sizeof(float));
-        d->heightFenwick = (long long*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
-            ((size_t)d->ratioBlocks + 1) * sizeof(long long));
-        float r = 1.414f;
-        /* Match PdfPaint's render-width cap so the first page is reusable
-           immediately instead of being decoded again after the first paint. */
-        const int firstWidth = MinVal(MaxVal(100, width), 2200);
-        PageImg* first = d->ratio && d->heightFenwick
-            ? RenderPage(d, 0, firstWidth, &r) : nullptr;
-        if (first) {
-            for (UINT i = 0; i < d->pages; ++i) d->ratio[i] = r;
-            d->slot[0] = { 0, firstWidth, first, first->bytes };
-            d->cachedBytes = first->bytes;
-            return d;
-        }
-        FreePage(first);
+    if (!(d->doc && SUCCEEDED(d->doc->get_PageCount(&d->pages)) &&
+          d->pages > 0 && d->pages <= 100000)) {
+        PdfRelease(d);
+        return nullptr;
     }
+    d->ratioBlocks = (d->pages + PDF_RATIO_BLOCK - 1) / PDF_RATIO_BLOCK;
+    d->ratio = (float*)HeapAlloc(GetProcessHeap(), 0, (size_t)d->pages * sizeof(float));
+    d->heightFenwick = (long long*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
+        ((size_t)d->ratioBlocks + 1) * sizeof(long long));
+    if (!d->ratio || !d->heightFenwick) {
+        PdfRelease(d);
+        return nullptr;
+    }
+    for (UINT i = 0; i < d->pages; ++i) d->ratio[i] = 1.414f;
+    /* Match PdfPaint's render-width cap so the first page is reusable
+       immediately instead of being decoded again after the first paint. */
+    const int firstWidth = MinVal(MaxVal(100, width), 2200);
+
+    /* Common case first: page 0 at display width — exactly the render the
+       first paint needs, so a normal document costs one render, like before
+       the probing existed. Covers and scanned prefaces legitimately open with
+       a run of blank pages, while Windows.Data.Pdf answers an encrypted or
+       unusual file with a flat surface for EVERY page; the flat probe catches
+       that. Blank/flat pages continue with cheap low-resolution probes, in
+       order first, then positions sampled across the whole document, and only
+       then does the preview fall back to the system handler. */
+    int failures = 0;
+    BOOL content = FALSE;
+    float r = 0;
+    PageImg* pg = RenderPage(d, 0, firstWidth, &r);
+    if (pg) {
+        d->ratio[0] = r;
+        if (!PageIsMostlyBlank(pg)) {
+            d->startPage = 0;
+            content = TRUE;
+            if (d->cachedBytes + pg->bytes <= PDF_CACHE_MAX) {
+                d->slot[0] = { 0, firstWidth, pg, pg->bytes };
+                d->cachedBytes += pg->bytes;
+                pg = nullptr;
+            }
+        }
+        FreePage(pg); /* blank covers are not worth cache space */
+    } else
+        ++failures;
+
+    if (!content) {
+        UINT pos[15];
+        UINT nPos = 0;
+        for (UINT i = 1; i < MinVal(d->pages, 8u) && nPos < _countof(pos); ++i)
+            pos[nPos++] = i;
+        if (d->pages > 8) {
+            const UINT cand[] = {
+                d->pages / 4, d->pages / 2, d->pages * 3 / 4, d->pages - 1,
+                d->pages / 8, d->pages * 3 / 8, d->pages * 5 / 8, d->pages * 7 / 8 };
+            for (const UINT c : cand) {
+                if (c < 8 || c >= d->pages || nPos >= _countof(pos)) continue;
+                BOOL dup = FALSE;
+                for (UINT k = 0; k < nPos && !dup; ++k) dup = pos[k] == c;
+                if (!dup) pos[nPos++] = c;
+            }
+        }
+        const int probeW = MinVal(firstWidth, 320); /* blankness needs no detail */
+        for (UINT k = 0; k < nPos && !content; ++k) {
+            const UINT i = pos[k];
+            float r2 = 0;
+            PageImg* p2 = RenderPage(d, i, probeW, &r2);
+            if (!p2) {
+                if (++failures >= 6) break; /* GetPage keeps failing: broken */
+                continue;
+            }
+            d->ratio[i] = r2;
+            if (!PageIsMostlyBlank(p2)) {
+                d->startPage = i;
+                content = TRUE;
+            }
+            FreePage(p2); /* tiny probes are not worth cache space */
+        }
+        if (content && d->startPage > 0) {
+            /* the first content page at display width for the first paint */
+            float r3 = 0;
+            PageImg* p3 = RenderPage(d, d->startPage, firstWidth, &r3);
+            if (p3) {
+                d->ratio[d->startPage] = r3;
+                if (d->cachedBytes + p3->bytes <= PDF_CACHE_MAX) {
+                    for (auto& slot : d->slot) {
+                        if (slot.img) continue;
+                        slot = { (int)d->startPage, firstWidth, p3, p3->bytes };
+                        d->cachedBytes += p3->bytes;
+                        p3 = nullptr;
+                        break;
+                    }
+                }
+                FreePage(p3); /* kept nullptr when stored above */
+            }
+        }
+    }
+    if (content) return d;
     PdfRelease(d);
     return nullptr;
 }
 
-struct PageJob { PdfDoc* d; int page, width; HWND notify; };
+struct PageJob { PdfDoc* d; int page, width; HWND notify; BOOL pre; };
 
 static void PdfDropSlot(PdfDoc* d, int index)
 {
@@ -415,7 +605,7 @@ static DWORD WINAPI PageWorker(LPVOID param)
 {
     PageJob j = *(PageJob*)param;
     HeapFree(GetProcessHeap(), 0, param);
-    const HRESULT ro = RoInitialize(RO_INIT_MULTITHREADED);
+    const HRESULT ro = g_rt.RoInitialize ? g_rt.RoInitialize(RO_INIT_MULTITHREADED) : E_FAIL;
     float r = 0;
     BOOL stored = FALSE;
     PageImg* bmp = nullptr;
@@ -494,30 +684,35 @@ static DWORD WINAPI PageWorker(LPVOID param)
         ReleaseSRWLockExclusive(&j.d->lock);
     }
     FreePage(bmp); /* remains owned here when the document was closed or cache is full */
-    InterlockedExchange(&j.d->busy, 0);
+    InterlockedExchange(j.pre ? &j.d->busyPre : &j.d->busy, 0);
     if (stored && InterlockedCompareExchange(&j.d->dead, 0, 0) == 0)
         PostMessageW(j.notify, WM_PDF_PAGE, 0, 0);
     PdfRelease(j.d);
-    if (SUCCEEDED(ro)) RoUninitialize();
+    if (SUCCEEDED(ro) && g_rt.RoUninitialize) g_rt.RoUninitialize();
     return 0;
 }
 
-static void QueuePage(PdfDoc* d, int page, int width, HWND notify)
+/* Two lanes, one render each: a visible page never queues behind the
+   read-ahead (and vice versa), so PgDn answers with the next page already
+   warming while the current one renders. */
+static void QueuePage(PdfDoc* d, int page, int width, HWND notify, BOOL pre)
 {
-    if (!d || InterlockedCompareExchange(&d->dead, 0, 0) != 0 || InterlockedCompareExchange(&d->busy, 1, 0)) return; /* one at a time */
+    if (!d || InterlockedCompareExchange(&d->dead, 0, 0) != 0) return;
+    volatile LONG* lane = pre ? &d->busyPre : &d->busy;
+    if (InterlockedCompareExchange(lane, 1, 0)) return;
     PageJob* j = (PageJob*)HeapAlloc(GetProcessHeap(), 0, sizeof(PageJob));
     if (j) {
-        *j = { d, page, width, notify };
+        *j = { d, page, width, notify, pre };
         InterlockedIncrement(&d->ref);
-        if (QueueUserWorkItem(PageWorker, j, WT_EXECUTEDEFAULT)) return;
+        if (QueueUserWorkItem(PageWorker, j, WT_EXECUTELONGFUNCTION)) return;
         HeapFree(GetProcessHeap(), 0, j);
-        /* Drop the worker reference only after resetting busy. PdfClose may
-           have released the owner's reference while this job was pending. */
-        InterlockedExchange(&d->busy, 0);
+        /* Drop the worker reference only after resetting the lane. PdfClose
+           may have released the owner's reference while this job was pending. */
+        InterlockedExchange(lane, 0);
         PdfRelease(d);
         return;
     }
-    InterlockedExchange(&d->busy, 0);
+    InterlockedExchange(lane, 0);
 }
 
 int PdfPageWidth(const RECT& cr, int dpi)
@@ -656,28 +851,30 @@ void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scr
     ReleaseSRWLockShared(&d->lock);
     /* Read ahead only if it fits next to the visible pages. Otherwise it evicts
        one of them, which is re-rendered, which evicts the read-ahead: forever. */
+    BOOL pre = FALSE;
     if (want < 0 && after >= 0 && after < (int)d->pages && shown < PDF_SLOTS) {
         const double px = (double)renderW * (double)renderW * (double)afterRatio;
-        if (shownBytes + (size_t)(MinVal(px, 8000000.0) * 4.0) <= PDF_CACHE_MAX) want = after;
+        if (shownBytes + (size_t)(MinVal(px, 8000000.0) * 4.0) <= PDF_CACHE_MAX) { want = after; pre = TRUE; }
     }
-    if (want >= 0) QueuePage(d, want, renderW, notify);
+    if (want >= 0) QueuePage(d, want, renderW, notify, pre);
 }
 
 /* loads Windows.Data.Pdf.dll ahead of the first Space */
 static DWORD WINAPI WarmPdf(LPVOID)
 {
     PinMta();
-    const HRESULT ro = RoInitialize(RO_INIT_MULTITHREADED);
+    const HRESULT ro = g_rt.RoInitialize ? g_rt.RoInitialize(RO_INIT_MULTITHREADED) : E_FAIL;
     Pdf::IPdfDocumentStatics* st = nullptr;
     if (SUCCEEDED(Activate(RuntimeClass_Windows_Data_Pdf_PdfDocument,
                            __uuidof(Pdf::IPdfDocumentStatics), (void**)&st, TRUE)) && st)
         st->Release();
     GdiplusEnsure();
-    if (SUCCEEDED(ro)) RoUninitialize();
+    if (SUCCEEDED(ro) && g_rt.RoUninitialize) g_rt.RoUninitialize();
     return 0;
 }
 
 void PdfWarm()
 {
+    if (!WinRtAvailable()) return; /* nothing to warm without WinRT */
     QueueUserWorkItem(WarmPdf, nullptr, WT_EXECUTEDEFAULT);
 }

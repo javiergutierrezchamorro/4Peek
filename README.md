@@ -1,6 +1,6 @@
 # 4Peek — Instant File Preview for Windows
 
-**Current source version: 1.12**
+**Current source version: 1.48**
 
 **Select a file. Press `Space`. Preview it. Press `Space` again to get back to work.**
 
@@ -20,7 +20,12 @@ scrolls the existing backbuffer, and keyboard ownership is resolved from one
 foreground-window query per hook event. The PDF viewer indexes page heights with
 a Fenwick tree so asynchronously discovered page sizes update the long-document
 scroll model without rewriting every later page prefix. Decoded PDF page bitmaps
-are kept under a bounded cache budget.
+are kept under a bounded cache budget, and the blank-page probe renders at
+320 px so it costs a fraction of a full page and stores nothing in the cache.
+A normal document still costs exactly one render: page 0 is decoded at display
+width first, and the cheap probes only run when that page is blank or flat.
+Decoded images are pre-scaled to their on-screen size by the load worker, so
+the first paint is a single blend instead of a UI-thread resample.
 
 ## Why 4Peek?
 
@@ -64,9 +69,9 @@ NDJSON and JSONL records are displayed as rows and columns, with object keys map
 - **Rich text and writing:** RTF, Markdown, FB2, ODT, OTT, ODM, OTH and flat OpenDocument text (FODT).
 - **Spreadsheets and tables:** XLSX, XLSM, XLTX, XLTM, XLAM, legacy XLS/XLT (BIFF5/8), ODS/OTS, flat ODS (FODS), dBase/FoxPro DBF, GZIP-compressed DBF (`.dbf.gz`/`.dbf.gzip`), NDJSON/JSONL and Access ACCDB/MDB. Legacy XLS uses a native OLE/CFB and BIFF reader. DBF and compressed DBF use a built-in reader and the same Excel-style grid (up to 2,000 records and 60 fields per preview; memo/binary payloads are identified but not expanded). NDJSON maps object keys to columns and each record to a row; `.json` files containing line-delimited records are recognized too, nested values remain JSON and invalid records are retained in a `$raw` column. ACCDB/MDB databases are browsed table by table through the Microsoft Access ODBC driver when that optional, architecture-matched driver is installed; no Access application is launched. Install the Access Database Engine / Microsoft Access ODBC driver matching the 4Peek process architecture (x86, x64 or ARM64, where Microsoft provides it). The driver is not bundled, and database availability depends on the installed ODBC driver.
 - **Delimited data:** CSV, TSV, TAB, PSV and DSV. Comma, semicolon, tab and pipe separators are detected automatically; quoted fields are supported.
-- **Presentations:** PPTX, PPTM, PPSX, PPSM, POTX, POTM, PPAM and legacy PPT/PPS/POT. The built-in reader extracts slide titles and text. For PPTX/ODF packages, 4Peek also tries the Explorer thumbnail cache and the thumbnail embedded in the package before asking the registered Windows thumbnail provider. Legacy PPT/PPS/POT relies on the Explorer cache or an installed Windows thumbnail provider for its slide image. This gives a fast first-slide visual where a thumbnail is available without bundling PowerPoint. It is not a full slide-deck renderer and falls back to extracted text when no thumbnail source is available.
+- **Presentations:** PPTX, PPTM, PPSX, PPSM, POTX, POTM, PPAM and legacy PPT/PPS/POT. The built-in reader shows every slide with its title, body text, lists, tables, speaker notes and pictures — with the real bullet characters, colours and sizes and the actual numbering styles (1., a), A., i., I.) of the deck. ODP/OTP presentations open in the same document view with a "n / total" header per slide. Text colours are resolved through the theme (scheme colours with their luminance/shade/tint transforms), run fonts, underline, strike and capital styles and paragraph line spacing are honoured, and the document page mirrors the real slide size. PPTX decks also show SmartArt diagram text and the cached data of charts (title, series and categories as a table); legacy PPT picks up each picture's real shape size from its anchor. For PPTX/ODF packages, 4Peek also tries the Explorer thumbnail cache and the thumbnail embedded in the package before asking the registered Windows thumbnail provider. Legacy PPT/PPS/POT relies on the Explorer cache or an installed Windows thumbnail provider for its slide image. This gives a fast first-slide visual where a thumbnail is available without bundling PowerPoint. It is not a full slide-deck renderer and falls back to extracted text when no thumbnail source is available.
 - **OpenDocument:** ODT/OTT/ODM/OTH, ODS/OTS, ODP/OTP, ODG/OTG and the flat XML variants FODT/FODS/FODP/FODG.
-- **PDF:** native page rendering through Windows PDF APIs, continuous scrolling and zoom.
+- **PDF:** native page rendering through Windows PDF APIs, continuous scrolling and zoom. Documents that open with a run of blank cover pages stay in the native viewer: cheap low-resolution probes across the whole document (not just the first pages) find the first page with real content, and the system preview handler is only used when the built-in renderer produces no content anywhere.
 - **Email:** MSG, EML, MHT and MHTML, including common encoded headers and message bodies. Attachments are not launched.
 - **Ebooks:** EPUB reading-order text.
 
@@ -80,6 +85,8 @@ JSON documents are automatically pretty-printed when they contain valid JSON; ob
 
 ### Folders and archives
 
+- **Executables:** EXE, DLL, SCR and other PE files (SYS, OCX, CPL, DRV, EFI, MUI, FON, PYD, ...) show the Explorer-style details card — icon, dates, version resource — enriched with a PE header block below it: machine and subsystem, link time, linker, entry point, security flags, named data directories, .NET flavour, imports and exports, resources, the PDB path, the section list with permissions and sampled entropy, and any overlay appended after the last section.
+- **Opaque binaries:** files without a reader (.bin/.dat/.sav/.pak and similar) show a hex dump of the first 8 KiB with offsets and an ASCII gutter in the text view.
 - **Folders:** an Explorer-style listing with breadcrumbs, file/folder counts, sortable and resizable columns, Shell icons and metadata.
 - **ZIP-compatible packages:** ZIP, JAR, APK, VSIX, NUPKG, WHL, XPI, OXT, CBZ, KMZ, WAR, EAR, APPX/MSIX families, AAB, IPA, XAP and other supported ZIP containers.
 - **TAR and GZIP:** TAR archive content listing; standalone GZ/GZIP files are decompressed for text preview. TGZ and TAR.GZ archives are decompressed with the built-in ZIP-family DEFLATE engine and passed directly to the existing TAR lister. Decompression is memory-bounded (64 MiB input/output ceiling for archive previews) and validates the GZIP header and trailer checksum when the full payload fits.
@@ -102,7 +109,7 @@ The preview window is designed to feel at home on modern Windows:
 - **Open with** to launch the file only when you explicitly choose to.
 - **Pin** to keep the preview's size and position and hold it above other windows.
 - Automatic image sizing with DPI-aware frame measurements, file-type-specific window icons and dark/light theme, Windows 11 rounded corners and metadata tooltips.
-- A clickable film strip for quick navigation through neighbouring files.
+- A clickable film strip for quick navigation through neighbouring files — including folders and archive packages, which the left/right arrows open like any other entry.
 - Drag and drop: one dropped file opens directly; multiple dropped files become a navigation list.
 - Hover cards in Explorer show a thumbnail and file details; hover and press Space to preview even when the file is not selected.
 - Delete moves a file to the Recycle Bin, with an optional confirmation.
@@ -140,6 +147,27 @@ The tray **Options** dialog exposes the main behaviour and appearance settings: 
 The **Check for updates automatically** option is enabled by default. 4Peek checks the official architecture-specific GitHub continuous release in the background, no more than once every seven days. You can also choose **Check for updates** from the tray menu or press **Check now** in Options.
 
 The updater uses Windows WinHTTP and 4Peek's existing ZIP reader. It checks the executable architecture and Windows version resource, refuses equal or older versions, stages the executable and language catalogues as temporary files, and installs them on the next launch. The user's `4Peek.ini` is not replaced. Network access is only used for an update check; 4Peek does not require an online connection for normal previewing.
+
+## Compatibility
+
+4Peek targets Windows 10 and Windows 11. The WinRT/shcore DLLs are
+delay-loaded with an entry-point probe, so the executable starts on Windows
+Vista, 7 and 8.0 as well: there the built-in PDF renderer (Windows.Data.Pdf,
+8.1+) is skipped and PDF previews go through the registered preview handler,
+`CoIncrementMTAUsage` is resolved dynamically, and folder enumeration falls
+back to classic `FindFirstFile` on Vista. Hover cards use UIA, so they need
+Windows 7 or newer. Windows 8.1 runs everything except the DWM dark-mode
+attribute and per-monitor DPI. Compiling with `/arch:AVX` on x64 was evaluated
+and rejected: it would drop pre-2011 CPUs for no measurable gain, since the
+heavy pixel work runs inside WIC/GDI+/Windows codecs.
+
+File managers other than Explorer are supported by window class: Everything,
+Directory Opus and Total Commander are built in, and other applications (for
+example SpeedCommander, which has no stable public class name) can be added
+with `[Settings] ExtraWindows=class1;class2` in 4Peek.ini. When the manager
+runs elevated, 4Peek must run elevated too — UIPI blocks the selection read
+and the hover UIA queries otherwise, and 4Peek says so in its tray tooltip
+instead of failing silently.
 
 ## Build from source
 

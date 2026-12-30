@@ -151,6 +151,7 @@ static const Str g_en[] = {
     { L"Find",        L"Search text (Ctrl+F)" },
     { L"FindPh",      L"Type to search \x2026 Enter: next \x2022 Esc: close" },
     { L"NoSelection", L"No file selected in Explorer" },
+    { L"ElevatedNote", L"is elevated \x2014 run 4Peek as administrator to preview there" },
     { L"HoverHint",   L"Space \x2014 open preview" },
     { L"TipTheme",    L"Follow Windows, or force light/dark for the preview window, title bar, strip and hover cards." },
     { L"TipLang",     L"Interface language. Automatic follows the system language; English is built in; the others load the matching 4Peek-*.ini next to the EXE." },
@@ -477,6 +478,12 @@ void LoadSettings()
     g_settings.HoverCards = !!g_settings.HoverCards;
     g_settings.Language = MaxVal(0, MinVal(1 + (int)_countof(g_langs), g_settings.Language));
     g_settings.UpdateCheck = !!g_settings.UpdateCheck;
+
+    /* extra file-manager window classes for Space + hover (INI-only, no UI) */
+    WCHAR extra[512] = {};
+    GetPrivateProfileStringW(L"Settings", L"ExtraWindows", L"", extra,
+                             (DWORD)_countof(extra), p);
+    HookSetExtraWindows(extra);
 }
 
 /* lister column widths ([List] in 4Peek.ini), 96-dpi pixels */
@@ -576,6 +583,25 @@ static void TrayAdd(HWND hwnd)
     if (!g_nid.hIcon) g_nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wcscpy_s(g_nid.szTip, APP_NAME L" " APP_VERSION);
     Shell_NotifyIconW(NIM_ADD, &g_nid);
+}
+
+/* tray-thread only: tooltip note (e.g. "Everything is elevated — …") */
+static WCHAR g_trayNote[192] = {};
+
+void TrayNoteApply(const WCHAR* note)
+{
+    if (!note) note = L"";
+    if (!wcscmp(note, g_trayNote)) return;
+    wcsncpy_s(g_trayNote, note, _TRUNCATE);
+    WCHAR tip[128];
+    if (g_trayNote[0])
+        _snwprintf_s(tip, _countof(tip), _TRUNCATE, L"%ls %ls \x2014 %ls",
+                     APP_NAME, APP_VERSION, g_trayNote);
+    else
+        swprintf_s(tip, L"%ls %ls", APP_NAME, APP_VERSION);
+    g_nid.uFlags |= NIF_TIP;
+    wcsncpy_s(g_nid.szTip, tip, _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &g_nid);
 }
 
 static void TrayDel() { Shell_NotifyIconW(NIM_DELETE, &g_nid); }
@@ -925,8 +951,18 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             HookSetOpen(TRUE);
             HoverHide();
             ViewerShow(g_path);
+            TraySetNote(L""); /* preview worked: any stale elevation note goes */
         } else {
             HookSetOpen(FALSE);
+        }
+        return 0;
+    }
+    case WM_APP_SET_NOTE: {
+        /* hover thread: heap-allocated tooltip note (empty string clears) */
+        WCHAR* note = (WCHAR*)lp;
+        if (note) {
+            TrayNoteApply(note);
+            HeapFree(GetProcessHeap(), 0, note);
         }
         return 0;
     }
@@ -1234,7 +1270,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
     g_hInst = hInst;
     INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
     InitCommonControlsEx(&icc);
-    const HRESULT mainCo = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    /* OleInitialize, NOT CoInitializeEx(COINIT_DISABLE_OLE1DDE): the RichEdit
+       document view embeds RTF \pict objects through the OLE static-object
+       path (OleCreateStaticFromData / OLESTREAM conversion), which the
+       DISABLE_OLE1DDE flag switches off — every slide/DOC image then vanished
+       while the text kept working. OleInitialize is the proper host init for
+       a process that hosts RichEdit (STA + OLE1/DDE compatibility layer). */
+    const HRESULT mainCo = OleInitialize(nullptr);
     if (FAILED(mainCo)) { CloseHandle(mtx); return 1; }
     /* GDI+ starts lazily on first image — keeps idle tray WS low. */
 
@@ -1253,7 +1295,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
     g_hwndTray = CreateWindowExW(WS_EX_TOOLWINDOW, APP_CLASS_TRAY, APP_NAME,
         WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, hInst, nullptr);
     if (!g_hwndTray) {
-        if (SUCCEEDED(mainCo)) CoUninitialize();
+        if (SUCCEEDED(mainCo)) OleUninitialize();
         if (mtx) CloseHandle(mtx);
         return 1;
     }
@@ -1279,7 +1321,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
 
     /* GdiplusRelease is intentionally not called: pool workers may still be
        decoding at quit time — the OS reclaims GDI+ with the process. */
-    if (SUCCEEDED(mainCo)) CoUninitialize();
+    if (SUCCEEDED(mainCo)) OleUninitialize();
     if (mtx) CloseHandle(mtx);
     return 0;
 }

@@ -10,6 +10,7 @@
  */
 #include <map>
 #include <algorithm>
+#include <cmath>
 #include "4PeekRtfOut.h"
 #include "4PeekOoxml.h"
 #include <string.h>
@@ -583,7 +584,7 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
             curName.clear();
             if (inSheet && named < names.size()) curName = names[named];
             ++named; /* chart / macro sheets also consume a BOUNDSHEET slot */
-            if (out.grids.size() >= 16) { more = true; inSheet = false; }
+            if (out.names.size() >= 16) { more = true; inSheet = false; }
             formulaStringPending = false;
             break;
         }
@@ -707,7 +708,7 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
         i += 4 + len;
     }
     if (inSheet) FlushSheet();
-    return !out.grids.empty();
+    return !out.names.empty();
 }
 
 /* ---------- Outlook .msg ---------- */

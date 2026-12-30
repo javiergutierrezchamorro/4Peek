@@ -125,7 +125,13 @@ static DWORD CALLBACK DocStreamIn(DWORD_PTR cookie, LPBYTE buf, LONG cb, LONG* d
 
 static BOOL DocCreate(HWND hwnd, const char* rtf, size_t n)
 {
-    static HMODULE msftedit = LoadLibraryExW(L"msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    /* LOAD_LIBRARY_SEARCH_SYSTEM32 is a Windows 8+ flag: Vista and 7 fall
+       back to the standard search (msftedit.dll lives in System32 anyway). */
+    static HMODULE msftedit = [] {
+        HMODULE m = LoadLibraryExW(L"msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!m) m = LoadLibraryW(L"msftedit.dll");
+        return m;
+    }();
     DocDestroy();
     if (!msftedit || !rtf) return FALSE;
     g_hDoc = CreateWindowExW(0, L"RICHEDIT50W", L"",
@@ -143,9 +149,65 @@ static BOOL DocCreate(HWND hwnd, const char* rtf, size_t n)
     RevokeDragDrop(g_hDoc);
     DragAcceptFiles(g_hDoc, TRUE);
     DocPlace(hwnd); /* width first: the text is laid out once */
-    DocStream s = { rtf, n };
+    /* msftedit does not reliably draw \pict\pngblip / jpegblip coming from RTF:
+       swap each one for a text mark, then insert the real picture there with
+       EM_INSERTIMAGE (Windows 8+). RichEdit also has no hex left to parse. */
+    struct Pic { std::string data; long w, h; };
+    std::vector<Pic> pics;
+    std::string lean;
+    if (g_docNoOle.ownRtf) {
+        const std::string_view all(rtf, n);
+        size_t done = 0, at = 0;
+        while ((at = all.find("{\\pict\\", at)) != std::string_view::npos) {
+            const size_t wg = all.find("\\picwgoal", at), hg = all.find("\\pichgoal", at), end = all.find('}', at);
+            if (end == std::string_view::npos) break;
+            if (wg == std::string_view::npos || hg == std::string_view::npos || wg > end || hg > end) { at = end; continue; }
+            Pic p = { std::string(), atol(rtf + wg + 9), atol(rtf + hg + 9) };
+            size_t i = all.find(' ', hg + 9); /* the hex run follows the \pichgoal value */
+            if (i == std::string_view::npos || i > end) i = end;
+            while (i < end && rtf[i] == ' ') ++i;
+            p.data.resize((end - i) / 2);
+            for (size_t k = 0; k < p.data.size(); ++k) {
+                const int a = rtf[i + k * 2], b = rtf[i + k * 2 + 1];
+                p.data[k] = (char)(((a <= '9' ? a - '0' : a - 'a' + 10) << 4) | (b <= '9' ? b - '0' : b - 'a' + 10));
+            }
+            lean.append(rtf + done, at - done);
+            lean += "@@4pk" + std::to_string(pics.size()) + "@@";
+            pics.push_back(std::move(p));
+            done = at = end + 1;
+        }
+        if (!pics.empty()) lean.append(rtf + done, n - done);
+    }
+    DocStream s = { pics.empty() ? rtf : lean.data(), pics.empty() ? n : lean.size() };
     EDITSTREAM es = { (DWORD_PTR)&s, 0, DocStreamIn };
     SendMessageW(g_hDoc, EM_STREAMIN, SF_RTF, (LPARAM)&es);
+    if (!pics.empty()) {
+        /* same layout as RICHEDIT_IMAGE_PARAMETERS */
+        struct { LONG xWidth, yHeight, Ascent, Type; LPCWSTR alt; IStream* stream; } ip;
+        SendMessageW(g_hDoc, EM_SETREADONLY, FALSE, 0);
+        LONG from = 0;
+        for (size_t k = 0; k < pics.size(); ++k) {
+            WCHAR mark[24];
+            swprintf_s(mark, L"@@4pk%u@@", (unsigned)k);
+            FINDTEXTEXW f = {};
+            f.chrg.cpMin = from; f.chrg.cpMax = -1;
+            f.lpstrText = mark;
+            if (SendMessageW(g_hDoc, EM_FINDTEXTEXW, FR_DOWN, (LPARAM)&f) < 0) continue;
+            from = f.chrgText.cpMin;
+            SendMessageW(g_hDoc, EM_EXSETSEL, 0, (LPARAM)&f.chrgText);
+            ip.xWidth = MulDiv(pics[k].w, 127, 72); /* twips -> HIMETRIC */
+            ip.yHeight = MulDiv(pics[k].h, 127, 72);
+            ip.Ascent = ip.yHeight;
+            ip.Type = TA_BASELINE;
+            ip.alt = L"";
+            ip.stream = SHCreateMemStream((const BYTE*)pics[k].data.data(), (UINT)pics[k].data.size());
+            if (!ip.stream || SendMessageW(g_hDoc, WM_USER + 314 /* EM_INSERTIMAGE */, 0, (LPARAM)&ip) != S_OK)
+                SendMessageW(g_hDoc, EM_REPLACESEL, FALSE, (LPARAM)L"[image]");
+            if (ip.stream) ip.stream->Release();
+            std::string().swap(pics[k].data);
+        }
+        SendMessageW(g_hDoc, EM_SETREADONLY, TRUE, 0);
+    }
     CHARRANGE top = { 0, 0 };
     SendMessageW(g_hDoc, EM_EXSETSEL, 0, (LPARAM)&top);
     SendMessageW(g_hDoc, WM_VSCROLL, SB_TOP, 0);

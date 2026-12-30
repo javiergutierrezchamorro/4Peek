@@ -202,7 +202,36 @@ static void DocFonts(const std::vector<u8>& t, u32 fc, u32 lcb, std::vector<std:
 
 /* ---------- pictures (OfficeArt blips) ---------- */
 
-/* first PNG/JPEG blip inside a record tree */
+/* The record type (0xF018..0xF02A: EMF/WMF/PICT/JPEG/PNG/DIB/GIF/TIFF builds)
+   only narrows the search; the bytes decide. One or two UIDs + tag precede the
+   image. PNG/JPEG/GIF go as-is; EMF/WMF are rasterized by g_officeShrink. */
+static bool BlipBytes(const u8* p, size_t n, const u8*& img, size_t& len)
+{
+    for (const size_t skip : { (size_t)17, (size_t)33 }) {
+        if (n <= skip) break;
+        const u8* d = p + skip;
+        const size_t m = n - skip;
+        if (m > 24 && d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G') {
+            img = d; len = m; return true;
+        }
+        if (m > 4 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) {
+            img = d; len = m; return true;
+        }
+        if (m > 14 && d[0] == 'G' && d[1] == 'I' && d[2] == 'F' && d[3] == '8') {
+            img = d; len = m; return true;
+        }
+        /* EMF: iType==1 with a sane header size. WMF: mtType 1/2, header 9. */
+        if (m > 44 && R32(d) == 1 && R32(d + 4) >= 40 && R32(d + 4) <= m) {
+            img = d; len = m; return true;
+        }
+        if (m > 22 && R16(d) >= 1 && R16(d) <= 2 && R16(d + 2) == 9) {
+            img = d; len = m; return true;
+        }
+    }
+    return false;
+}
+
+/* first decodable blip inside a record tree */
 static bool FindBlip(const u8* p, size_t n, const u8*& img, size_t& len, int depth = 0)
 {
     size_t i = 0;
@@ -211,12 +240,17 @@ static bool FindBlip(const u8* p, size_t n, const u8*& img, size_t& len, int dep
         const size_t cb = R32(p + i + 4);
         if (cb > n - i - 8) return false;
         const u8* body = p + i + 8;
-        if (type == 0xF01D || type == 0xF01E || type == 0xF02A || type == 0xF029) {
-            const size_t skip = ((vi >> 4) & 1) ? 33 : 17; /* one or two UIDs + tag */
-            if (cb > skip) { img = body + skip; len = cb - skip; return true; }
+        if (type >= 0xF018 && type <= 0xF02A) {
+            if (BlipBytes(body, cb, img, len)) return true;
         } else if (type == 0xF007) { /* FBSE with the blip embedded */
-            if (cb > 36 && 36u + body[33] < cb &&
-                FindBlip(body + 36 + body[33], cb - 36 - body[33], img, len, depth + 1)) return true;
+            /* nameLen sits at 33; the blip follows the name (some writers pad
+               two bytes) — try both, the magic sniff decides */
+            if (cb > 34) {
+                const size_t nameN = body[33];
+                for (const size_t at : { 34u + nameN, 36u + nameN }) {
+                    if (at < cb && FindBlip(body + at, cb - at, img, len, depth + 1)) return true;
+                }
+            }
         } else if ((vi & 0xF) == 0xF) {
             if (FindBlip(body, cb, img, len, depth + 1)) return true;
         }
@@ -438,12 +472,14 @@ static void PptTree(const u8* p, size_t n, F&& f, int depth = 0)
 
 static void PptPara(OfficeRtf& r, const std::wstring& text, bool title)
 {
+    /* PowerPoint's master defaults: titles 44 pt, first body level 28 pt —
+       the old 18/12 pt looked nothing like the real deck */
     size_t a = 0;
     while (a <= text.size()) {
         size_t b = text.find(L'\n', a);
         if (b == std::wstring::npos) b = text.size();
         if (b > a) {
-            r.Cmd(title ? "\\pard\\sa120\\b\\fs36 " : "\\pard\\li360\\fi-240\\sa60\\fs24 \\u8226?\\tab ");
+            r.Cmd(title ? "\\pard\\sa120\\b\\fs88 " : "\\pard\\li360\\fi-240\\sa60\\fs56 \\u8226?\\tab ");
             for (size_t k = a; k < b; ++k) r.Text(text[k]);
             r.Cmd("\\b0\\par\n");
         }
@@ -451,7 +487,7 @@ static void PptPara(OfficeRtf& r, const std::wstring& text, bool title)
     }
 }
 
-static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int* slides)
+static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int* slides, int* picsOut = nullptr)
 {
     std::vector<u8> d, pics;
     if (!c.Stream(L"PowerPoint Document", d)) return false;
@@ -461,6 +497,7 @@ static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int*
     std::vector<u32> ids;                  /* slides in show order */
     std::vector<std::vector<std::pair<bool, std::wstring>>> outline;
     std::vector<u32> blips;                /* picture store: offsets into Pictures */
+    long slidePtW = 0;                     /* slide width in points, from DocumentAtom */
     int textType = 1; bool slideList = false;
     for (size_t at = 0; at + 8 <= d.size(); ) {
         PptRec top;
@@ -480,7 +517,15 @@ static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int*
                 if (cb > top.n - i - 8) break;
                 const u8* body = top.body + i + 8;
                 slideList = type == 0x0FF0 && (vi >> 4) == 0;
-                if (slideList) {
+                if (type == 0x03E9 && (vi & 0xF) != 0xF && cb >= 8) {
+                    /* DocumentAtom: slide width/height in points; a few
+                       writers use master units (1/576 in, 8 per point) */
+                    const long x = (long)(int)R32(body), y = (long)(int)R32(body + 4);
+                    long px = 0;
+                    if (x >= 72 && x <= 10080 && y >= 72 && y <= 10080) px = x;
+                    else if (x > 10080 && x <= 80640 && y >= 576 && y <= 80640) px = x / 8;
+                    if (px) slidePtW = px;
+                } else if (slideList) {
                     PptTree(body, cb, [&](u16, u16 t, const u8* b, size_t n) {
                         if (t == 0x03F3 && n >= 4 && ids.size() < 500) { ids.push_back(R32(b)); outline.emplace_back(); textType = 1; }
                         else if (t == 0x0F9F && n >= 4) textType = (int)R32(b);
@@ -504,8 +549,10 @@ static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int*
     if (ids.empty()) return false;
 
     OfficeRtf r;
-    *pageTw = 12240; *marTw = 720;
-    const long maxW = 9000;
+    /* the page mirrors the slide size (20 twips per point), like PowerPoint */
+    *pageTw = slidePtW ? (int)std::min(57600L, slidePtW * 20) : 12240;
+    *marTw = 720;
+    const long maxW = *pageTw - 1440;
     for (size_t s = 0; s < ids.size() && !r.Full(); ++s) {
         r.Cmd("\\pard\\sb240\\sa120\\brdrb\\brdrs\\brdrw10\\fs18 ");
         r.Num("", (long)(s + 1));
@@ -519,6 +566,10 @@ static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int*
         if (it == persist.end() || !PptAt(d, it->second, slide) || slide.type != 0x03EE) continue;
         std::vector<u32> shown;
         int kind = 1; /* TextHeaderAtom: 0 and 6 are titles */
+        /* last ClientAnchor of the current shape: the box in master units
+           (1/576 in, so 8 units = 1 point). Field order varies by writer. */
+        bool aOk = false;
+        short a0 = 0, a1 = 0, a2 = 0, a3 = 0;
         PptTree(slide.body, slide.n, [&](u16 vi, u16 t, const u8* b, size_t n) {
             if (t == 0x0F9F && n >= 4) kind = (int)R32(b);
             else if (t == 0x0FA0 || t == 0x0FA8) { /* free text boxes live in the slide itself */
@@ -527,6 +578,11 @@ static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int*
                 else Cp1252(x, b, n);
                 PptPara(r, x, kind == 0 || kind == 6);
                 kind = 1;
+            } else if (t == 0xF00A && (vi & 0xF) != 0xF) aOk = false; /* new shape */
+            else if (t == 0xF010 && n >= 8 && (vi & 0xF) != 0xF) {    /* ClientAnchor */
+                a0 = (short)R16(b); a1 = (short)R16(b + 2);
+                a2 = (short)R16(b + 4); a3 = (short)R16(b + 6);
+                aOk = true;
             } else if (t == 0xF00B) {          /* shape properties: 0x104 = picture */
                 const size_t props = std::min<size_t>(vi >> 4, n / 6);
                 for (size_t k = 0; k < props; ++k) {
@@ -539,8 +595,22 @@ static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int*
                     const size_t off = blips[idx - 1];
                     const u8* img = nullptr; size_t len = 0;
                     if (FindBlip(pics.data() + off, pics.size() - off, img, len)) {
+                        /* Real shape size when the anchor is usable: pick the
+                           (width, height) pairing whose aspect matches the
+                           bitmap — also covers flipped/rotated shapes. */
+                        long wTw = 0, hTw = 0;
+                        unsigned pw = 0, ph = 0; bool png2 = false;
+                        if (aOk && OfficeRtf::ImageSize(img, len, pw, ph, png2) && pw && ph) {
+                            const int c1 = abs(a2 - a1), c2 = abs(a3 - a0);
+                            const int c3 = abs(a3 - a1), c4 = abs(a2 - a0);
+                            const double target = (double)pw / (double)ph;
+                            const double da = c2 ? fabs((double)c1 / c2 - target) : 1e9;
+                            const double db = c4 ? fabs((double)c3 / c4 - target) : 1e9;
+                            const long wU = da <= db ? c1 : c3, hU = da <= db ? c2 : c4;
+                            if (wU > 0 && hU > 0) { wTw = wU * 20 / 8; hTw = hU * 20 / 8; }
+                        }
                         r.Cmd("\\pard\\qc ");
-                        if (r.Picture(img, len, 0, 0, maxW)) r.Cmd("\\par\n");
+                        if (r.Picture(img, len, wTw, hTw, maxW)) { if (picsOut) ++*picsOut; r.Cmd("\\par\n"); }
                     }
                 }
             }
@@ -552,12 +622,13 @@ static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int*
 }
 
 bool CfbToRtf(OoxRead read, void* ctx, unsigned long long size, bool presentation,
-              std::string& rtf, int* pageTw, int* marTw, int* slides)
+              std::string& rtf, int* pageTw, int* marTw, int* slides, int* pics)
 {
     try {
         Cfb c;
         c.read = read; c.ctx = ctx; c.size = size;
         if (!c.Open()) return false;
-        return presentation ? PptRtf(c, rtf, pageTw, marTw, slides) : WordRtf(c, rtf, pageTw, marTw);
+        return presentation ? PptRtf(c, rtf, pageTw, marTw, slides, pics)
+                            : WordRtf(c, rtf, pageTw, marTw);
     } catch (...) { return false; }
 }

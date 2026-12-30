@@ -21,6 +21,7 @@
 #endif
 #include <vector>
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <array>
 #include <unordered_map>
@@ -415,6 +416,7 @@ static void TrimGrid(Grid& g)
     }
     for (auto& r : g)
         if (r.size() > keep) r.resize(keep);
+    while (!g.empty() && g.back().empty()) g.pop_back(); /* rows that only had blank cells */
 }
 
 /* "A".."Z","AA".. — 0-based column index */
@@ -494,21 +496,39 @@ static void EmitDim(std::wstring& o, wchar_t c)
     o += L'\x10';
 }
 
-/* push one parsed sheet into the shared structure (the Ctrl+F index stays
-   lazy — OoxEnsureFindText — because a maximal workbook held ~230 MB up front) */
+/* pack one parsed sheet into the shared text block; each row of the source
+   grid is released as soon as it is copied */
 static void AddSheet(OoxSheet& s, const std::wstring& name, Grid& g, bool more)
 {
     TrimGrid(g);
-    s.sheetCellStart.push_back(s.cellCount);
-    std::vector<int> rc;
-    rc.reserve(g.size());
-    int cells = 0;
-    for (auto& r : g) { rc.push_back((int)r.size()); cells += (int)r.size(); }
-    s.rowCells.push_back(std::move(rc));
-    s.grids.push_back(std::move(g));
+    size_t cells = 0, chars = 0;
+    for (auto& r : g) { cells += r.size(); for (auto& c : r) chars += c.size() + 1; }
+    int n = s.cellOff.empty() ? 0 : (int)s.cellOff.size() - 1;
+    if (!s.cellOff.empty()) s.cellOff.pop_back(); /* end sentinel */
+    s.sheetCellStart.push_back(n);
+    s.text.reserve(s.text.size() + chars);
+    s.cellOff.reserve(s.cellOff.size() + cells + 1);
+    std::vector<int> rs;
+    rs.reserve(g.size() + 1);
+    int cols = 0;
+    for (auto& r : g) {
+        rs.push_back(n);
+        cols = std::max(cols, (int)r.size());
+        for (auto& c : r) {
+            s.cellOff.push_back((int)s.text.size());
+            s.text.append(c.c_str()); /* up to the first NUL, as it is painted */
+            s.text += L'\0';
+            ++n;
+        }
+        std::vector<std::wstring>().swap(r);
+    }
+    rs.push_back(n);
+    s.cellOff.push_back((int)s.text.size());
+    s.rowStart.push_back(std::move(rs));
+    s.sheetCols.push_back(cols);
     s.names.push_back(name);
     s.trunc.push_back(more ? 1 : 0);
-    s.cellCount += cells;
+    Grid().swap(g);
 }
 
 
@@ -939,7 +959,7 @@ static bool OdfSheet(const std::string& doc, OoxSheet& s)
             continue;
         }
         if (!t.close) {
-            if (n == "table" && !inTable && s.grids.size() >= 16) return sheets > 0;
+            if (n == "table" && !inTable && s.names.size() >= 16) return sheets > 0;
             if (n == "table" && !inTable) {
                 inTable = true;
                 grid.clear(); row.clear(); curName.clear();
@@ -959,6 +979,11 @@ static bool OdfSheet(const std::string& doc, OoxSheet& s)
                 vnum = Attr(t, "office:value");
                 vdate = Attr(t, "office:date-value");
                 vbool = Attr(t, "office:boolean-value");
+                if (t.empty) { /* <table:table-cell/> has no end tag: keep the column */
+                    const int rep = std::max(1, std::min(64, atoi(Attr(t, "table:number-columns-repeated").c_str())));
+                    for (int r = 0; r < rep && (int)row.size() < (int)MAX_COLS; ++r) row.emplace_back();
+                    cellv = false;
+                }
             }
             continue;
         }
@@ -1237,7 +1262,7 @@ static bool NdjsonToGrid(const WCHAR* text, size_t chars, OoxSheet& sheet)
     }
     sheet.firstRowNames = true;
     AddSheet(sheet, L"NDJSON", grid, more);
-    return !sheet.grids.empty();
+    return !sheet.names.empty();
 }
 
 /* ---------- CSV / TSV ---------- */
@@ -2081,11 +2106,12 @@ static bool DocPropsFromZip(Zip& z, OoxKind kind, int* pages, int* slides);
 
 /* shared with the CFB reader (4PeekCfb.cpp) and the word/odf text tables */
 bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
-              std::string& rtf, int* pageTw, int* marTw, int* pages)
+              std::string& rtf, int* pageTw, int* marTw, int* pages, int* pics)
 {
     try {
         *pageTw = 11906; *marTw = 1440;
         if (pages) *pages = -1;
+        if (pics) *pics = -1;
         Zip z;
         z.read = read; z.ctx = ctx; z.size = size;
         if (doc == DOC_DOCX) {
@@ -2094,9 +2120,10 @@ bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
             return true;
         }
         if (doc == DOC_PPTX) {
-            int n = -1;
-            if (!z.Open() || !PptxRtf(z, rtf, pageTw, marTw, &n)) return false;
+            int n = -1, p = 0;
+            if (!z.Open() || !PptxRtf(z, rtf, pageTw, marTw, &n, &p)) return false;
             if (pages) *pages = n;
+            if (pics) *pics = p;
             return true;
         }
         if (doc == DOC_WORD97 || doc == DOC_PPT) {
@@ -2110,12 +2137,13 @@ bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
                 rtf.swap(d);
                 return true;
             }
-            return CfbToRtf(read, ctx, size, doc == DOC_PPT, rtf, pageTw, marTw, pages);
+            return CfbToRtf(read, ctx, size, doc == DOC_PPT, rtf, pageTw, marTw, pages, pics);
         }
-        if (doc == DOC_ODT && z.Open()) {
+        if ((doc == DOC_ODT || doc == DOC_ODP) && z.Open()) {
             const std::string c = z.Part("content.xml", 24u << 20);
             const bool ok = !c.empty() && OdtRtf(z.Part("styles.xml", 8u << 20), c, &z, rtf, pageTw, marTw);
-            if (ok && pages) DocPropsFromZip(z, OOX_ODF_TEXT, pages, nullptr);
+            if (ok && pages)
+                DocPropsFromZip(z, doc == DOC_ODP ? OOX_ODF_SLIDES : OOX_ODF_TEXT, pages, nullptr);
             return ok;
         }
         if (!size || size > (24u << 20)) return false;
@@ -2137,25 +2165,6 @@ void OoxSheetAdd(OoxSheet& s, const std::wstring& name, OoxGrid& g, bool more)
 }
 
 /* build the joined cell text + offsets on the first Ctrl+F */
-void OoxEnsureFindText(OoxSheet& s)
-{
-    if (s.findBuilt) return;
-    s.findBuilt = true;
-    try {
-        const size_t cap = 8u << 20; /* chars — bounds the find index */
-        for (size_t si = 0; si < s.grids.size(); ++si) {
-            const OoxGrid& G = s.grids[si];
-            for (size_t r = 0; r < G.size(); ++r)
-                for (size_t c = 0; c < G[r].size(); ++c) {
-                    s.cellOff.push_back((int)s.text.size());
-                    s.text += G[r][c];
-                    s.text += L'\n';
-                    if (s.text.size() >= cap) return;
-                }
-        }
-    } catch (...) { s.text.clear(); s.cellOff.clear(); }
-}
-
 void OoxGridEmit(std::wstring& o, const OoxGrid& g, size_t maxChars,
                  bool gutter, bool rules)
 {
@@ -2350,7 +2359,7 @@ bool OoxSheetToGrid(OoxRead read, void* ctx, unsigned long long size,
             if (doc.empty()) return false;
             ok = OdfSheet(doc, out);
         }
-        return ok && !out.grids.empty();
+        return ok && !out.names.empty();
     } catch (...) { return false; }
 }
 

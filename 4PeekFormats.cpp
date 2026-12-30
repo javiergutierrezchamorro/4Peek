@@ -7,6 +7,7 @@
 #include <propsys.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include <stddef.h>
 #include <string>
 #include <vector>
@@ -112,14 +113,31 @@ static void WicAddExt(const WCHAR* e)
     ++g_wicExtN;
 }
 
+/* Process-wide WIC factory. Creating it costs a COM activation per call, and
+   the decoders ran one CoCreateInstance per image plus another in the EXIF
+   pass. The factory object is agile (thread-safe); like GDI+ it lives until
+   the process ends. */
+static IWICImagingFactory* WicFactory()
+{
+    static IWICImagingFactory* g_wicFac = nullptr;
+    IWICImagingFactory* f = g_wicFac;
+    if (f) return f;
+    IWICImagingFactory* made = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&made))) || !made)
+        return nullptr;
+    InterlockedCompareExchangePointer(reinterpret_cast<volatile PVOID*>(&g_wicFac), made, nullptr);
+    f = g_wicFac;
+    if (f != made) made->Release(); /* another thread won the race */
+    return f;
+}
+
 static void WicProbeCodecs()
 {
     g_wicExtN = 0;
 
-    IWICImagingFactory* fac = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&fac))) || !fac)
-        return;
+    IWICImagingFactory* fac = WicFactory();
+    if (!fac) return;
 
     IEnumUnknown* en = nullptr;
     if (SUCCEEDED(fac->CreateComponentEnumerator(WICDecoder, WICComponentEnumerateDefault, &en)) && en) {
@@ -146,7 +164,6 @@ static void WicProbeCodecs()
         }
         en->Release();
     }
-    fac->Release();
 }
 
 static BOOL WicKnowsExt(const WCHAR* e)
@@ -254,6 +271,10 @@ Kind DetectKind(const WCHAR* path)
         L".coffee", L".pug", L".hbs", L".ejs", L".twig", L".erb", L".elm", L".purs", L".cr", L".raku", L".d",
         L".nsi", L".iss", L".awk", L".sed", L".rake", L".gemspec",
         L".asp", L".aspx", L".jsp", L".hta", L".t",
+        L".cjs", L".mts", L".cts", L".pyi", L".pyx", L".pxd", L".ipynb", L".webmanifest", L".har", L".topojson",
+        L".inl", L".ipp", L".tpp", L".ixx", L".cu", L".cuh", L".hlsli", L".vert", L".frag", L".geom", L".tesc", L".tese", L".comp",
+        L".bash", L".ksh", L".perl", L".pp", L".lpr", L".bi", L".mdx", L".mdown", L".mkd", L".mkdn", L".org", L".textile",
+        L".vcxproj", L".filters", L".axaml", L".fxml", L".storyboard", L".xib", L".nuspec", L".appxmanifest",
         nullptr
     };
     for (int i = 0; txt[i]; ++i)
@@ -267,33 +288,50 @@ Kind DetectKind(const WCHAR* path)
 
 /* ---------- WIC decode → Gdiplus::Bitmap (scaled) ---------- */
 
-static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+/* orientOut: EXIF orientation taken from the already-open frame, so the old
+   second decoder + CoCreateInstance per image disappear. */
+static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, int* orientOut)
 {
     *out = nullptr;
+    if (orientOut) *orientOut = 0;
     /* The decoder returns a GDI+ Bitmap, even though the pixels are decoded by
        WIC. Do not rely on an earlier viewer startup path to initialize GDI+. */
     GdiplusEnsure();
 
-    IWICImagingFactory* fac = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                IID_PPV_ARGS(&fac))) || !fac)
-        return FALSE;
+    IWICImagingFactory* fac = WicFactory();
+    if (!fac) return FALSE;
 
     WCHAR lp[LONG_PATH];
-    if (!ToLongPath(path, lp, LONG_PATH)) { fac->Release(); return FALSE; }
+    if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
     IWICBitmapDecoder* dec = nullptr;
     HRESULT hr = fac->CreateDecoderFromFilename(lp, nullptr, GENERIC_READ,
         WICDecodeMetadataCacheOnDemand, &dec);
-    if (FAILED(hr) || !dec) { fac->Release(); return FALSE; }
+    if (FAILED(hr) || !dec) return FALSE;
 
     IWICBitmapFrameDecode* frame = nullptr;
     if (FAILED(dec->GetFrame(0, &frame)) || !frame) {
-        dec->Release(); fac->Release(); return FALSE;
+        dec->Release(); return FALSE;
     }
 
     UINT fw = 0, fh = 0;
     if (FAILED(frame->GetSize(&fw, &fh)) || fw == 0 || fh == 0) {
-        frame->Release(); dec->Release(); fac->Release(); return FALSE;
+        frame->Release(); dec->Release(); return FALSE;
+    }
+
+    /* EXIF orientation from the same frame: header metadata only. */
+    if (orientOut) {
+        IWICMetadataQueryReader* qr = nullptr;
+        if (SUCCEEDED(frame->GetMetadataQueryReader(&qr)) && qr) {
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            if (SUCCEEDED(qr->GetMetadataByName(L"System.Photo.Orientation", &pv))) {
+                if (pv.vt == VT_UI2) *orientOut = (int)pv.uiVal;
+                else if (pv.vt == VT_I2) *orientOut = (int)pv.iVal;
+                else if (pv.vt == VT_UI4) *orientOut = (int)pv.ulVal;
+                PropVariantClear(&pv);
+            }
+            qr->Release();
+        }
     }
 
     UINT dw = fw, dh = fh;
@@ -305,6 +343,8 @@ static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
     }
     IWICBitmapSource* src = frame; /* borrowed; do not Release until end path */
     IWICBitmapScaler* scaler = nullptr;
+    IWICBitmapFlipRotator* rot1 = nullptr;
+    IWICBitmapFlipRotator* rot2 = nullptr;
     IWICFormatConverter* conv = nullptr;
     BOOL ok = FALSE;
 
@@ -316,6 +356,43 @@ static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
             if (scaler) { scaler->Release(); scaler = nullptr; }
             dw = fw; dh = fh;
             src = frame;
+        }
+    }
+
+    /* EXIF orientation fused into the pipeline: chained flip/rotators replace
+       the whole-bitmap RotateFlip pass the caller used to run per photo (and
+       give hover cards and prefetch the same rotation for free). Rotations
+       swap the output dimensions, so dw/dh follow the transform. */
+    const int rot = orientOut ? *orientOut : 0;
+    if (rot >= 2 && rot <= 8) {
+        auto chain = [&](WICBitmapTransformOptions t) -> BOOL {
+            IWICBitmapFlipRotator* f = nullptr;
+            if (FAILED(fac->CreateBitmapFlipRotator(&f)) || !f) return FALSE;
+            if (FAILED(f->Initialize(src, t))) { f->Release(); return FALSE; }
+            src = f;
+            if (!rot1) rot1 = f;
+            else if (!rot2) rot2 = f;
+            return TRUE;
+        };
+        BOOL applied = TRUE;
+        switch (rot) {
+        case 2: applied = chain(WICBitmapTransformFlipHorizontal); break;
+        case 3: applied = chain(WICBitmapTransformRotate180); break;
+        case 4: applied = chain(WICBitmapTransformFlipVertical); break;
+        case 5: applied = chain(WICBitmapTransformRotate90) && chain(WICBitmapTransformFlipHorizontal); break;
+        case 6: applied = chain(WICBitmapTransformRotate90); break;
+        case 7: applied = chain(WICBitmapTransformRotate90) && chain(WICBitmapTransformFlipVertical); break;
+        case 8: applied = chain(WICBitmapTransformRotate270); break;
+        default: applied = FALSE; break;
+        }
+        if (applied) {
+            if (rot >= 5) { const UINT t = dw; dw = dh; dh = t; } /* 90/270 rotate */
+            if (orientOut) *orientOut = 0; /* baked into the pixels */
+        } else {
+            /* unusable transform: fall back to the caller's RotateFlip */
+            if (rot1) { rot1->Release(); rot1 = nullptr; }
+            if (rot2) { rot2->Release(); rot2 = nullptr; }
+            src = scaler ? (IWICBitmapSource*)scaler : (IWICBitmapSource*)frame;
         }
     }
 
@@ -354,10 +431,11 @@ static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
     }
 
     if (conv) conv->Release();
+    if (rot2) rot2->Release();
+    if (rot1) rot1->Release();
     if (scaler) scaler->Release();
     frame->Release();
     dec->Release();
-    fac->Release();
     return ok;
 }
 
@@ -610,7 +688,7 @@ struct ShellThumbEntry {
     ULONGLONG tick;
     FILETIME written;       /* a modified file must not show its old picture */
 };
-static ShellThumbEntry g_shellThumbLru[6] = {};
+static ShellThumbEntry g_shellThumbLru[10] = {};
 static SRWLOCK g_shellThumbLock = SRWLOCK_INIT;
 
 static Gdiplus::Bitmap* ShellThumbLruGet(const WCHAR* path, int edge)
@@ -651,7 +729,7 @@ static void ShellThumbLruPut(const WCHAR* path, int edge, Gdiplus::Bitmap* src)
     AcquireSRWLockExclusive(&g_shellThumbLock);
     int victim = 0;
     ULONGLONG oldest = g_shellThumbLru[0].tick;
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < (int)_countof(g_shellThumbLru); ++i) {
         if (!g_shellThumbLru[i].bmp) { victim = i; break; }
         if (g_shellThumbLru[i].tick < oldest) { oldest = g_shellThumbLru[i].tick; victim = i; }
     }
@@ -666,9 +744,43 @@ static void ShellThumbLruPut(const WCHAR* path, int edge, Gdiplus::Bitmap* src)
     ReleaseSRWLockExclusive(&g_shellThumbLock);
 }
 
+/* Files whose provider produced no thumbnail: asking again only repeats the
+   wait (Office/Adobe providers can take seconds to fail). */
+static ULONGLONG g_thumbFail[32] = {};
+static unsigned g_thumbFailNext = 0;
+
+static ULONGLONG ShellThumbKey(const WCHAR* path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a = {};
+    GetFileAttributesExW(path, GetFileExInfoStandard, &a);
+    ULONGLONG k = 1469598103934665603ull; /* FNV-1a */
+    for (; *path; ++path) k = (k ^ (ULONGLONG)*path) * 1099511628211ull;
+    k = (k ^ a.ftLastWriteTime.dwLowDateTime) * 1099511628211ull;
+    k = (k ^ a.ftLastWriteTime.dwHighDateTime) * 1099511628211ull;
+    k = (k ^ a.nFileSizeLow) * 1099511628211ull;
+    return k ? k : 1;
+}
+
+static BOOL ShellThumbFailed(ULONGLONG key)
+{
+    BOOL hit = FALSE;
+    AcquireSRWLockShared(&g_shellThumbLock);
+    for (const ULONGLONG k : g_thumbFail) if (k == key) { hit = TRUE; break; }
+    ReleaseSRWLockShared(&g_shellThumbLock);
+    return hit;
+}
+
+static void ShellThumbMarkFailed(ULONGLONG key)
+{
+    AcquireSRWLockExclusive(&g_shellThumbLock);
+    g_thumbFail[g_thumbFailNext++ % _countof(g_thumbFail)] = key;
+    ReleaseSRWLockExclusive(&g_shellThumbLock);
+}
+
 void ShellThumbCacheClear()
 {
     AcquireSRWLockExclusive(&g_shellThumbLock);
+    ZeroMemory(g_thumbFail, sizeof(g_thumbFail));
     for (auto& e : g_shellThumbLru) {
         delete e.bmp;
         e.bmp = nullptr;
@@ -696,6 +808,10 @@ BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
         }
     }
 
+    const BOOL provider = thumbOnly && !cacheOnly && !iconOnly;
+    const ULONGLONG failKey = provider ? ShellThumbKey(path) : 0;
+    if (provider && ShellThumbFailed(failKey)) return FALSE;
+
     IShellItem* psi = nullptr;
     if (FAILED(SHCreateItemFromParsingName(path, nullptr, IID_IShellItem, (void**)&psi)) || !psi)
         return FALSE;
@@ -716,14 +832,20 @@ BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
                 | (cacheOnly ? SIIGBF_INCACHEONLY : 0);
     if (iconOnly) flags = SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK;
     hr = fac->GetImage(sz, (SIIGBF)flags, &hbmp);
+    BOOL isIcon = iconOnly;
     if ((FAILED(hr) || !hbmp) && !thumbOnly && !iconOnly) {
+        isIcon = TRUE;
         /* Smaller / icon-only fallback; release a partially returned bitmap. */
         if (hbmp) { DeleteObject(hbmp); hbmp = nullptr; }
         SIZE sz2 = { 256, 256 };
         hr = fac->GetImage(sz2, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK, &hbmp);
     }
     fac->Release();
-    if (FAILED(hr) || !hbmp) { if (hbmp) DeleteObject(hbmp); return FALSE; }
+    if (FAILED(hr) || !hbmp) {
+        if (hbmp) DeleteObject(hbmp);
+        if (provider && hr != E_PENDING) ShellThumbMarkFailed(failKey);
+        return FALSE;
+    }
 
     GdiplusEnsure();
     /* alpha-preserving conversion — FromHBITMAP drops the alpha channel and
@@ -737,7 +859,7 @@ BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
         return FALSE;
     }
     /* Remember full provider results so a later hover/preview is free. */
-    if (!cacheOnly && !iconOnly)
+    if (!cacheOnly && !isIcon)
         ShellThumbLruPut(path, edge, bmp);
     *out = bmp;
     return TRUE;
@@ -787,31 +909,110 @@ static Gdiplus::Bitmap* DecodeEmbeddedImage(const void* data, size_t bytes, int 
     try { source = new Gdiplus::Bitmap(stream, FALSE); }
     catch (...) { source = nullptr; }
     Gdiplus::Bitmap* target = nullptr;
+    auto scaleInto = [&](UINT sw, UINT sh, auto draw) -> Gdiplus::Bitmap* {
+        if (!sw || !sh || sw > 32768 || sh > 32768) return nullptr;
+        UINT dw = sw, dh = sh;
+        if (maxEdge > 0 && (sw > (UINT)maxEdge || sh > (UINT)maxEdge)) {
+            const double scale = MinVal((double)maxEdge / sw, (double)maxEdge / sh);
+            dw = MaxVal(1u, (UINT)(sw * scale));
+            dh = MaxVal(1u, (UINT)(sh * scale));
+        }
+        Gdiplus::Bitmap* out = CreateGdipBitmap((INT)dw, (INT)dh, PixelFormat32bppPARGB);
+        if (!out || out->GetLastStatus() != Gdiplus::Ok) { delete out; return nullptr; }
+        if (!draw(out, dw, dh, sw, sh)) { delete out; return nullptr; }
+        return out;
+    };
     if (source && source->GetLastStatus() == Gdiplus::Ok) {
         const UINT sw = source->GetWidth(), sh = source->GetHeight();
-        if (sw && sh && sw <= 32768 && sh <= 32768) {
-            UINT dw = sw, dh = sh;
-            if (maxEdge > 0 && (sw > (UINT)maxEdge || sh > (UINT)maxEdge)) {
-                const double scale = MinVal((double)maxEdge / sw, (double)maxEdge / sh);
-                dw = MaxVal(1u, (UINT)(sw * scale));
-                dh = MaxVal(1u, (UINT)(sh * scale));
-            }
-            target = CreateGdipBitmap((INT)dw, (INT)dh, PixelFormat32bppPARGB);
-            if (target && target->GetLastStatus() == Gdiplus::Ok) {
-                Gdiplus::Graphics graphics(target);
-                graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-                if (graphics.DrawImage(source, Gdiplus::Rect(0, 0, (INT)dw, (INT)dh),
-                    0, 0, (INT)sw, (INT)sh, Gdiplus::UnitPixel) != Gdiplus::Ok) {
-                    delete target;
-                    target = nullptr;
+        target = scaleInto(sw, sh, [&](Gdiplus::Bitmap* out, UINT dw, UINT dh, UINT sw, UINT sh) {
+            Gdiplus::Graphics graphics(out);
+            graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            return graphics.DrawImage(source, Gdiplus::Rect(0, 0, (INT)dw, (INT)dh),
+                0, 0, (INT)sw, (INT)sh, Gdiplus::UnitPixel) == Gdiplus::Ok;
+        });
+    }
+    delete source;
+    /* WIC fallback: covers TIFF/GIF/BMP and optional codecs when GDI+ rejects
+       the buffer (common for some PPT-embedded bitmaps). */
+    if (!target) {
+        LARGE_INTEGER zero = {};
+        stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+        IWICImagingFactory* fac = WicFactory();
+        if (fac) {
+            IWICBitmapDecoder* dec = nullptr;
+            if (SUCCEEDED(fac->CreateDecoderFromStream(stream, nullptr,
+                    WICDecodeMetadataCacheOnDemand, &dec)) && dec) {
+                IWICBitmapFrameDecode* frame = nullptr;
+                if (SUCCEEDED(dec->GetFrame(0, &frame)) && frame) {
+                    UINT sw = 0, sh = 0;
+                    frame->GetSize(&sw, &sh);
+                    IWICFormatConverter* conv = nullptr;
+                    if (sw && sh && SUCCEEDED(fac->CreateFormatConverter(&conv)) && conv &&
+                        SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
+                            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                        target = scaleInto(sw, sh, [&](Gdiplus::Bitmap* out, UINT dw, UINT dh, UINT /*sw*/, UINT /*sh*/) {
+                            Gdiplus::BitmapData bd = {};
+                            bd.Width = dw; bd.Height = dh; bd.Stride = (INT)(dw * 4);
+                            bd.PixelFormat = PixelFormat32bppPARGB;
+                            Gdiplus::Rect r(0, 0, (INT)dw, (INT)dh);
+                            if (out->LockBits(&r, Gdiplus::ImageLockModeWrite | Gdiplus::ImageLockModeUserInputBuf,
+                                              PixelFormat32bppPARGB, &bd) != Gdiplus::Ok)
+                                return false;
+                            BOOL ok = FALSE;
+                            if (dw == sw && dh == sh) {
+                                ok = SUCCEEDED(conv->CopyPixels(nullptr, bd.Stride, bd.Stride * dh, (BYTE*)bd.Scan0));
+                            } else {
+                                IWICBitmapScaler* scaler = nullptr;
+                                if (SUCCEEDED(fac->CreateBitmapScaler(&scaler)) && scaler &&
+                                    SUCCEEDED(scaler->Initialize(conv, dw, dh, WICBitmapInterpolationModeFant))) {
+                                    ok = SUCCEEDED(scaler->CopyPixels(nullptr, bd.Stride, bd.Stride * dh, (BYTE*)bd.Scan0));
+                                    scaler->Release();
+                                }
+                            }
+                            out->UnlockBits(&bd);
+                            return ok != FALSE;
+                        });
+                        conv->Release();
+                    }
+                    frame->Release();
                 }
-            } else {
-                delete target;
-                target = nullptr;
+                dec->Release();
             }
         }
     }
-    delete source; /* stream must remain alive until the source bitmap is gone */
+    /* EMF / WMF metafiles (charts, Excel pastes, logos — the common "PPTX with
+       no pictures" case): neither GDI+ Bitmap nor WIC decode them, but GDI+
+       plays a Metafile into any bitmap. */
+    if (!target) {
+        LARGE_INTEGER zero = {};
+        stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+        Gdiplus::Metafile* mf = nullptr;
+        try { mf = new Gdiplus::Metafile(stream, FALSE); }
+        catch (...) { mf = nullptr; }
+        if (mf && mf->GetLastStatus() == Gdiplus::Ok
+            && mf->GetType() != Gdiplus::MetafileTypeInvalid) {
+            UINT sw = mf->GetWidth(), sh = mf->GetHeight();
+            /* metafiles can report 0 (no placeable header): fall back to the
+               frame rectangle so charts still rasterize */
+            if (!sw || !sh) {
+                Gdiplus::RectF frame;
+                if (mf->GetBounds(&frame, nullptr) == Gdiplus::Ok
+                    && frame.Width > 0.5f && frame.Height > 0.5f) {
+                    sw = (UINT)frame.Width;
+                    sh = (UINT)frame.Height;
+                }
+            }
+            target = scaleInto(sw, sh, [&](Gdiplus::Bitmap* out, UINT dw, UINT dh,
+                                           UINT /*sw*/, UINT /*sh*/) {
+                Gdiplus::Graphics g(out);
+                g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+                g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+                g.Clear(Gdiplus::Color(255, 255, 255, 255));
+                return g.DrawImage(mf, Gdiplus::Rect(0, 0, (INT)dw, (INT)dh)) == Gdiplus::Ok;
+            });
+        }
+        delete mf;
+    }
     stream->Release();
     return target;
 }
@@ -876,9 +1077,17 @@ static bool ShrinkForRtf(const unsigned char* data, size_t n, std::string& out)
         g.Clear(Gdiplus::Color(255, 255, 255, 255));
         g.DrawImage(src, 0, 0, w, h);
         static const CLSID jpeg = { 0x557cf401, 0x1a04, 0x11d3, { 0x9a, 0x73, 0, 0, 0xf8, 0x1e, 0xf3, 0x2e } };
+        /* explicit quality: the GDI+ default (~75) smears slide text */
+        Gdiplus::EncoderParameters ep;
+        ep.Count = 1;
+        ep.Parameter[0].Guid = Gdiplus::EncoderQuality;
+        ep.Parameter[0].Type = Gdiplus::EncoderParameterValueTypeLong;
+        ep.Parameter[0].NumberOfValues = 1;
+        const ULONG q = 85;
+        ep.Parameter[0].Value = (void*)&q;
         STATSTG st = {};
         HGLOBAL mem = nullptr;
-        if (flat->Save(stream, &jpeg, nullptr) == Gdiplus::Ok &&
+        if (flat->Save(stream, &jpeg, &ep) == Gdiplus::Ok &&
             SUCCEEDED(stream->Stat(&st, STATFLAG_NONAME)) && st.cbSize.QuadPart > 0 &&
             st.cbSize.QuadPart < (4u << 20) && SUCCEEDED(GetHGlobalFromStream(stream, &mem))) {
             if (const char* p = (const char*)GlobalLock(mem)) {
@@ -1014,10 +1223,11 @@ static BOOL LoadPsdThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEd
 }
 
 static BOOL LoadImageFileInternal(const WCHAR* path, Gdiplus::Bitmap** out,
-                                 int maxEdge, BOOL allowShellFallback)
+                                  int maxEdge, BOOL allowShellFallback, int* orientOut = nullptr)
 {
     if (!out) return FALSE;
     *out = nullptr;
+    if (orientOut) *orientOut = 0;
     if (!path || !path[0]) return FALSE;
     const WCHAR* e = PathFindExtensionW(path);
 
@@ -1058,23 +1268,40 @@ static BOOL LoadImageFileInternal(const WCHAR* path, Gdiplus::Bitmap** out,
     }
 
     /* WIC: HEIC/AVIF/RAW/WebP/JXR/DDS + standard formats when codec present */
-    if (WicLoadScaled(path, out, maxEdge)) return TRUE;
-    /* GDI+: JPEG/PNG/GIF/TIFF/BMP/EMF/WMF */
-    if (GdipLoadScaled(path, out, maxEdge)) return TRUE;
+    if (WicLoadScaled(path, out, maxEdge, orientOut)) return TRUE;
+    /* GDI+: JPEG/PNG/GIF/TIFF/BMP/EMF/WMF. The decoded bitmap carries the
+       EXIF property itself — no second file open needed. */
+    if (GdipLoadScaled(path, out, maxEdge)) {
+        if (orientOut && *out) {
+            GdiplusEnsure();
+            UINT sz = (*out)->GetPropertyItemSize(PropertyTagOrientation);
+            if (sz >= sizeof(Gdiplus::PropertyItem)) {
+                Gdiplus::PropertyItem* pi = (Gdiplus::PropertyItem*)HeapAlloc(GetProcessHeap(), 0, sz);
+                if (pi && (*out)->GetPropertyItem(PropertyTagOrientation, sz, pi) == Gdiplus::Ok &&
+                    pi->value && pi->length >= sizeof(SHORT)) {
+                    SHORT o = 0;
+                    memcpy(&o, pi->value, sizeof(o));
+                    *orientOut = (int)o;
+                }
+                if (pi) HeapFree(GetProcessHeap(), 0, pi);
+            }
+        }
+        return TRUE;
+    }
     /* Shell thumbnail is optional: PGO and deterministic local decode skip it. */
     return allowShellFallback
         ? LoadShellThumbnail(path, out, maxEdge > 0 ? maxEdge : 1280)
         : FALSE;
 }
 
-BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, int* exifOrientation)
 {
-    return LoadImageFileInternal(path, out, maxEdge, TRUE);
+    return LoadImageFileInternal(path, out, maxEdge, TRUE, exifOrientation);
 }
 
-BOOL LoadImageFileNoShell(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+BOOL LoadImageFileNoShell(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, int* exifOrientation)
 {
-    return LoadImageFileInternal(path, out, maxEdge, FALSE);
+    return LoadImageFileInternal(path, out, maxEdge, FALSE, exifOrientation);
 }
 
 /* Archives rendered as an Explorer-like list (folder card with columns) */
@@ -1085,6 +1312,7 @@ BOOL IsZipListPath(const WCHAR* path)
         L".zip", L".jar", L".apk", L".vsix", L".nupkg", L".whl", L".xpi", L".oxt",
         L".cbz", L".kmz", L".war", L".ear", L".appx", L".msix", L".appxbundle", L".msixbundle",
         L".aab", L".ipa", L".xap", L".pk3", L".aar", L".egg", L".crx",
+        L".3mf", L".kra", L".ora", L".sketch", L".zipx", L".odb",
         /* OOXML packages we do not fully render — package listing is free */
         L".vsdx", L".vsdm", L".vstx", L".vstm",
         nullptr
@@ -1121,6 +1349,7 @@ int DocKindForPath(const WCHAR* path)
     static const struct { const WCHAR* ext; int k; } t[] = {
         { L".docx", DOC_DOCX }, { L".docm", DOC_DOCX }, { L".dotx", DOC_DOCX }, { L".dotm", DOC_DOCX },
         { L".odt", DOC_ODT }, { L".ott", DOC_ODT }, { L".fodt", DOC_ODT }, { L".odm", DOC_ODT }, { L".oth", DOC_ODT },
+        { L".odp", DOC_ODP }, { L".otp", DOC_ODP },
         { L".rtf", DOC_RTF }, { L".md", DOC_MD }, { L".markdown", DOC_MD },
         { L".mdown", DOC_MD }, { L".mkd", DOC_MD }, { L".mkdn", DOC_MD }, { L".fb2", DOC_FB2 },
         { L".doc", DOC_WORD97 }, { L".dot", DOC_WORD97 },
@@ -1171,7 +1400,8 @@ OoxKind OoxKindForPath(const WCHAR* path)
         { L".slk", OOX_CSV }, { L".dif", OOX_CSV },
         { L".rtf", OOX_RTF },
         { L".eml", OOX_EML }, { L".mht", OOX_EML }, { L".mhtml", OOX_EML },
-        { L".tar", OOX_TAR },
+        { L".tar", OOX_TAR }, { L".ova", OOX_TAR }, { L".gem", OOX_TAR },
+        { L".crate", OOX_TGZ }, { L".unitypackage", OOX_TGZ },
         { L".dbf", OOX_DBF }, { L".accdb", OOX_ACCDB }, { L".mdb", OOX_ACCDB },
     };
     const WCHAR* e = PathFindExtensionW(path);
@@ -1743,7 +1973,9 @@ static void FormatJsonText(const WCHAR* path, WCHAR** text, size_t* chars)
     if (!path || !text || !*text || !chars || !*chars) return;
     const WCHAR* ext = PathFindExtensionW(path);
     if (_wcsicmp(ext, L".json") && _wcsicmp(ext, L".geojson") &&
-        _wcsicmp(ext, L".jsonl") && _wcsicmp(ext, L".ndjson")) return;
+        _wcsicmp(ext, L".jsonl") && _wcsicmp(ext, L".ndjson") &&
+        _wcsicmp(ext, L".ipynb") && _wcsicmp(ext, L".webmanifest") &&
+        _wcsicmp(ext, L".har") && _wcsicmp(ext, L".topojson")) return;
     try {
         std::wstring formatted;
         if (!PrettyJsonFile(path, *text, *chars, formatted) || formatted.empty()) return;
@@ -1901,10 +2133,10 @@ BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marT
         ? FileReadCacheInit(&cache, h, (unsigned long long)sz.QuadPart) : FALSE;
     void* readCtx = cached ? (void*)&cache : (void*)h;
     auto readFn = cached ? FileReadAtCached : ReadAt;
-    int pages = -1;
+    int pages = -1, pics = -1;
     if (ok) ok = OoxToRtf(readFn, readCtx, (unsigned long long)sz.QuadPart,
                           doc, rtf, pageTw, marTw,
-                          random ? &pages : nullptr);
+                          random ? &pages : nullptr, deck ? &pics : nullptr);
     if (ok && pages > 0 && fmtInfo && fmtCch)
         swprintf_s(fmtInfo, fmtCch, L"%s: %d", Tr(deck ? L"Slides" : L"Pages"), pages);
     if (cached) FileReadCacheDestroy(&cache);
@@ -2002,7 +2234,13 @@ static bool BenStr(const char*& p, const char* end, std::string& s)
 static bool BenSkip(const char*& p, const char* end, int depth = 0)
 {
     if (p >= end || depth > 32) return false; /* nested lists must not blow the stack */
-    if (*p >= '0' && *p <= '9') { std::string s; return BenStr(p, end, s); }
+    if (*p >= '0' && *p <= '9') { /* skip in place: "pieces" can be megabytes */
+        size_t len = 0;
+        while (p < end && *p >= '0' && *p <= '9') { len = len * 10 + (size_t)(*p - '0'); if (len > (8u << 20)) return false; ++p; }
+        if (p >= end || *p != ':' || (size_t)(end - p - 1) < len) return false;
+        p += 1 + len;
+        return true;
+    }
     if (*p == 'i') {
         ++p;
         while (p < end && *p != 'e') ++p;
@@ -2301,15 +2539,31 @@ void ReadFileDetails(const WCHAR* path, FileDetails* d, const FileMeta* meta)
 
 /* ---------- EXIF orientation (QuickPeek yunhuaCN) ---------- */
 
+/* rotate a decoded bitmap per EXIF orientation; <=1 or >8 means "none" */
+void ApplyExifOrientation(int orientation, Gdiplus::Bitmap* bmp)
+{
+    if (!bmp || orientation < 2 || orientation > 8) return;
+    Gdiplus::RotateFlipType rf;
+    switch (orientation) {
+    case 2: rf = Gdiplus::RotateNoneFlipX;  break;
+    case 3: rf = Gdiplus::Rotate180FlipNone; break;
+    case 4: rf = Gdiplus::RotateNoneFlipY;  break;
+    case 5: rf = Gdiplus::Rotate90FlipX;    break;
+    case 6: rf = Gdiplus::Rotate90FlipNone; break;
+    case 7: rf = Gdiplus::Rotate90FlipY;    break;
+    case 8: rf = Gdiplus::Rotate270FlipNone; break;
+    default: return;
+    }
+    bmp->RotateFlip(rf);
+}
+
+/* path variant for callers that decoded elsewhere: one cheap metadata read */
 void ApplyExifOrientation(const WCHAR* path, Gdiplus::Bitmap* bmp)
 {
     if (!path || !path[0] || !bmp) return;
-
     int o = 0;
-    /* Cheap WIC metadata read — header only, no re-decode. */
-    IWICImagingFactory* fac = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
-                                   IID_PPV_ARGS(&fac))) && fac) {
+    IWICImagingFactory* fac = WicFactory();
+    if (fac) {
         WCHAR lp[LONG_PATH];
         IWICBitmapDecoder* dec = nullptr;
         if (ToLongPath(path, lp, LONG_PATH) &&
@@ -2325,19 +2579,17 @@ void ApplyExifOrientation(const WCHAR* path, Gdiplus::Bitmap* bmp)
                         if (pv.vt == VT_UI2) o = (int)pv.uiVal;
                         else if (pv.vt == VT_I2) o = (int)pv.iVal;
                         else if (pv.vt == VT_UI4) o = (int)pv.ulVal;
+                        PropVariantClear(&pv);
                     }
-                    PropVariantClear(&pv);
                     qr->Release();
                 }
                 frame->Release();
             }
             dec->Release();
         }
-        fac->Release();
     }
-
     /* Fallback: property on the decoded bitmap (unscaled GDI+ path keeps it). */
-    if (o <= 0 && bmp) {
+    if (o < 1 || o > 8) {
         GdiplusEnsure();
         UINT sz = bmp->GetPropertyItemSize(PropertyTagOrientation);
         if (sz >= sizeof(Gdiplus::PropertyItem)) {
@@ -2351,20 +2603,7 @@ void ApplyExifOrientation(const WCHAR* path, Gdiplus::Bitmap* bmp)
             if (pi) HeapFree(GetProcessHeap(), 0, pi);
         }
     }
-
-    if (o < 1 || o > 8) return;
-    Gdiplus::RotateFlipType rf;
-    switch (o) {
-    case 2: rf = Gdiplus::RotateNoneFlipX;  break;
-    case 3: rf = Gdiplus::Rotate180FlipNone; break;
-    case 4: rf = Gdiplus::RotateNoneFlipY;  break;
-    case 5: rf = Gdiplus::Rotate90FlipX;    break;
-    case 6: rf = Gdiplus::Rotate90FlipNone; break;
-    case 7: rf = Gdiplus::Rotate90FlipY;    break;
-    case 8: rf = Gdiplus::Rotate270FlipNone; break;
-    default: return;
-    }
-    bmp->RotateFlip(rf);
+    ApplyExifOrientation(o, bmp);
 }
 
 /* ---------- folder preview (Zen-Peek / PowerToys Peek) ---------- */
@@ -2537,6 +2776,554 @@ static BOOL VerString(const BYTE* data, const WCHAR* field, WCHAR* out, size_t c
     return FALSE;
 }
 
+/* ---------- PE header report (.exe/.dll/…) ---------- */
+
+BOOL IsPePath(const WCHAR* path)
+{
+    static const WCHAR* exts[] = {
+        L".exe", L".dll", L".sys", L".ocx", L".cpl", L".scr", L".drv",
+        L".mui", L".ax", L".acm", L".tlb", L".efi", L".mun", L".fon",
+        L".pyd", L".node", nullptr
+    };
+    const WCHAR* e = PathFindExtensionW(path);
+    if (!e || !*e) return FALSE;
+    for (int i = 0; exts[i]; ++i)
+        if (!_wcsicmp(e, exts[i])) return TRUE;
+    return FALSE;
+}
+
+static BOOL PeReadAt(HANDLE h, DWORD off, void* dst, DWORD n)
+{
+    LARGE_INTEGER pos; pos.QuadPart = off;
+    DWORD got = 0;
+    if (!SetFilePointerEx(h, pos, nullptr, FILE_BEGIN)) return FALSE;
+    return ReadFile(h, dst, n, &got, nullptr) && got == n;
+}
+
+/* PE header fields for the EXE/DLL/SCR details card: the card already shows
+   the icon, dates and the version resource; these fields go below them.
+   Same parsing as the old text report (all offset fixes included), but the
+   output lands in a struct the painter can lay out. */
+BOOL LoadPeCard(const WCHAR* path, PeCardInfo* out, WCHAR* fmt, size_t fmtCch)
+{
+    if (!out || !path || !path[0]) return FALSE;
+    memset(out, 0, sizeof(*out));
+    WCHAR lp[LONG_PATH];
+    if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL ok = FALSE;
+    DWORD head = 0;
+    BYTE* buf = nullptr;
+    LARGE_INTEGER sz = {};
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 64 && sz.QuadPart <= (2u << 30)) {
+        /* 32 KiB: packers push the section table past the old 16 KiB window */
+        head = (DWORD)MinVal<LONGLONG>(sz.QuadPart, 32768);
+        buf = (BYTE*)HeapAlloc(GetProcessHeap(), 0, head);
+        DWORD got = 0;
+        if (buf && ReadFile(h, buf, head, &got, nullptr) && got >= 64
+            && buf[0] == 'M' && buf[1] == 'Z') {
+            const DWORD peAt = *(const DWORD*)(buf + 0x3C);
+            if (got < 248 || peAt > got - 248 || *(const DWORD*)(buf + peAt) != 0x00004550u) {
+                /* not a valid PE image */
+            } else {
+                const WORD machine   = *(const WORD*)(buf + peAt + 4);
+                const WORD nSections = *(const WORD*)(buf + peAt + 6);
+                const DWORD stamp    = *(const DWORD*)(buf + peAt + 8);
+                const WORD optSize   = *(const WORD*)(buf + peAt + 20);
+                const WORD coffChar  = *(const WORD*)(buf + peAt + 22);
+                const BYTE* opt = buf + peAt + 24;
+                if (optSize >= 70 && (const BYTE*)opt + optSize <= buf + got
+                    && (*(const WORD*)(opt) == 0x10B || *(const WORD*)(opt) == 0x20B)) {
+                    const BOOL plus = *(const WORD*)opt == 0x20B;
+                    const WORD linkerMaj = opt[2], linkerMin = opt[3];
+                    const DWORD sizeCode = *(const DWORD*)(opt + 4);
+                    const DWORD entry    = *(const DWORD*)(opt + 16);
+                    const ULONGLONG base = plus ? *(const ULONGLONG*)(opt + 24)
+                                                : *(const DWORD*)(opt + 28);
+                    const WORD osMaj  = *(const WORD*)(opt + 40);
+                    const WORD osMin  = *(const WORD*)(opt + 42);
+                    const WORD subMaj = *(const WORD*)(opt + 48);
+                    const WORD subMin = *(const WORD*)(opt + 50);
+                    const WORD subsystem = *(const WORD*)(opt + 68);
+                    const WORD dllChar   = *(const WORD*)(opt + 70);
+                    DWORD dirRva[16] = {}, dirSz[16] = {};
+                    DWORD rvaN = plus ? *(const DWORD*)(opt + 108) : *(const DWORD*)(opt + 92);
+                    const BYTE* dirs = opt + (plus ? 112 : 96);
+                    if (rvaN > 16) rvaN = 16;
+                    if (optSize >= (plus ? 112u : 96u)
+                        && (const BYTE*)dirs + (size_t)rvaN * 8 <= buf + got) {
+                        for (DWORD i = 0; i < rvaN; ++i) {
+                            dirRva[i] = *(const DWORD*)(dirs + i * 8);
+                            dirSz[i]  = *(const DWORD*)(dirs + i * 8 + 4);
+                        }
+                    } else rvaN = 0;
+
+                    struct { DWORD va, vsz, raw, rptr, ch; char name[9]; } sec[32] = {};
+                    WORD nSec = nSections;
+                    if (nSec > 32) nSec = 32;
+                    const BYTE* sh = opt + optSize;
+                    if ((const BYTE*)sh + (size_t)nSec * 40 > buf + got) nSec = 0;
+                    for (WORD i = 0; i < nSec; ++i) {
+                        memcpy(sec[i].name, sh + (size_t)i * 40, 8);
+                        sec[i].name[8] = 0;
+                        sec[i].vsz  = *(const DWORD*)(sh + (size_t)i * 40 + 8);
+                        sec[i].va   = *(const DWORD*)(sh + (size_t)i * 40 + 12);
+                        sec[i].raw  = *(const DWORD*)(sh + (size_t)i * 40 + 16);
+                        sec[i].rptr = *(const DWORD*)(sh + (size_t)i * 40 + 20);
+                        sec[i].ch   = *(const DWORD*)(sh + (size_t)i * 40 + 36);
+                    }
+                    auto rvaToRaw = [&](DWORD rva) -> long long {
+                        if (rva < (nSec ? sec[0].va : 0) && rva < 16384) return rva;
+                        for (WORD i = 0; i < nSec; ++i)
+                            if (rva >= sec[i].va && rva < sec[i].va + MaxVal(1, sec[i].vsz))
+                                return (long long)rva - sec[i].va + sec[i].rptr;
+                        return -1;
+                    };
+                    auto put = [&](WCHAR* dst, size_t cch, const WCHAR* f, ...) {
+                        va_list ap;
+                        va_start(ap, f);
+                        _vsnwprintf_s(dst, cch, _TRUNCATE, f, ap);
+                        va_end(ap);
+                    };
+
+                    const WCHAR* mach = L"?";
+                    if (machine == 0x014C) mach = L"x86 (PE32)";
+                    else if (machine == 0x8664) mach = plus ? L"x64 (PE32+)" : L"x64 (PE32)";
+                    else if (machine == 0xAA64) mach = L"ARM64 (PE32+)";
+                    else if (machine == 0x01C4) mach = L"ARM (PE32)";
+                    else if (machine == 0x01C0) mach = L"ARM (legacy)";
+                    else if (machine == 0x0200) mach = L"IA-64 (PE32+)";
+                    else if (machine == 0x5032) mach = L"RISC-V 64 (PE32+)";
+                    else if (machine == 0x5064) mach = L"LoongArch 64 (PE32+)";
+                    const WCHAR* sub = L"?";
+                    switch (subsystem) {
+                    case 1: sub = L"Native"; break;
+                    case 2: sub = L"GUI"; break;
+                    case 3: sub = L"Console"; break;
+                    case 9: sub = L"Windows CE"; break;
+                    case 10: sub = L"EFI application"; break;
+                    case 11: sub = L"EFI boot driver"; break;
+                    case 12: sub = L"EFI runtime driver"; break;
+                    case 13: sub = L"EFI ROM"; break;
+                    case 14: sub = L"Xbox"; break;
+                    }
+
+                    put(out->machine, _countof(out->machine), L"0x%04X \x2022 %ls", machine, mach);
+                    put(out->subsystem, _countof(out->subsystem),
+                        L"%ls %u.%u", sub, subMaj, subMin);
+                    FILETIME ft, local;
+                    SYSTEMTIME st = {};
+                    const LONGLONG ll = (LONGLONG)stamp * 10000000LL + 116444736000000000LL;
+                    ft.dwLowDateTime = (DWORD)ll; ft.dwHighDateTime = (DWORD)(ll >> 32);
+                    if (stamp && FileTimeToLocalFileTime(&ft, &local) && FileTimeToSystemTime(&local, &st))
+                        put(out->linkTime, _countof(out->linkTime),
+                            L"%04u-%02u-%02u %02u:%02u", st.wYear, st.wMonth, st.wDay,
+                            st.wHour, st.wMinute);
+                    else
+                        wcscpy_s(out->linkTime, _countof(out->linkTime), L"not stamped");
+                    put(out->linker, _countof(out->linker), L"%u.%u \x2022 Windows %u.%u",
+                        linkerMaj, linkerMin, osMaj, osMin);
+                    put(out->entry, _countof(out->entry), L"RVA 0x%X \x2022 base 0x%0*llX",
+                        entry, plus ? 16 : 8, (unsigned long long)base);
+                    {
+                        DWORD sizeInit = 0, sizeImage = 0;
+                        if (optSize >= 12) sizeInit = *(const DWORD*)(opt + 8);
+                        if (optSize >= 60) sizeImage = *(const DWORD*)(opt + 56);
+                        WCHAR a[32], b[32];
+                        FormatSizeW(sizeCode, a, 32);
+                        FormatSizeW(sizeInit, b, 32);
+                        put(out->sizes, _countof(out->sizes),
+                            L"code %ls \x2022 data %ls \x2022 image 0x%X", a, b, sizeImage);
+                    }
+                    {
+                        wchar_t* p = out->features;
+                        size_t left = _countof(out->features);
+                        auto app = [&](const WCHAR* w) {
+                            const size_t n = wcslen(w);
+                            if (left > n + 3) { wcscpy_s(p, left, w); p += n; left -= n; }
+                        };
+                        app(L"");
+                        if (coffChar & 0x2000) app(L"DLL ");
+                        if (coffChar & 0x0020) app(L"LargeAddress ");
+                        if (dllChar & 0x0040) app(L"ASLR ");
+                        if (dllChar & 0x0100) app(L"DEP ");
+                        if (dllChar & 0x0020) app(L"HighEntropyVA ");
+                        if (dllChar & 0x4000) app(L"CFG ");
+                        if (dllChar & 0x0400) app(L"no-SEH ");
+                        if (dllChar & 0x1000) app(L"AppContainer ");
+                        if (dllChar & 0x8000) app(L"TerminalServer ");
+                        if (out->features[0] == 0) wcscpy_s(out->features, _countof(out->features), L"none");
+                    }
+
+                    /* data directories: name the meaningful ones */
+                    if (rvaN) {
+                        static const struct { int idx; const WCHAR* n; } dirNames[] = {
+                            { 0, L"export" }, { 1, L"import" }, { 2, L"resources" },
+                            { 3, L"exception" }, { 4, L"certificate" }, { 5, L"relocations" },
+                            { 6, L"debug" }, { 9, L"TLS" }, { 10, L"load config" },
+                            { 12, L"IAT" }, { 13, L"delay imports" }, { 14, L".NET" },
+                        };
+                        wchar_t* p = out->dirs;
+                        size_t left = _countof(out->dirs);
+                        int shownD = 0;
+                        for (const auto& dn : dirNames) {
+                            if (dn.idx >= (int)rvaN || (!dirRva[dn.idx] && !dirSz[dn.idx])) continue;
+                            if (shownD >= 8) break;
+                            const size_t n = wcslen(dn.n);
+                            if (left > n + 3) {
+                                if (shownD) { wcscpy_s(p, left, L", "); p += 2; left -= 2; }
+                                wcscpy_s(p, left, dn.n); p += n; left -= n;
+                                ++shownD;
+                            }
+                        }
+                    }
+                    if (rvaN >= 5 && dirSz[4]) {
+                        wchar_t* p = out->features + wcslen(out->features);
+                        const size_t left = _countof(out->features) - wcslen(out->features);
+                        if (left > 20) wcscpy_s(p, left, L" \x2022 Signed");
+                    }
+
+                    /* .NET: CLR version + architecture flavour from the flags */
+                    if (rvaN >= 15 && dirRva[14]) {
+                        const long long at = rvaToRaw(dirRva[14]);
+                        BYTE ch[24] = {};
+                        if (at >= 0 && at + 24 <= (long long)sz.QuadPart && dirSz[14] >= 20
+                            && PeReadAt(h, (DWORD)at, ch, 24)) {
+                            const DWORD clrFlags = *(const DWORD*)(ch + 16);
+                            put(out->runtime, _countof(out->runtime), L".NET CLR %u.%u%ls",
+                                *(const WORD*)(ch + 2), *(const WORD*)(ch + 4),
+                                clrFlags & 0x2 ? L", x86" : clrFlags & 0x8 ? L", AnyCPU 32-bit" : L"");
+                        }
+                    }
+
+                    /* imports */
+                    if (rvaN >= 2 && dirRva[1]) {
+                        const long long at = rvaToRaw(dirRva[1]);
+                        DWORD dllN = 0, fnN = 0;
+                        WCHAR names[10][36] = {};
+                        if (at >= 0) {
+                            for (DWORD i = 0; i < 64; ++i) {
+                                DWORD d[5];
+                                if (!PeReadAt(h, (DWORD)at + i * 20, d, 20)) break;
+                                if (!d[3]) break; /* terminator */
+                                const long long nat = rvaToRaw(d[3]);
+                                BYTE nm[52] = {};
+                                if (nat < 0 || !PeReadAt(h, (DWORD)nat, nm, 50)) break;
+                                nm[50] = 0;
+                                ++dllN;
+                                if (dllN <= 10)
+                                    MultiByteToWideChar(CP_UTF8, 0, (const char*)nm, -1,
+                                                        names[dllN - 1], 36);
+                                DWORD thunk = d[0] ? d[0] : d[4];
+                                const long long tat = rvaToRaw(thunk);
+                                if (tat < 0 || tat + 4096 > (long long)sz.QuadPart) continue;
+                                BYTE th[4096];
+                                DWORD cap = (DWORD)MinVal<LONGLONG>(sz.QuadPart - tat, 4096);
+                                cap -= cap % (plus ? 8 : 4);
+                                if (cap && PeReadAt(h, (DWORD)tat, th, cap)) {
+                                    const int es = plus ? 8 : 4;
+                                    for (DWORD k = 0; k + es <= cap; k += es) {
+                                        const ULONGLONG v = plus
+                                            ? *(const ULONGLONG*)(th + k)
+                                            : *(const DWORD*)(th + k);
+                                        if (!v) break;
+                                        if (plus ? (v >> 63) : (v >> 31)) continue; /* ordinal */
+                                        ++fnN;
+                                    }
+                                }
+                            }
+                        }
+                        if (dllN) {
+                            put(out->imports, _countof(out->imports),
+                                L"%lu modules / %lu functions", (unsigned long)dllN, (unsigned long)fnN);
+                            wchar_t* p = out->imports + wcslen(out->imports);
+                            size_t left = _countof(out->imports) - wcslen(out->imports);
+                            for (DWORD i = 0; i < 10 && names[i][0] && left > 2; ++i) {
+                                const size_t n = wcslen(names[i]);
+                                if (left > n + 2) { *p++ = L' '; --left; wcscpy_s(p, left, names[i]); p += n; left -= n; }
+                            }
+                        }
+                    }
+
+                    /* delayed imports: modules only */
+                    if (rvaN >= 14 && dirRva[13]) {
+                        const long long at = rvaToRaw(dirRva[13]);
+                        DWORD delayN = 0;
+                        if (at >= 0)
+                            for (DWORD i = 0; i < 64; ++i) {
+                                BYTE dd[32] = {};
+                                if (!PeReadAt(h, (DWORD)at + i * 32, dd, 32)) break;
+                                if (!*(const DWORD*)(dd + 4) && !*(const DWORD*)(dd + 12)
+                                    && !*(const DWORD*)(dd + 16)) break;
+                                ++delayN;
+                            }
+                        if (delayN) {
+                            wchar_t* p = out->dirs + wcslen(out->dirs);
+                            const size_t left = _countof(out->dirs) - wcslen(out->dirs);
+                            WCHAR one[32];
+                            swprintf_s(one, L"%lu delay", (unsigned long)delayN);
+                            if (left > wcslen(one) + 3) { wcscpy_s(p, left, L", "); wcscat_s(p, left, one); }
+                        }
+                    }
+
+                    /* exports */
+                    if (rvaN >= 1 && dirRva[0]) {
+                        const long long at = rvaToRaw(dirRva[0]);
+                        BYTE ed[40];
+                        if (at >= 0 && PeReadAt(h, (DWORD)at, ed, 40)) {
+                            const DWORD nameRva = *(const DWORD*)(ed + 12);
+                            char self[64] = {};
+                            if (nameRva) {
+                                const long long nat = rvaToRaw(nameRva);
+                                if (nat >= 0) PeReadAt(h, (DWORD)nat, self, 60);
+                            }
+                            if (self[0])
+                                put(out->exports, _countof(out->exports),
+                                    L"%lu functions as %hs", *(const DWORD*)(ed + 20), self);
+                            else
+                                put(out->exports, _countof(out->exports), L"%lu functions",
+                                    *(const DWORD*)(ed + 20));
+                        }
+                    }
+
+                    /* resources: types + entries, named when known */
+                    if (rvaN >= 3 && dirRva[2]) {
+                        const long long at = rvaToRaw(dirRva[2]);
+                        int types = 0, leaves = 0;
+                        BYTE rd[16] = {};
+                        if (at >= 0 && at + 16 <= (long long)sz.QuadPart
+                            && PeReadAt(h, (DWORD)at, rd, 16)) {
+                            const int nTop = (int)(rd[12] | rd[13] << 8) + (int)(rd[14] | rd[15] << 8);
+                            if (nTop > 0 && nTop <= 64) {
+                                static const struct { WORD id; const WCHAR* n; } resNames[] = {
+                                    { 1, L"cursors" }, { 2, L"bitmaps" }, { 3, L"icons" },
+                                    { 4, L"menus" }, { 5, L"dialogs" }, { 6, L"string tables" },
+                                    { 8, L"fonts" }, { 9, L"accelerators" }, { 11, L"message tables" },
+                                    { 12, L"cursor groups" }, { 14, L"icon groups" },
+                                    { 16, L"version" }, { 23, L"HTML" }, { 24, L"manifest" },
+                                };
+                                WCHAR list[64] = {};
+                                for (int i = 0; i < nTop; ++i) {
+                                    BYTE e[8] = {};
+                                    if (!PeReadAt(h, (DWORD)at + 16 + i * 8, e, 8)) break;
+                                    ++types;
+                                    const WORD id = (WORD)(e[0] | e[1] << 8);
+                                    if (!(e[0] & 0x80) && wcslen(list) < 40) {
+                                        for (const auto& rn : resNames)
+                                            if (rn.id == id) {
+                                                wcscat_s(list, L", ");
+                                                wcscat_s(list, rn.n);
+                                                break;
+                                            }
+                                    }
+                                    const DWORD off = *(const DWORD*)(e + 4);
+                                    if (!(off & 0x80000000u)) { ++leaves; continue; }
+                                    const long long sub2 = rvaToRaw(dirRva[2] + (off & 0x7FFFFFFFu));
+                                    BYTE rd2[16] = {};
+                                    if (sub2 < 0 || sub2 + 16 > (long long)sz.QuadPart
+                                        || !PeReadAt(h, (DWORD)sub2, rd2, 16)) continue;
+                                    const int nName = (int)(rd2[12] | rd2[13] << 8)
+                                                    + (int)(rd2[14] | rd2[15] << 8);
+                                    leaves += MinVal(nName, 4096);
+                                }
+                                put(out->resources, _countof(out->resources),
+                                    L"%d types / %d entries%ls%ls", types, leaves,
+                                    list[0] ? L": " : L"", list[0] ? list + 2 : L"");
+                            }
+                        }
+                    }
+
+                    /* debug directory: the PDB tells where the binary was built */
+                    if (rvaN >= 7 && dirRva[6]) {
+                        const long long at = rvaToRaw(dirRva[6]);
+                        const DWORD n = MinVal<DWORD>(dirSz[6] / 28, 32);
+                        for (DWORD i = 0; i < n; ++i) {
+                            BYTE dd[28] = {};
+                            if (!PeReadAt(h, (DWORD)at + i * 28, dd, 28)) break;
+                            const DWORD type  = *(const DWORD*)(dd + 12);
+                            const DWORD dSize = *(const DWORD*)(dd + 16);
+                            const DWORD dPtr  = *(const DWORD*)(dd + 24);
+                            if (type != 2 || !dSize
+                                || (ULONGLONG)dPtr + dSize > (ULONGLONG)sz.QuadPart) continue;
+                            BYTE cv[300] = {};
+                            const DWORD cb = MinVal<DWORD>(dSize, 296);
+                            if (!PeReadAt(h, dPtr, cv, cb)) continue;
+                            const char* pdb = nullptr;
+                            if (cb > 26 && !memcmp(cv, "RSDS", 4)) pdb = (const char*)cv + 24;
+                            else if (cb > 18 && !memcmp(cv, "NB10", 4)) pdb = (const char*)cv + 16;
+                            if (!pdb || !pdb[0]) continue;
+                            const char* base = pdb;
+                            for (const char* q = pdb; *q && q < (const char*)cv + cb; ++q)
+                                if (*q == '\\' || *q == '/') base = q + 1;
+                            MultiByteToWideChar(CP_UTF8, 0, base, -1,
+                                                out->pdb, (int)_countof(out->pdb));
+                            break;
+                        }
+                    }
+
+                    /* sections: one compact line, entropy sampled from raw data */
+                    if (nSec) {
+                        BYTE samp[65536];
+                        wchar_t* p = out->sections;
+                        size_t left = _countof(out->sections);
+                        for (WORD i = 0; i < nSec && i < 10 && left > 2; ++i) {
+                            char nm[9];
+                            memcpy(nm, sec[i].name, 8); nm[8] = 0;
+                            WCHAR a[32], one[72];
+                            FormatSizeW(sec[i].vsz ? sec[i].vsz : sec[i].raw, a, 32);
+                            WCHAR ent[16] = L"";
+                            if (sec[i].raw >= 512 && sec[i].rptr
+                                && (ULONGLONG)sec[i].rptr + 512 <= (ULONGLONG)sz.QuadPart) {
+                                const DWORD nRead = MinVal<DWORD>(sec[i].raw, (DWORD)sizeof(samp));
+                                DWORD hist[256] = {};
+                                double e = 0;
+                                if (PeReadAt(h, sec[i].rptr, samp, nRead)) {
+                                    for (DWORD k = 0; k < nRead; ++k) ++hist[samp[k]];
+                                    for (int v = 0; v < 256; ++v) {
+                                        if (!hist[v]) continue;
+                                        const double pr = (double)hist[v] / (double)nRead;
+                                        e -= pr * log2(pr);
+                                    }
+                                    swprintf_s(ent, L" %.1f", e);
+                                }
+                            }
+                            _snwprintf_s(one, _TRUNCATE, L"%hs %ls %lc%lc%lc%ls", nm, a,
+                                         sec[i].ch & 0x40000000u ? L'r' : L'-',
+                                         sec[i].ch & 0x80000000u ? L'w' : L'-',
+                                         sec[i].ch & 0x20000000u ? L'x' : L'-', ent);
+                            const size_t n = wcslen(one);
+                            if (left > n + 4) {
+                                if (i) { wcscpy_s(p, left, L" \x2022 "); p += 3; left -= 3; }
+                                wcscpy_s(p, left, one); p += n; left -= n;
+                            }
+                        }
+                        if (nSections > 10 && left > 2) wcscpy_s(p, left, L" \x2026");
+                    }
+
+                    /* overlay: bytes appended after the last section's raw data */
+                    {
+                        DWORD endRaw = 0;
+                        for (WORD i = 0; i < nSec; ++i)
+                            endRaw = MaxVal(endRaw, sec[i].rptr + sec[i].raw);
+                        ULONGLONG ov = 0;
+                        if (nSec && (ULONGLONG)endRaw < (ULONGLONG)sz.QuadPart)
+                            ov = (ULONGLONG)sz.QuadPart - endRaw;
+                        /* the certificate also sits at EOF and is not payload */
+                        if (ov && rvaN >= 5 && dirSz[4]
+                            && (ULONGLONG)dirRva[4] + dirSz[4] == (ULONGLONG)sz.QuadPart
+                            && (ULONGLONG)dirRva[4] >= endRaw)
+                            ov = (ULONGLONG)dirRva[4] - endRaw;
+                        if (ov > 0) {
+                            WCHAR a[32];
+                            FormatSizeW(ov, a, 32);
+                            put(out->overlay, _countof(out->overlay), L"%ls appended", a);
+                        }
+                    }
+                    if (fmt && fmtCch)
+                        _snwprintf_s(fmt, fmtCch, _TRUNCATE,
+                                     L"PE \x2022 %ls \x2022 %ls \x2022 %u %hs",
+                                     mach, sub, (unsigned)nSections,
+                                     nSections == 1 ? "section" : "sections");
+                    out->valid = TRUE;
+                    ok = TRUE;
+                }
+            }
+        }
+        if (buf) HeapFree(GetProcessHeap(), 0, buf);
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+/* ---------- head sniff + hex dump for unknown binary files ---------- */
+
+/* TRUE when the first 4 KB read like UTF-16 or byte text. Shared by the
+   worker's "unknown extension" path and the hex-dump decision. */
+BOOL HeadLooksText(const WCHAR* path)
+{
+    WCHAR lp[LONG_PATH];
+    if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BYTE head[4096];
+    DWORD got = 0;
+    BOOL text = FALSE;
+    if (ReadFile(h, head, sizeof(head), &got, nullptr) && got) {
+        text = TRUE;
+        const BOOL utf16 = got >= 2 && ((head[0] == 0xFF && head[1] == 0xFE) || (head[0] == 0xFE && head[1] == 0xFF));
+        for (DWORD i = 0; !utf16 && i < got; ++i)
+            if (head[i] < 32 && head[i] != '\t' && head[i] != '\n' && head[i] != '\r' && head[i] != '\f' && head[i] != 27) {
+                text = FALSE;
+                break;
+            }
+    }
+    CloseHandle(h);
+    return text;
+}
+
+/* First 8 KiB as an offset/hex/ASCII table in the (monospace) text view.
+   Gives .bin/.dat/.sav/.pak and similar opaque files something useful where
+   the fallback card only said "no preview available". */
+BOOL LoadHexDump(const WCHAR* path, WCHAR** out, size_t* outN, WCHAR* fmt, size_t fmtCch)
+{
+    if (!out || !outN || !path || !path[0]) return FALSE;
+    *out = nullptr; *outN = 0;
+    WCHAR lp[LONG_PATH];
+    if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL ok = FALSE;
+    LARGE_INTEGER sz = {};
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
+        BYTE data[8192];
+        const DWORD n = (DWORD)MinVal<LONGLONG>(sz.QuadPart, sizeof(data));
+        DWORD got = 0;
+        if (ReadFile(h, data, n, &got, nullptr) && got >= 16) {
+            static const WCHAR* hx = L"0123456789ABCDEF";
+            std::wstring t;
+            WCHAR a[32], b[32];
+            FormatSizeW((ULONGLONG)got, a, 32);
+            FormatSizeW((ULONGLONG)sz.QuadPart, b, 32);
+            t += L"Hex dump \x2014 first ";
+            t += a;
+            t += L" of ";
+            t += b;
+            t += L"\n  offsets in hex \x2022 16 bytes per row \x2022 ASCII at the right\n\n";
+            t.reserve(t.size() + (size_t)(got / 16 + 1) * 78 + 64);
+            for (DWORD row = 0; row < got; row += 16) {
+                WCHAR ln[96];
+                WCHAR* p = ln;
+                for (int k = 7; k >= 0; --k) *p++ = hx[(row >> (k * 4)) & 15];
+                *p++ = L' '; *p++ = L' ';
+                for (DWORD k = 0; k < 16; ++k) {
+                    if (row + k < got) {
+                        const BYTE v = data[row + k];
+                        *p++ = hx[v >> 4]; *p++ = hx[v & 15];
+                    } else { *p++ = L' '; *p++ = L' '; }
+                    *p++ = k == 7 ? L'\x2013' : L' ';
+                }
+                *p++ = L' '; *p++ = L' ';
+                for (DWORD k = 0; k < 16 && row + k < got; ++k) {
+                    const BYTE v = data[row + k];
+                    *p++ = v >= 32 && v < 127 ? (WCHAR)v : L'\x00B7';
+                }
+                *p = 0;
+                t += ln;
+                t += L'\n';
+            }
+            ok = AllocTextCopy(t, out, outN);
+            if (ok && fmt && fmtCch)
+                _snwprintf_s(fmt, fmtCch, _TRUNCATE, L"Hex dump \x2022 %ls", a);
+        }
+    }
+    CloseHandle(h);
+    return ok;
+}
+
 void ReadFileVersionInfo(const WCHAR* path, FileVersionInfo* vi)
 {
     memset(vi, 0, sizeof(*vi));
@@ -2583,6 +3370,12 @@ BOOL LoadQuickThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
     if (!path || !out) return FALSE;
     *out = nullptr;
     const int edge = maxEdge > 0 ? maxEdge : 320;
+
+    /* 0. Our own LRU: no Shell round trip at all. */
+    if (Gdiplus::Bitmap* hit = ShellThumbLruGet(path, edge)) {
+        *out = hit;
+        return TRUE;
+    }
 
     /* 1. Cache-only Shell thumbnail — never starts a provider. */
     if (LoadShellThumbnail(path, out, edge, TRUE, TRUE) && *out) {

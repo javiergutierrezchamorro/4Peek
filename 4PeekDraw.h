@@ -36,6 +36,39 @@ struct BackBuffer {
     }
 };
 
+/* Build the display-size PARGB DIB for a bitmap. Shared by ScaledBitmap and
+   the load worker, which pre-builds it so the first paint is a single blit
+   instead of a UI-thread resample. Safe on any thread (GDI+ included). */
+inline bool BuildScaledDib(HBITMAP* out, Gdiplus::Bitmap* b, int cx, int cy)
+{
+    *out = nullptr;
+    if (!b || cx < 1 || cy < 1) return false;
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+    bi.bmiHeader.biWidth = cx; bi.bmiHeader.biHeight = -cy;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) return false;
+    Gdiplus::Bitmap dst(cx, cy, cx * 4, PixelFormat32bppPARGB, (BYTE*)bits);
+    Gdiplus::Graphics g(&dst);
+    g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    const UINT iw = b->GetWidth(), ih = b->GetHeight();
+    /* Prefer bilinear for downscales; nearest for 1:1 / upscales (cheaper). */
+    g.SetInterpolationMode((UINT)cx >= iw ? Gdiplus::InterpolationModeNearestNeighbor
+                                          : Gdiplus::InterpolationModeBilinear);
+    Gdiplus::ImageAttributes edge; /* no dark fringe on the borders */
+    edge.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
+    if (g.DrawImage(b, Gdiplus::Rect(0, 0, cx, cy), 0, 0, (INT)iw, (INT)ih,
+                    Gdiplus::UnitPixel, &edge) != Gdiplus::Ok) {
+        DeleteObject(dib);
+        return false;
+    }
+    *out = dib;
+    return true;
+}
+
 /* a picture kept already scaled to its on-screen size: repaints are one blend.
    Transient (cache=false) frames use nearest-neighbour GDI+ and skip the DIB
    so rapid zoom/pan stays responsive; the sharp DIB is rebuilt once motion stops. */
@@ -50,29 +83,18 @@ struct ScaledBitmap {
         dib = nullptr; src = nullptr; w = h = 0;
     }
     bool Matches(const Gdiplus::Bitmap* b, int cx, int cy) const { return dib && src == b && w == cx && h == cy; }
+    /* claim a DIB built elsewhere (the load worker) */
+    void Adopt(HBITMAP d, int cx, int cy, const Gdiplus::Bitmap* b)
+    {
+        Drop();
+        dib = d; w = cx; h = cy; src = b;
+    }
     bool Build(Gdiplus::Bitmap* b, int cx, int cy)
     {
         Drop();
-        BITMAPINFO bi = {};
-        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-        bi.bmiHeader.biWidth = cx; bi.bmiHeader.biHeight = -cy;
-        bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
-        void* bits = nullptr;
-        dib = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-        if (!dib || !bits) { Drop(); return false; }
-        Gdiplus::Bitmap dst(cx, cy, cx * 4, PixelFormat32bppPARGB, (BYTE*)bits);
-        Gdiplus::Graphics g(&dst);
-        g.SetCompositingMode(Gdiplus::CompositingModeSourceCopy);
-        g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
-        const UINT iw = b->GetWidth(), ih = b->GetHeight();
-        /* Prefer bilinear for downscales; nearest for 1:1 / upscales (cheaper). */
-        g.SetInterpolationMode((UINT)cx >= iw ? Gdiplus::InterpolationModeNearestNeighbor
-                                               : Gdiplus::InterpolationModeBilinear);
-        Gdiplus::ImageAttributes edge; /* no dark fringe on the borders */
-        edge.SetWrapMode(Gdiplus::WrapModeTileFlipXY);
-        if (g.DrawImage(b, Gdiplus::Rect(0, 0, cx, cy), 0, 0, (INT)iw, (INT)ih,
-                        Gdiplus::UnitPixel, &edge) != Gdiplus::Ok) { Drop(); return false; }
-        w = cx; h = cy; src = b;
+        HBITMAP d = nullptr;
+        if (!BuildScaledDib(&d, b, cx, cy)) return false;
+        dib = d; w = cx; h = cy; src = b;
         return true;
     }
     /* cache=false: nearest-neighbour straight from the source, for transient frames */
@@ -102,6 +124,23 @@ struct ScaledBitmap {
                                 MaxVal(0, (int)(clip.bottom - clip.top))));
         g.SetInterpolationMode(Gdiplus::InterpolationModeNearestNeighbor);
         g.DrawImage(b, x, y, cx, cy);
+    }
+    /* transient frames during zoom/pan: stretch the already-scaled DIB with
+       one GDI blit instead of resampling the whole source bitmap per step */
+    void DrawStretched(HDC dc, const RECT& clip, int x, int y, int cx, int cy)
+    {
+        if (!dib || cx < 1 || cy < 1) return;
+        HDC mem = CreateCompatibleDC(dc);
+        if (!mem) return;
+        const HGDIOBJ prev = SelectObject(mem, dib);
+        const int saved = SaveDC(dc);
+        IntersectClipRect(dc, clip.left, clip.top, clip.right, clip.bottom);
+        const int oldMode = SetStretchBltMode(dc, COLORONCOLOR);
+        StretchBlt(dc, x, y, cx, cy, mem, 0, 0, w, h, SRCCOPY);
+        SetStretchBltMode(dc, oldMode);
+        RestoreDC(dc, saved);
+        SelectObject(mem, prev);
+        DeleteDC(mem);
     }
     /* centred inside box, keeping the aspect ratio */
     void DrawFit(HDC dc, const RECT& box, Gdiplus::Bitmap* b, bool upscale, bool top = false)

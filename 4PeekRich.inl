@@ -89,10 +89,19 @@ struct RtfOut {
         Esc(body, t);
         body += '}';
     }
-    /* png / jpeg only; size in twips */
-    void Picture(const std::string& d, int w, int h) {
-        const bool png = d.size() > 24 && !memcmp(d.data(), "\x89PNG", 4);
-        const bool jpg = d.size() > 4 && (u8)d[0] == 0xFF && (u8)d[1] == 0xD8;
+    /* png / jpeg after re-encoding (EMF/WMF/TIFF arrive via g_officeShrink,
+       the same path the DOC/PPT converters use); size in twips */
+    void Picture(std::string d, int w, int h) {
+        bool png = d.size() > 24 && !memcmp(d.data(), "\x89PNG", 4);
+        bool jpg = d.size() > 4 && (u8)d[0] == 0xFF && (u8)d[1] == 0xD8;
+        if (!png && !jpg && g_officeShrink && d.size() <= (32u << 20)) {
+            std::string shrunk;
+            if (g_officeShrink((const unsigned char*)d.data(), d.size(), shrunk)) {
+                png = shrunk.size() > 24 && !memcmp(shrunk.data(), "\x89PNG", 4);
+                jpg = shrunk.size() > 4 && (u8)shrunk[0] == 0xFF && (u8)shrunk[1] == 0xD8;
+                if (png || jpg) d = std::move(shrunk); /* the old bytes were undecodable */
+            }
+        }
         if ((!png && !jpg) || pictBytes + d.size() > (8u << 20)) return;
         pictBytes += d.size();
         if (w <= 0) w = 4320;
@@ -645,11 +654,19 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
 
     if (defs.st.size <= 0) defs.st.size = 24;
     if (defs.st.font.empty()) defs.st.font = L"Liberation Serif";
+    /* presentations (ODP): one separator per draw:page, like the PPTX view */
+    int pagesTotal = 0, pageIdx = 0;
+    {
+        Xml c(doc); Tok ct;
+        while (c.Next(ct))
+            if (ct.tag && !ct.close && ct.name == "page") ++pagesTotal;
+    }
     RtfOut r(L"Times New Roman");
     std::vector<RStyle> spans;
     std::vector<RTable> tables;
     std::vector<int> listNums;
     int counters[10] = {}, skip = 0, frameW = 0, frameH = 0, paras = 0;
+    char frameCls = 0; /* presentation:class: 'T' title, 'S' subtitle */
     bool inBody = false, inPara = false, bullet = false;
     size_t paraAt = 0;
     Xml x(doc); Tok t;
@@ -668,6 +685,15 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
         if (!inBody) continue;
         if (n == "annotation" || n == "tracked-changes") { if (!t.empty) skip += open ? 1 : -1; continue; }
         if (skip) continue;
+        if (n == "page" && open && pagesTotal > 1) {
+            /* slide header: "n / total" over a rule, same look as the PPTX view */
+            ++pageIdx;
+            r.body += "\\pard\\sb240\\sa120\\brdrb\\brdrs\\brdrw10\\fs18 ";
+            r.body += std::to_string(pageIdx);
+            r.body += " / ";
+            r.body += std::to_string(pagesTotal);
+            r.body += "\\par\n";
+        }
         if (n == "p" || n == "h") {
             if (open) {
                 RStyle p = defs.st;
@@ -675,6 +701,8 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
                     const int lv = std::max(1, atoi(Attr(t, "text:outline-level").c_str()));
                     p.b = 1; p.size = lv == 1 ? 36 : lv == 2 ? 32 : 28; p.sb = 240; p.sa = 120;
                 }
+                if (frameCls == 'T' && p.size <= 28) { p.size = 72; p.b = 1; }
+                else if (frameCls == 'S' && p.size <= 24) { p.size = 44; p.i = 1; }
                 resolve(Attr(t, "text:style-name"), p);
                 if (!listNums.empty()) {
                     const int lv = (int)std::min<size_t>(listNums.size(), 9);
@@ -732,7 +760,13 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
             listNums.push_back(num);
         }
         else if (n == "list-item") bullet = true;
-        else if (n == "frame") { frameW = Twips(Attr(t, "svg:width")); frameH = Twips(Attr(t, "svg:height")); }
+        else if (n == "frame") {
+            frameW = Twips(Attr(t, "svg:width")); frameH = Twips(Attr(t, "svg:height"));
+            /* presentation frames: title/subtitle placeholders look like the
+               slide does in Impress/PowerPoint instead of body size */
+            const std::string pc = Attr(t, "presentation:class");
+            frameCls = pc == "title" || pc == "ctrTitle" ? 'T' : pc == "subtitle" ? 'S' : 0;
+        } else if (n == "frame" && t.close) frameCls = 0;
         else if (n == "image" && z) {
             const std::string href = Attr(t, "xlink:href");
             if (!href.empty()) {

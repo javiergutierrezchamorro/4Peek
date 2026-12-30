@@ -40,6 +40,111 @@ static BOOL IsExplorerClassName(const WCHAR* c)
         || !wcscmp(c, L"#32770"); /* common file dialogs — optional */
 }
 
+/* File managers where Space should preview the selection and hover cards
+   should appear. Explorer is the primary target; Everything and a few others
+   expose CF_HDROP on Ctrl+C. The user can extend the list without rebuilding:
+   [Settings] ExtraWindows=class1;class2 (window class names, case-insensitive). */
+static WCHAR g_extraWindows[512] = {};
+
+void HookSetExtraWindows(const WCHAR* csv)
+{
+    wcsncpy_s(g_extraWindows, csv ? csv : L"", _TRUNCATE);
+    /* trim + ';' separators, empty segments dropped */
+    WCHAR clean[512] = {};
+    size_t o = 0;
+    for (size_t i = 0; g_extraWindows[i] && o + 1 < _countof(clean); ++i) {
+        const WCHAR c = g_extraWindows[i];
+        if (c == L';' || (c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z')
+            || (c >= L'a' && c <= L'z') || c == L'.' || c == L'_'
+            || (unsigned)c > 0x7F || c == L' ' || c == L'-')
+            clean[o++] = c == L' ' ? L';' : c;
+    }
+    clean[o] = 0;
+    wcsncpy_s(g_extraWindows, clean, _TRUNCATE);
+}
+
+BOOL IsAltFileManagerClassName(const WCHAR* c)
+{
+    if (!c || !c[0]) return FALSE;
+    if (!_wcsicmp(c, L"EVERYTHING")) return TRUE;
+    /* Directory Opus lister */
+    if (!_wcsicmp(c, L"dopus.lister")) return TRUE;
+    /* Total Commander */
+    if (!_wcsicmp(c, L"TTOTAL_CMD")) return TRUE;
+    const WCHAR* p = g_extraWindows;
+    while (p && *p) {
+        WCHAR one[64];
+        size_t n = 0;
+        while (*p == L';') ++p;
+        while (p[n] && p[n] != L';' && n + 1 < _countof(one)) ++n;
+        if (!n) break;
+        memcpy(one, p, n * sizeof(WCHAR));
+        one[n] = 0;
+        p += n;
+        if (!_wcsicmp(c, one)) return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL IsPreviewableClassName(const WCHAR* c)
+{
+    return IsExplorerClassName(c) || IsAltFileManagerClassName(c);
+}
+
+/* ---- integrity checks: UIPI blocks SendInput / WM_COMMAND / UIA from a
+   lower-integrity process into an elevated one, so Space and the hover card
+   can never reach an elevated Everything/TC — surface that instead of
+   failing silently ---- */
+
+BOOL SelfIsElevated()
+{
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return FALSE;
+    TOKEN_ELEVATION el = {};
+    DWORD got = 0;
+    const BOOL high = GetTokenInformation(tok, TokenElevation, &el, sizeof(el), &got)
+        && el.TokenIsElevated;
+    CloseHandle(tok);
+    return high;
+}
+
+BOOL WindowIsElevated(HWND hwnd)
+{
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (!pid) return FALSE;
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!hp) return FALSE;
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(hp, TOKEN_QUERY, &tok)) {
+        CloseHandle(hp);
+        /* a lower-IL caller cannot open the token of a higher-IL process */
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    TOKEN_ELEVATION el = {};
+    DWORD got = 0;
+    const BOOL high = GetTokenInformation(tok, TokenElevation, &el, sizeof(el), &got)
+        && el.TokenIsElevated;
+    CloseHandle(tok);
+    CloseHandle(hp);
+    return high;
+}
+
+const WCHAR* AltManagerLabel(const WCHAR* cls)
+{
+    if (!_wcsicmp(cls, L"EVERYTHING")) return L"Everything";
+    if (!_wcsicmp(cls, L"TTOTAL_CMD")) return L"Total Commander";
+    if (!_wcsicmp(cls, L"dopus.lister")) return L"Directory Opus";
+    return cls;
+}
+
+/* app + note on the tray tooltip; empty string clears */
+void TraySetNote(const WCHAR* note)
+{
+    extern void TrayNoteApply(const WCHAR* note); /* 4Peek.cpp, tray thread */
+    TrayNoteApply(note);
+}
+
 /* Shared: hwnd or its root is an Explorer/Desktop window (no process probe). */
 BOOL IsShellExplorerHwnd(HWND hwnd)
 {
@@ -47,13 +152,13 @@ BOOL IsShellExplorerHwnd(HWND hwnd)
     WCHAR c[96]; ClassOf(hwnd, c, 96);
     if (!wcscmp(c, L"Shell_TrayWnd") || !wcscmp(c, L"Shell_SecondaryTrayWnd"))
         return FALSE;
-    if (IsExplorerClassName(c)) return TRUE;
+    if (IsPreviewableClassName(c)) return TRUE;
     HWND root = GetAncestor(hwnd, GA_ROOT);
     if (root && root != hwnd) {
         ClassOf(root, c, 96);
         if (!wcscmp(c, L"Shell_TrayWnd") || !wcscmp(c, L"Shell_SecondaryTrayWnd"))
             return FALSE;
-        if (IsExplorerClassName(c)) return TRUE;
+        if (IsPreviewableClassName(c)) return TRUE;
     }
     return FALSE;
 }
@@ -400,6 +505,15 @@ BOOL GetSelectedPath(WCHAR* out, size_t cch)
     HWND target = GetAncestor(fg, GA_ROOT);
     if (!target) target = fg;
 
+    /* Everything / Opus / TC: no IShellWindows. Use the clipboard path that
+       the Space handler already falls back to, but try it here first so the
+       primary GetSelectedPath call succeeds without a retry delay. */
+    {
+        WCHAR cls[96]; ClassOf(target, cls, 96);
+        if (IsAltFileManagerClassName(cls))
+            return GetSelectedPathViaClipboard(out, cch);
+    }
+
     IShellWindows* psw = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_ALL,
                                   IID_IShellWindows, (void**)&psw);
@@ -494,7 +608,7 @@ BOOL GetSelectedPathViaClipboard(WCHAR* out, size_t cch)
     HWND fg = GetForegroundWindow();
     if (!fg) return FALSE;
     WCHAR cls[96]; ClassOf(fg, cls, 96);
-    if (wcscmp(cls, L"CabinetWClass") && wcscmp(cls, L"Progman") && wcscmp(cls, L"WorkerW"))
+    if (!IsPreviewableClassName(cls))
         return FALSE;
 
     HGLOBAL saved = nullptr;
@@ -512,13 +626,24 @@ BOOL GetSelectedPathViaClipboard(WCHAR* out, size_t cch)
     }
 
     const DWORD before = GetClipboardSequenceNumber();
-    INPUT inputs[4] = {};
-    for (int i = 0; i < 4; ++i) inputs[i].type = INPUT_KEYBOARD;
-    inputs[0].ki.wVk = VK_CONTROL;
-    inputs[1].ki.wVk = 'C';
-    inputs[2].ki.wVk = 'C'; inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
-    inputs[3].ki.wVk = VK_CONTROL; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(4, inputs, sizeof(INPUT));
+    HWND cmdTo = nullptr; /* Total Commander: internal command, not Ctrl+C */
+    {
+        WCHAR cls[96]; ClassOf(fg, cls, 96);
+        if (!_wcsicmp(cls, L"TTOTAL_CMD")) cmdTo = fg;
+    }
+    if (cmdTo) {
+        /* cm_CopyFullNamesToClip (2018): Ctrl+C copies names WITHOUT paths
+           there, so the plain fallback can never resolve them. */
+        PostMessageW(cmdTo, WM_COMMAND, MAKEWPARAM(2018, 0), 0);
+    } else {
+        INPUT inputs[4] = {};
+        for (int i = 0; i < 4; ++i) inputs[i].type = INPUT_KEYBOARD;
+        inputs[0].ki.wVk = VK_CONTROL;
+        inputs[1].ki.wVk = 'C';
+        inputs[2].ki.wVk = 'C'; inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
+        inputs[3].ki.wVk = VK_CONTROL; inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput(4, inputs, sizeof(INPUT));
+    }
 
     BOOL ok = FALSE;
     const ULONGLONG until = GetTickCount64() + 400;
@@ -530,13 +655,47 @@ BOOL GetSelectedPathViaClipboard(WCHAR* out, size_t cch)
         if (GetClipboardSequenceNumber() == before || !OpenClipboard(g_hwndTray)) continue;
         HDROP drop = (HDROP)GetClipboardData(CF_HDROP);
         ok = drop && DragQueryFileW(drop, 0, out, (UINT)cch) > 0;
-        if (ok && saved) {
-            EmptyClipboard();
-            if (SetClipboardData(CF_UNICODETEXT, saved)) saved = nullptr;
+        /* Everything often puts a single path (or multi-line list) as text. */
+        if (!ok) {
+            HANDLE text = GetClipboardData(CF_UNICODETEXT);
+            const WCHAR* s = text ? (const WCHAR*)GlobalLock(text) : nullptr;
+            if (s && s[0]) {
+                for (size_t line = 0; s[line] && !ok; ) {
+                    WCHAR buf[LONG_PATH];
+                    size_t i = 0;
+                    while (s[line + i] && s[line + i] != L'\r' && s[line + i] != L'\n'
+                           && i + 1 < LONG_PATH) {
+                        buf[i] = s[line + i]; ++i;
+                    }
+                    buf[i] = 0;
+                    /* stop after the final line even without a newline */
+                    const WCHAR nl = s[line + i];
+                    if (buf[0] && (PathFileExistsW(buf) || PathIsUNCW(buf)))
+                        ok = wcsncpy_s(out, cch, buf, _TRUNCATE) == 0;
+                    if (!nl) break;
+                    line += i + (nl == L'\r' && s[line + i + 1] == L'\n' ? 2 : 1);
+                }
+            }
+            if (text) GlobalUnlock(text);
         }
         CloseClipboard();
     }
+    /* put the user's clipboard back on every exit path, not only success:
+       a failed Ctrl+C must not eat it (1.37 regression) */
+    if (saved && OpenClipboard(g_hwndTray)) {
+        EmptyClipboard();
+        if (SetClipboardData(CF_UNICODETEXT, saved)) saved = nullptr;
+        CloseClipboard();
+    }
     if (saved) GlobalFree(saved);
+    if (ok) {
+        TraySetNote(L"");
+    } else if (!SelfIsElevated() && WindowIsElevated(fg)) {
+        /* keystrokes never reach an elevated target from here (UIPI): say so */
+        WCHAR note[160];
+        swprintf_s(note, L"%ls %ls", AltManagerLabel(cls), Tr(L"ElevatedNote"));
+        TraySetNote(note);
+    }
     return ok;
 }
 

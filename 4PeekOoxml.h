@@ -55,10 +55,10 @@ enum OoxKind {
 };
 
 /* documents the RichEdit view renders (4PeekRich.inl) */
-enum { DOC_NONE, DOC_DOCX, DOC_ODT, DOC_RTF, DOC_MD, DOC_FB2, DOC_WORD97, DOC_PPT, DOC_PPTX };
+enum { DOC_NONE, DOC_DOCX, DOC_ODT, DOC_RTF, DOC_MD, DOC_FB2, DOC_WORD97, DOC_PPT, DOC_PPTX, DOC_ODP };
 bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
               std::string& rtf, int* pageTw, int* marTw,
-              int* pages = nullptr);
+              int* pages = nullptr, int* pics = nullptr);
 
 /* false = not a readable package (encrypted, ZIP64, damaged, wrong kind) */
 bool OoxmlToText(OoxRead read, void* ctx, unsigned long long size,
@@ -79,30 +79,30 @@ bool OoxZipMember(OoxRead read, void* ctx, unsigned long long size,
                   const std::wstring& name, std::string& data);
 /* Word 97 (formatting, tables, pictures) or PowerPoint 97 (all slides) -> RTF */
 bool CfbToRtf(OoxRead read, void* ctx, unsigned long long size, bool presentation,
-              std::string& rtf, int* pageTw, int* marTw, int* slides);
+              std::string& rtf, int* pageTw, int* marTw, int* slides, int* pics = nullptr);
 bool CfbToText(OoxRead read, void* ctx, unsigned long long size,
                OoxKind kind, size_t maxChars, std::wstring& out);
 
 /* Spreadsheet parsed into cells (painted by the viewer's Excel-style grid).
-   "text" joins every cell \n-terminated for Ctrl+F; cellOff/Row/Col/Sheet map
-   a match offset back to its cell (row-major, so binary searchable). */
+   Readers fill an OoxGrid per sheet; adding it here packs every cell into one
+   NUL-terminated block (4 B + text per cell instead of one std::wstring each).
+   That block is also the Ctrl+F haystack: no second copy is ever built. */
 struct OoxSheet {
-    std::vector<OoxGrid> grids;      /* one grid per sheet (1 for CSV/TSV) */
+    std::wstring text;               /* every cell of every sheet, NUL-terminated */
+    std::vector<int> cellOff;        /* cell index -> text offset, plus end sentinel */
+    std::vector<int> sheetCellStart; /* first global cell index of each sheet */
+    std::vector<std::vector<int>> rowStart; /* per sheet: first cell of each row, plus end */
+    std::vector<int> sheetCols;      /* widest row of each sheet */
     std::vector<std::wstring> names; /* sheet names (1 empty entry for CSV) */
     std::vector<char> trunc;         /* row/column cap hit per sheet */
     bool firstRowNames = false;      /* CSV/TSV: row 1 = field-name header */
-    int cellCount = 0;               /* total cells across sheets */
-    /* Ctrl+F index — built on demand (OoxEnsureFindText), bounded at 8 M chars:
-       a maximal workbook used to hold it up front (~230 MB private bytes) */
-    bool findBuilt = false;
-    std::wstring text;               /* joined cell text, \n-terminated */
-    std::vector<int> cellOff;        /* global cell index -> text offset */
-    std::vector<int> sheetCellStart; /* first global cell index of each sheet */
-    std::vector<std::vector<int>> rowCells; /* cells per row, per sheet */
-};
 
-/* build text + cellOff on the first Ctrl+F (no-op afterwards) */
-void OoxEnsureFindText(OoxSheet& s);
+    int Rows(int s) const { return (int)rowStart[s].size() - 1; }
+    int Cols(int s, int r) const { return rowStart[s][r + 1] - rowStart[s][r]; }
+    /* "" past the end of a short row */
+    const WCHAR* Cell(int s, int r, int c) const { return c < Cols(s, r) ? text.data() + cellOff[rowStart[s][r] + c] : L""; }
+    int Len(int s, int r, int c) const { const int i = rowStart[s][r] + c; return c < Cols(s, r) ? cellOff[i + 1] - cellOff[i] - 1 : 0; }
+};
 
 bool OoxSheetToGrid(OoxRead read, void* ctx, unsigned long long size,
                     OoxKind kind, OoxSheet& out);      /* OOX_SHEET / ODF_SHEET */

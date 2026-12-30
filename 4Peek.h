@@ -67,7 +67,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-#define APP_VERSION     L"1.37"
+#define APP_VERSION     L"1.48"
 #define APP_NAME        L"4Peek"
 #define APP_AUTHOR      L"Javier Guti\u00E9rrez Chamorro"
 #define APP_YEAR        L"2026"
@@ -97,6 +97,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 
 #define WM_PDF_PAGE     (WM_APP + 12)  /* 4PeekPdf.cpp: a page finished rendering */
 #define WM_THUMB_READY  (WM_APP + 13)  /* slow Shell thumbnail, after the quick result */
+#define WM_APP_SET_NOTE (WM_APP + 14)  /* hover thread: tray tooltip note (lp = heap string) */
 
 #define ID_TRAY_QUIT    1001
 #define ID_TRAY_ABOUT   1003
@@ -137,6 +138,41 @@ BOOL ViewFindItem(IFolderView2* view, const WCHAR* name, int index, WCHAR* out, 
 BOOL ResolveExplorerItemPath(HWND root, const WCHAR* name, int index, WCHAR* out, size_t cch);
 /* TRUE if hwnd (or its GA_ROOT) is Explorer / Desktop shell. */
 BOOL IsShellExplorerHwnd(HWND hwnd);
+/* non-Explorer file managers (Everything, DOpus, TC, [Settings] ExtraWindows) */
+BOOL IsAltFileManagerClassName(const WCHAR* cls);
+void HookSetExtraWindows(const WCHAR* csv);
+/* UIPI: a lower-integrity process cannot reach an elevated one (input, UIA) */
+BOOL SelfIsElevated();
+BOOL WindowIsElevated(HWND hwnd);
+const WCHAR* AltManagerLabel(const WCHAR* cls);
+/* tray tooltip note (e.g. "Everything is elevated — run 4Peek as admin") */
+void TraySetNote(const WCHAR* note);
+/* PE header report for EXE/DLL previews */
+BOOL IsPePath(const WCHAR* path);
+/* header fields shown on the details card (icon + basic properties + these) */
+struct PeCardInfo {
+    WCHAR machine[48];    /* x64 (PE32+) */
+    WCHAR subsystem[24];
+    WCHAR linkTime[64];
+    WCHAR linker[24];
+    WCHAR entry[56];      /* "RVA 0x1400 • base 0x140000000" */
+    WCHAR sizes[72];      /* "code 12 KiB • image 0x1A000" */
+    WCHAR features[128];
+    WCHAR dirs[128];
+    WCHAR runtime[56];
+    WCHAR imports[152];   /* "3 modules / 128 functions: a.dll b.dll" */
+    WCHAR exports[88];
+    WCHAR resources[104];
+    WCHAR pdb[64];
+    WCHAR sections[208];  /* ".text 148 KiB rwx 6.2 • ..." */
+    WCHAR overlay[56];
+    BOOL  valid;
+};
+BOOL LoadPeCard(const WCHAR* path, PeCardInfo* out, WCHAR* fmt = nullptr, size_t fmtCch = 0);
+/* TRUE when the first 4 KB read like text (worker: unknown-extension sniff) */
+BOOL HeadLooksText(const WCHAR* path);
+/* offset/hex/ASCII table of the first 8 KiB — unknown opaque binaries */
+BOOL LoadHexDump(const WCHAR* path, WCHAR** out, size_t* outN, WCHAR* fmt, size_t fmtCch);
 BOOL GetSelectedPathViaClipboard(WCHAR* out, size_t cch);
 /* Windows 11 tabs: is this IShellWindows entry the visible tab of frame root? */
 BOOL IsActiveTab(IDispatch* disp, HWND root);
@@ -241,8 +277,8 @@ void PreviewWarm(const WCHAR* path);
 void PreviewWarmComplete(BOOL success, LONG gen); /* UI-thread completion from WM_WARM_READY */
 BOOL PreviewWarmPending();          /* TRUE while the warm-up worker runs */
 /* maxEdge: decode so the longest side is <= maxEdge (0 = full size) */
-BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
-BOOL LoadImageFileNoShell(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge);
+BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, int* exifOrientation = nullptr);
+BOOL LoadImageFileNoShell(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, int* exifOrientation = nullptr);
 /* Everything that yields a picture without starting a Shell provider:
    Explorer's cache, the file's own package/embedded thumbnail, our decoders.
    Same source order for the preview window and the hover card. */
@@ -271,7 +307,10 @@ BOOL LoadTextFile(const WCHAR* path, WCHAR** out, size_t* chars,
    paints with the Excel look (4PeekFormats.cpp). */
 BOOL LoadSheetFile(const WCHAR* path, OoxSheet* out);
 
-/* QuickPeek (yunhuaCN): honor the EXIF orientation flag before first paint. */
+/* QuickPeek (yunhuaCN): honor the EXIF orientation flag before first paint.
+   The (int, bmp) overload applies a value already read during the decode —
+   the normal path now costs no second file open. */
+void ApplyExifOrientation(int orientation, Gdiplus::Bitmap* bmp);
 void ApplyExifOrientation(const WCHAR* path, Gdiplus::Bitmap* bmp);
 
 /* Zen-Peek / Peek folder preview: enumerated entries, dirs first. */
@@ -333,6 +372,9 @@ BOOL IsZipListPath(const WCHAR* path);
 struct PdfDoc;
 PdfDoc* PdfOpen(const WCHAR* path, int pageWidth);
 UINT PdfPageCount(PdfDoc* d); /* 0 when unknown */
+UINT PdfStartPage(PdfDoc* d);  /* first page with rendered content */
+/* scroll offset that shows the first content page (white covers skipped) */
+int  PdfStartScrollY(PdfDoc* d, int pageWidth);
 void PdfClose(PdfDoc* d);
 int  PdfPageWidth(const RECT& cr, int dpi);
 void PdfZoom(PdfDoc* d, double f, int* scrollY);
