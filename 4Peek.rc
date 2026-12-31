@@ -21,8 +21,8 @@ BEGIN
 END
 
 1 VERSIONINFO
-FILEVERSION 1,48,0,0
-PRODUCTVERSION 1,48,0,0
+FILEVERSION 1,55,0,0
+PRODUCTVERSION 1,55,0,0
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS 0x40004L
@@ -35,12 +35,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Javier Gutiérrez Chamorro"
             VALUE "FileDescription", "4Peek - spacebar file previewer"
-            VALUE "FileVersion", "1.48"
+            VALUE "FileVersion", "1.55"
             VALUE "InternalName", "4Peek"
             VALUE "LegalCopyright", "Copyright © 2026 Javier Gutiérrez Chamorro (MIT License)"
             VALUE "OriginalFilename", "4Peek.exe"
             VALUE "ProductName", "4Peek"
-            VALUE "ProductVersion", "1.48"
+            VALUE "ProductVersion", "1.55"
         END
     END
     BLOCK "VarFileInfo"
@@ -50,7 +50,7 @@ BEGIN
 END
 
 
-IDD_OPTIONSBOX DIALOGEX 0, 0, 300, 246
+IDD_OPTIONSBOX DIALOGEX 0, 0, 300, 232
 STYLE DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
 CAPTION "Options"
 FONT 9, "Segoe UI"
@@ -64,14 +64,13 @@ BEGIN
     AUTOCHECKBOX    "Always on top",IDC_OPT_TOPMOST,10,62,260,10
     AUTOCHECKBOX    "Close on focus loss",IDC_OPT_AUTOCLOSE,10,76,260,10
     AUTOCHECKBOX    "Confirm before deleting",IDC_OPT_CONFIRMDEL,10,90,260,10
-    AUTOCHECKBOX    "Details tooltip inside the preview window",IDC_OPT_TIP,10,104,260,10
-    AUTOCHECKBOX    "Film strip (bottom bar)",IDC_OPT_STRIP,10,118,260,10
-    AUTOCHECKBOX    "Fit window to image",IDC_OPT_AUTOFIT,10,132,260,10
-    AUTOCHECKBOX    "Show hover cards",IDC_OPT_HOVER,10,146,260,10
-    AUTOCHECKBOX    "Start with Windows",IDC_OPT_STARTUP,10,160,280,10
-    AUTOCHECKBOX    "Check for updates automatically",IDC_OPT_UPDATE,10,176,280,10
-    LTEXT           "Last check: never",IDC_OPT_UPDATE_STATUS,10,194,185,12
-    PUSHBUTTON      "Check now",IDC_OPT_UPDATE_NOW,205,190,80,16
-    DEFPUSHBUTTON   "OK",IDOK,190,222,45,14
-    PUSHBUTTON      "Cancel",IDCANCEL,240,222,45,14
+    AUTOCHECKBOX    "Film strip (bottom bar)",IDC_OPT_STRIP,10,104,260,10
+    AUTOCHECKBOX    "Fit window to image",IDC_OPT_AUTOFIT,10,118,260,10
+    AUTOCHECKBOX    "Show hover cards",IDC_OPT_HOVER,10,132,260,10
+    AUTOCHECKBOX    "Start with Windows",IDC_OPT_STARTUP,10,146,280,10
+    AUTOCHECKBOX    "Check for updates automatically",IDC_OPT_UPDATE,10,162,280,10
+    LTEXT           "Last check: never",IDC_OPT_UPDATE_STATUS,10,180,185,12
+    PUSHBUTTON      "Check now",IDC_OPT_UPDATE_NOW,205,176,80,16
+    DEFPUSHBUTTON   "OK",IDOK,190,208,45,14
+    PUSHBUTTON      "Cancel",IDCANCEL,240,208,45,14
 END

@@ -94,9 +94,14 @@ struct RtfOut {
     void Picture(std::string d, int w, int h) {
         bool png = d.size() > 24 && !memcmp(d.data(), "\x89PNG", 4);
         bool jpg = d.size() > 4 && (u8)d[0] == 0xFF && (u8)d[1] == 0xD8;
-        if (!png && !jpg && g_officeShrink && d.size() <= (32u << 20)) {
+        const unsigned edge = PictureEdge(w, h);
+        unsigned pw = 0, ph = 0; bool isPng = false;
+        const bool big = (png || jpg) &&
+            OfficeRtf::ImageSize((const unsigned char*)d.data(), d.size(), pw, ph, isPng) &&
+            (pw > edge + edge / 4 || ph > edge + edge / 4);
+        if ((big || (!png && !jpg)) && g_officeShrink && d.size() <= (32u << 20)) {
             std::string shrunk;
-            if (g_officeShrink((const unsigned char*)d.data(), d.size(), shrunk)) {
+            if (g_officeShrink((const unsigned char*)d.data(), d.size(), edge, shrunk)) {
                 png = shrunk.size() > 24 && !memcmp(shrunk.data(), "\x89PNG", 4);
                 jpg = shrunk.size() > 4 && (u8)shrunk[0] == 0xFF && (u8)shrunk[1] == 0xD8;
                 if (png || jpg) d = std::move(shrunk); /* the old bytes were undecodable */
@@ -274,24 +279,29 @@ static void DocxThemeFont(const Tok& t, RStyle& st,
     if (!th.empty()) st.font = th.compare(0, 5, "major") ? body : heading;
 }
 
-static std::string ZipRel(const std::string& rels, const std::string& id)
-{
-    Xml x(rels); Tok t;
-    while (x.Next(t))
-        if (t.tag && t.name == "Relationship" && Attr(t, "Id") == id) {
-            std::string g = Attr(t, "Target");
-            if (Attr(t, "TargetMode") == "External") return std::string();
-            if (!g.empty() && g[0] == '/') return g.substr(1);
-            return "word/" + g;
-        }
-    return std::string();
-}
-
 static bool DocxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw)
 {
     const std::string doc = z.Part("word/document.xml", 24u << 20);
     if (doc.empty()) return false;
     const std::string rels = z.Part("word/_rels/document.xml.rels", 1u << 20);
+
+    /* rels parsed once: the per-image scan re-tokenized the same XML per
+       <a:blip> (O(images × rels) on the load worker) */
+    std::unordered_map<std::string, std::pair<std::string, bool>> relMap;
+    {
+        Xml x(rels); Tok t;
+        while (x.Next(t))
+            if (t.tag && !t.close && t.name == "Relationship")
+                relMap.emplace(Attr(t, "Id"),
+                               std::make_pair(Attr(t, "Target"), Attr(t, "TargetMode") == "External"));
+    }
+    auto zipRel = [&relMap](const std::string& id) -> std::string {
+        const auto it = relMap.find(id);
+        if (it == relMap.end() || it->second.second) return std::string(); /* missing or TargetMode="External" */
+        const std::string& g = it->second.first;
+        if (!g.empty() && g[0] == '/') return g.substr(1);
+        return "word/" + g;
+    };
 
     /* theme fonts, document defaults and named styles */
     std::wstring body = L"Calibri", heading = L"Calibri Light";
@@ -525,7 +535,7 @@ static bool DocxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw)
         else if (n == "softHyphen" && inRun) para += "\\-";
         else if (n == "extent") { picW = (int)(atoll(Attr(t, "cx").c_str()) / 635); picH = (int)(atoll(Attr(t, "cy").c_str()) / 635); }
         else if (n == "blip" || n == "imagedata") {
-            const std::string part = ZipRel(rels, Attr(t, n == "blip" ? "r:embed" : "r:id"));
+            const std::string part = zipRel(Attr(t, n == "blip" ? "r:embed" : "r:id"));
             if (!part.empty()) {
                 std::string keep; keep.swap(r.body);
                 r.Picture(z.Part(part.c_str(), 6u << 20), picW, picH);
@@ -610,7 +620,7 @@ static void OdfProp(const Tok& t, OStyle& o)
     }
 }
 
-static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, std::string& rtf, int* pageTw, int* marTw)
+static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, std::string& rtf, int* pageTw, int* marTw, bool slides = true)
 {
     std::map<std::string, OStyle> styles;
     OStyle defs;
@@ -654,9 +664,11 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
 
     if (defs.st.size <= 0) defs.st.size = 24;
     if (defs.st.font.empty()) defs.st.font = L"Liberation Serif";
-    /* presentations (ODP): one separator per draw:page, like the PPTX view */
+    /* presentations (ODP): one separator per draw:page, like the PPTX view.
+       The count needs a full pass over content.xml before the first header —
+       text documents never carry draw:page, so they skip the pass entirely. */
     int pagesTotal = 0, pageIdx = 0;
-    {
+    if (slides) {
         Xml c(doc); Tok ct;
         while (c.Next(ct))
             if (ct.tag && !ct.close && ct.name == "page") ++pagesTotal;
@@ -666,6 +678,9 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
     std::vector<RTable> tables;
     std::vector<int> listNums;
     int counters[10] = {}, skip = 0, frameW = 0, frameH = 0, paras = 0;
+    std::string frameStyle; /* presentation style of the open frame */
+    std::wstring marker;    /* slide bullet waiting for the size of its text */
+    size_t slideAt = 0, titleAt = 0;
     char frameCls = 0; /* presentation:class: 'T' title, 'S' subtitle */
     bool inBody = false, inPara = false, bullet = false;
     size_t paraAt = 0;
@@ -675,6 +690,7 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
             if (inPara && !skip && !spans.empty()) {
                 std::wstring w;
                 Decode(w, t.s, t.n);
+                if (!marker.empty() && !w.empty()) { r.Run(spans.back(), marker); marker.clear(); }
                 r.Run(spans.back(), w);
             }
             continue;
@@ -694,6 +710,7 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
             r.body += std::to_string(pagesTotal);
             r.body += "\\par\n";
         }
+        if (n == "page" && open) slideAt = r.body.size();
         if (n == "p" || n == "h") {
             if (open) {
                 RStyle p = defs.st;
@@ -703,6 +720,21 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
                 }
                 if (frameCls == 'T' && p.size <= 28) { p.size = 72; p.b = 1; }
                 else if (frameCls == 'S' && p.size <= 24) { p.size = 44; p.i = 1; }
+                /* slide text takes size and colour from the frame's
+                   presentation style; list depth selects outline1..9 */
+                if (!frameStyle.empty()) {
+                    std::string fs = frameStyle;
+                    const auto st = styles.find(fs);
+                    if (st != styles.end() && listNums.size() > 1) {
+                        const std::string& par = st->second.parent;
+                        const size_t at = par.rfind("outline");
+                        if (at != std::string::npos) {
+                            resolve(fs, p);
+                            fs = par.substr(0, at + 7) + std::to_string(std::min<size_t>(listNums.size(), 9));
+                        }
+                    }
+                    resolve(fs, p);
+                }
                 resolve(Attr(t, "text:style-name"), p);
                 if (!listNums.empty()) {
                     const int lv = (int)std::min<size_t>(listNums.size(), 9);
@@ -714,7 +746,8 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
                 if (!tables.empty()) r.body += "\\intbl ";
                 if (bullet) {
                     const int lv = (int)std::min<size_t>(listNums.size(), 9);
-                    r.Run(p, listNums.back() ? std::to_wstring(++counters[lv]) + L".\t" : std::wstring(L"\x2022\t"));
+                    marker = listNums.back() ? std::to_wstring(++counters[lv]) + L".\t" : std::wstring(L"\x2022\t");
+                    if (frameStyle.empty()) { r.Run(p, marker); marker.clear(); }
                     bullet = false;
                 }
                 spans.assign(1, p);
@@ -723,6 +756,7 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
             }
             if (!open || t.empty) {
                 inPara = false;
+                marker.clear(); /* an empty slide paragraph shows no bullet */
                 r.body += "\\par\n";
                 ++paras;
                 if (!tables.empty()) {
@@ -741,7 +775,13 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
             } else if (!open && spans.size() > 1) spans.pop_back();
         }
         else if (!open) {
-            if (n == "list" && !listNums.empty()) listNums.pop_back();
+            if (n == "frame") {
+                /* the title goes first, wherever it sits in the z-order */
+                if (frameCls == 'T' && tables.empty() && titleAt > slideAt && titleAt < r.body.size())
+                    std::rotate(r.body.begin() + slideAt, r.body.begin() + titleAt, r.body.end());
+                frameCls = 0; frameStyle.clear();
+            }
+            else if (n == "list" && !listNums.empty()) listNums.pop_back();
             else if (n == "table" && !tables.empty()) {
                 RTable done = tables.back();
                 tables.pop_back();
@@ -766,7 +806,10 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
                slide does in Impress/PowerPoint instead of body size */
             const std::string pc = Attr(t, "presentation:class");
             frameCls = pc == "title" || pc == "ctrTitle" ? 'T' : pc == "subtitle" ? 'S' : 0;
-        } else if (n == "frame" && t.close) frameCls = 0;
+            frameStyle = Attr(t, "presentation:style-name");
+            titleAt = r.body.size();
+            if (t.empty) { frameCls = 0; frameStyle.clear(); }
+        }
         else if (n == "image" && z) {
             const std::string href = Attr(t, "xlink:href");
             if (!href.empty()) {

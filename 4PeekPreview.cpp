@@ -157,7 +157,6 @@ struct WarmJob {
 static volatile LONG g_warmBusy = 0;
 static volatile LONG g_warmGen = 0;
 static CLSID g_warmClsid = {};      /* UI thread only (PreviewWarm) */
-static BOOL  g_warmClsidOk = FALSE; /* UI thread only (PreviewWarm) */
 
 static DWORD WINAPI WarmWorker(LPVOID param)
 {
@@ -226,7 +225,6 @@ void PreviewWarm(const WCHAR* path)
     if (FAILED(CLSIDFromString(clsidStr, &clsid))) return;
     /* Already warmed this handler type this session — skip. */
     if (AlreadyWarmed(clsid)) return;
-    if (g_warmClsidOk && IsEqualCLSID(g_warmClsid, clsid)) return;
     if (InterlockedCompareExchange(&g_warmBusy, 1, 0) != 0)
         return; /* one warm-up running: the next navigation retries */
     WarmJob* j = (WarmJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(WarmJob));
@@ -241,13 +239,11 @@ void PreviewWarm(const WCHAR* path)
     /* Completion is reported to the UI thread. A failed surrogate activation
        must remain retryable; merely queueing this work is not success. */
     g_warmClsid = clsid;
-    g_warmClsidOk = FALSE;
 }
 
 void PreviewWarmComplete(BOOL success, LONG gen)
 {
     if (gen != InterlockedCompareExchange(&g_warmGen, 0, 0)) return;
-    g_warmClsidOk = success ? TRUE : FALSE;
     if (success) RememberWarmed(g_warmClsid);
 }
 
@@ -329,16 +325,22 @@ struct PreviewFactoryEntry { CLSID id = {}; IClassFactory* cf = nullptr; };
 static PreviewFactoryEntry s_factoryCache[8];
 static unsigned s_factoryNext = 0;
 
+/* The surrogate may already have exited; Release is still required, while
+   LockServer(FALSE) is only a best-effort balancing call. */
+static void FactoryDrop(PreviewFactoryEntry& e)
+{
+    if (!e.cf) return;
+    e.cf->LockServer(FALSE);
+    e.cf->Release();
+    e.cf = nullptr;
+}
+
 static IClassFactory* FactoryFor(REFCLSID clsid, BOOL drop = FALSE)
 {
     for (auto& c : s_factoryCache) {
         if (!c.cf || !IsEqualCLSID(c.id, clsid)) continue;
         if (!drop) return c.cf;
-        /* The surrogate may already have exited; Release is still required,
-           while LockServer(FALSE) is only a best-effort balancing call. */
-        c.cf->LockServer(FALSE);
-        c.cf->Release();
-        c.cf = nullptr;
+        FactoryDrop(c);
         return nullptr;
     }
     if (drop) return nullptr;
@@ -352,10 +354,7 @@ static IClassFactory* FactoryFor(REFCLSID clsid, BOOL drop = FALSE)
         return nullptr;
     }
     PreviewFactoryEntry& slot = s_factoryCache[s_factoryNext++ % _countof(s_factoryCache)];
-    if (slot.cf) {
-        slot.cf->LockServer(FALSE);
-        slot.cf->Release();
-    }
+    FactoryDrop(slot);
     slot.id = clsid;
     slot.cf = cf;
     return cf;
@@ -363,14 +362,7 @@ static IClassFactory* FactoryFor(REFCLSID clsid, BOOL drop = FALSE)
 
 static void FactoryCacheClear()
 {
-    for (auto& entry : s_factoryCache) {
-        if (!entry.cf) continue;
-        entry.cf->LockServer(FALSE);
-        entry.cf->Release();
-        entry.cf = nullptr;
-        entry.id = CLSID{};
-    }
-    s_factoryNext = 0;
+    for (auto& entry : s_factoryCache) FactoryDrop(entry);
 }
 
 static BOOL InitHandler(IPreviewHandler* ph, const WCHAR* path)
@@ -627,35 +619,23 @@ void PreviewStart(HWND parent, const WCHAR* path, const RECT* clientAboveBar, LO
             return; /* old STA is still draining; never create a second owner */
         }
     }
-    if (HstGetState() == HST_STARTING || HstGetState() == HST_READY ||
-        HstGetState() == HST_STOPPING) return;
-    if (!HstEnsureThread()) {
-        HstSetState(HST_FAILED);
-        PostMessageW(parent, WM_HANDLER_FAILED, (WPARAM)tag, 0);
-        return;
-    }
-    OpenJob* j = (OpenJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(OpenJob));
-    if (!j) {
-        HstSetState(HST_FAILED);
-        PostMessageW(parent, WM_HANDLER_FAILED, (WPARAM)tag, 0);
-        return;
-    }
-    j->parent = parent;
-    j->gen = tag;
-    j->area = *clientAboveBar;
-    if (wcslen(path) >= _countof(j->path)) {
+    const LONG state = HstGetState();
+    if (state == HST_STARTING || state == HST_READY || state == HST_STOPPING) return;
+
+    OpenJob* j = nullptr;
+    if (wcslen(path) < LONG_PATH && HstEnsureThread())
+        j = (OpenJob*)HeapAlloc(GetProcessHeap(), 0, sizeof(OpenJob));
+    if (j) {
+        j->parent = parent;
+        j->gen = tag;
+        j->area = *clientAboveBar;
+        wcscpy_s(j->path, path);
+        HstSetState(HST_STARTING);
+        if (PostThreadMessageW(g_hstTid, PVM_OPEN, 0, (LPARAM)j)) return;
         HeapFree(GetProcessHeap(), 0, j);
-        HstSetState(HST_FAILED);
-        PostMessageW(parent, WM_HANDLER_FAILED, (WPARAM)tag, 0);
-        return;
     }
-    wcscpy_s(j->path, path);
-    HstSetState(HST_STARTING);
-    if (!PostThreadMessageW(g_hstTid, PVM_OPEN, 0, (LPARAM)j)) {
-        HeapFree(GetProcessHeap(), 0, j);
-        HstSetState(HST_FAILED);
-        PostMessageW(parent, WM_HANDLER_FAILED, (WPARAM)tag, 0);
-    }
+    HstSetState(HST_FAILED);
+    PostMessageW(parent, WM_HANDLER_FAILED, (WPARAM)tag, 0);
 }
 
 void PreviewStop()

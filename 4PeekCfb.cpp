@@ -300,7 +300,6 @@ static bool WordDocText(const Cfb& c, size_t maxChars, std::wstring& out)
     if (!pieces || pieces > 1000000) return false;
     const u8* plc = table.data() + clx;
     const size_t pcdBase = (pieces + 1) * 4;
-    size_t total = 0;
     out.reserve(std::min<size_t>(maxChars, 1u << 20));
     for (size_t i = 0; i < pieces && out.size() < maxChars; ++i) {
         const u32 cp0 = R32(plc + i * 4);
@@ -312,8 +311,7 @@ static bool WordDocText(const Cfb& c, size_t maxChars, std::wstring& out)
         const bool compressed = (fcRaw & 0x40000000u) != 0;
         const u32 fc = fcRaw & 0x3FFFFFFFu;
         const unsigned long long byteOff = compressed ? (unsigned long long)(fc / 2u) : fc;
-        if (chars > maxChars - out.size()) total = maxChars - out.size(); else total = chars;
-        const size_t take = (size_t)total;
+        const size_t take = std::min(chars, maxChars - out.size());
         const unsigned long long bytes = (unsigned long long)take * (compressed ? 1ull : 2ull);
         if (byteOff > word.size() || bytes > word.size() - byteOff) return false;
         const u8* src = word.data() + (size_t)byteOff;
@@ -321,7 +319,13 @@ static bool WordDocText(const Cfb& c, size_t maxChars, std::wstring& out)
         else for (size_t k = 0; k < take; ++k) PutCfb(out, R16(src + k * 2));
         if (out.size() >= maxChars) break;
     }
-    while (!out.empty() && (out.front() == L'\n' || out.front() == L' ')) out.erase(out.begin());
+    { /* scan once: erase(begin()) memmoves the whole capped buffer per char
+         (the quadratic trim TrimOuterLf already fixed in 4PeekOoxml.cpp) */
+        size_t first = 0;
+        const size_t n = out.size();
+        while (first < n && (out[first] == L'\n' || out[first] == L' ')) ++first;
+        if (first) out.erase(0, first);
+    }
     while (!out.empty() && (out.back() == L'\n' || out.back() == L' ')) out.pop_back();
     return !out.empty();
 }
@@ -450,21 +454,6 @@ static void Date(double v, std::wstring& o)
     o += b;
 }
 
-static bool IsDateFormat(const std::string& f)
-{
-    bool quoted = false, br = false;
-    for (size_t i = 0; i < f.size(); ++i) {
-        const char c = f[i];
-        if (c == '\\') { ++i; continue; }
-        if (c == '&') { i = f.find(';', i); if (i == std::string::npos) break; continue; }
-        if (c == '"') quoted = !quoted;
-        else if (c == '[') br = true;
-        else if (c == ']') br = false;
-        else if (!quoted && !br && strchr("ymdhsYMDHS", c)) return true;
-    }
-    return false;
-}
-
 /* RK cell value: bit0 = /100; bit1 set = 30-bit int, clear = IEEE double top */
 static double RkVal(u32 rk)
 {
@@ -533,12 +522,23 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
         more = true;
         return false;
     };
+    /* per-XF date verdicts: XF + FORMAT records precede the first sheet's
+       cells in the globals substream, so the memo is settled once a cell
+       first asks (the XLSX reader keeps the same per-XF vector) */
+    std::vector<signed char> xfDate;
     auto NumStr = [&](double d, u32 xf) -> std::wstring {
-        const int id = xf < xfmt.size() ? xfmt[xf] : 0;
-        bool isDate = (id >= 14 && id <= 22) || (id >= 45 && id <= 47);
-        if (!isDate)
-            for (const auto& f : fmts)
-                if (f.first == id) { isDate = IsDateFormat(f.second); break; }
+        if (xf >= xfDate.size())
+            xfDate.resize(std::max(xfmt.size(), (size_t)xf + 1), -1);
+        signed char& m = xfDate[xf];
+        if (m < 0) {
+            const int id = xf < xfmt.size() ? xfmt[xf] : 0;
+            bool isDate = (id >= 14 && id <= 22) || (id >= 45 && id <= 47);
+            if (!isDate)
+                for (const auto& f : fmts)
+                    if (f.first == id) { isDate = IsDateFormat(f.second); break; }
+            m = isDate ? 1 : 0;
+        }
+        const bool isDate = m != 0;
         if (isDate && d >= 0 && d < 2958466) {
             std::wstring o;
             Date(d + (d1904 ? 1462 : 0), o);
@@ -839,7 +839,12 @@ bool CfbToText(OoxRead read, void* ctx, unsigned long long size,
             ok = Msg(c, maxChars, out);
         if (!ok) return false;
         if (out.size() > maxChars) out.resize(maxChars);
-        while (!out.empty() && out.front() == L'\n') out.erase(out.begin());
+        { /* scan once: erase(begin()) is quadratic on the capped buffer */
+            size_t first = 0;
+            const size_t n = out.size();
+            while (first < n && out[first] == L'\n') ++first;
+            if (first) out.erase(0, first);
+        }
         while (!out.empty() && out.back() == L'\n') out.pop_back();
         if (out.empty()) out = L"\n";
         return true;

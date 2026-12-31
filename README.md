@@ -1,6 +1,6 @@
 # 4Peek — Instant File Preview for Windows
 
-**Current source version: 1.48**
+**Current source version: 1.50**
 
 **Select a file. Press `Space`. Preview it. Press `Space` again to get back to work.**
 

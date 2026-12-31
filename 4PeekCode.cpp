@@ -702,7 +702,7 @@ const CodeLang* CodeLangForPath(const WCHAR* path)
     if (ExtIs(e, L"html,htm,xhtml,xml,xsl,xslt,xsd,dtd,svg,xaml,axaml,fxml,csproj,"
                  L"vbproj,fsproj,vcxproj,props,targets,resx,plist,storyboard,xib,"
                  L"wsdl,rss,atom,rdf,nuspec,config,iml,gpx,kml,musicxml,opf,ncx,"
-                 L"ui,glade,policy,manifest,mdx,vue,svelte,astro")) return &g_html;
+                 L"ui,glade,policy,manifest,vue,svelte,astro")) return &g_html;
     return &g_plain;
 }
 

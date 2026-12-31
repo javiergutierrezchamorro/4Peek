@@ -143,7 +143,6 @@ static const Str g_en[] = {
     { L"ThemeLight",  L"Light" },
     { L"ThemeDark",   L"Dark" },
     { L"AutoClose",   L"Close on focus loss" },
-    { L"PreviewTooltip", L"Details tooltip inside the preview window" },
     { L"FilmStrip",   L"Film strip (bottom bar)" },
     { L"AutoFitImage",L"Fit window to image" },
     { L"MaxText",     L"Text buffer (KB)" },
@@ -159,7 +158,6 @@ static const Str g_en[] = {
     { L"TipTopMost",  L"The preview window stays above all windows while open. Off = normal z-order (it can go behind Explorer when you click it). Pin overrides this per preview." },
     { L"TipAutoClose",L"Hide the preview automatically when it loses focus (click elsewhere or open the file). Same as PowerToys Peek." },
     { L"TipConfirmDel", L"Ask before moving a file to the Recycle Bin with Del. The confirmation dialog can switch itself off via 'don't show again'." },
-    { L"TipTooltip",  L"Show a metadata card when the mouse hovers over the preview content: full path, type, size, modified date." },
     { L"TipStrip",    L"Bottom bar with the files of the folder: click a chip to jump to that file, mouse wheel scrolls the strip, current file highlighted." },
     { L"TipAutoFit",  L"Resize the preview window to the image size when it opens, unless pinned or maximized. Limit: 85% of the screen." },
     { L"TipHover",    L"Hover a file in Explorer for ~0.3 s to see a preview card next to the cursor (thumbnail + details). Hover + Space previews that file even if it is not selected." },
@@ -181,8 +179,63 @@ static const Str g_en[] = {
 static WCHAR g_cat[CAT_MAX][2][CAT_LEN];
 static int   g_catN = 0;
 
+/* Tr() ran a linear scan over the whole catalogue + g_en per call — thousands
+   of wide-char compares per painted row, hover tooltip and title relayout.
+   A sorted pointer index turns each lookup into ~9 compares. Both buffers are
+   swapped by one pointer store, so workers that translate mid-scan never see
+   a half-built table (the strings themselves live in g_cat / g_en as before). */
+struct TrEntry { const WCHAR* k; const WCHAR* v; int rank; };
+struct TrTable { int n; TrEntry e[CAT_MAX + 400]; };
+static TrTable g_trBuf[2];
+static TrTable* volatile g_trIdx = nullptr;
+
+static int __cdecl TrCmp(const void* a, const void* b)
+{
+    const TrEntry* x = (const TrEntry*)a;
+    const TrEntry* y = (const TrEntry*)b;
+    const int c = wcscmp(x->k, y->k);
+    return c ? c : x->rank - y->rank; /* catalogue wins ties over built-in English */
+}
+
+static void TrRebuildIndex()
+{
+    TrTable* t = &g_trBuf[g_trIdx == &g_trBuf[0] ? 1 : 0];
+    int n = 0;
+    for (int i = 0; i < g_catN && n < (int)_countof(t->e); ++i) {
+        t->e[n].k = g_cat[i][0];
+        t->e[n].v = g_cat[i][1];
+        t->e[n].rank = 0;
+        ++n;
+    }
+    for (const Str* s = g_en; s->k && n < (int)_countof(t->e); ++s) {
+        t->e[n].k = s->k;
+        t->e[n].v = s->v;
+        t->e[n].rank = 1;
+        ++n;
+    }
+    qsort(t->e, n, sizeof(TrEntry), TrCmp);
+    t->n = n;
+    g_trIdx = t; /* aligned-pointer store: readers see the old or the new table */
+}
+
 const WCHAR* Tr(const WCHAR* key)
 {
+    const TrTable* idx = g_trIdx;
+    if (idx) {
+        int lo = 0, hi = idx->n - 1;
+        while (lo <= hi) {
+            const int mid = (lo + hi) >> 1;
+            const int c = wcscmp(idx->e[mid].k, key);
+            if (c < 0) lo = mid + 1;
+            else if (c > 0) hi = mid - 1;
+            else {
+                int first = mid;
+                while (first > 0 && wcscmp(idx->e[first - 1].k, key) == 0) --first; /* catalogue wins ties */
+                return idx->e[first].v;
+            }
+        }
+        return key;
+    }
     for (int i = 0; i < g_catN; ++i)
         if (wcscmp(g_cat[i][0], key) == 0) return g_cat[i][1];
     for (const Str* s = g_en; s->k; ++s)
@@ -301,7 +354,6 @@ static void ApplyBuiltinSpanish()
         { L"ThemeLight",  L"Claro" },
         { L"ThemeDark",   L"Oscuro" },
         { L"AutoClose",   L"Cerrar al perder el foco" },
-        { L"PreviewTooltip", L"Detalles al pasar el ratón por la vista previa" },
         { L"FilmStrip",   L"Cinta de archivos (barra inferior)" },
         { L"AutoFitImage",L"Ajustar ventana a la imagen" },
         { L"MaxText",     L"Búfer de texto (KB)" },
@@ -315,7 +367,6 @@ static void ApplyBuiltinSpanish()
         { L"TipTopMost",  L"La ventana de vista previa se mantiene sobre todas las ventanas mientras está abierta. Desactivado = orden Z normal (puede quedar detrás del Explorador al hacer clic). Anclar lo fuerza por vista previa." },
         { L"TipAutoClose",L"Oculta la vista previa automáticamente al perder el foco (clic en otra parte o abrir el archivo). Igual que PowerToys Peek." },
         { L"TipConfirmDel", L"Pregunta antes de mover un archivo a la papelera con Supr. El diálogo puede desactivarse solo con «no volver a mostrar»." },
-        { L"TipTooltip",  L"Muestra una tarjeta de metadatos al pasar el ratón sobre el contenido de la vista previa: ruta completa, tipo, tamaño y fecha." },
         { L"TipStrip",    L"Barra inferior con los archivos de la carpeta: clic en un chip para saltar a ese archivo, la rueda la desplaza y el archivo actual queda resaltado." },
         { L"TipAutoFit",  L"Redimensiona la ventana de vista previa al tamaño de la imagen al abrirla, salvo si está anclada o maximizada. Límite: 85 % de la pantalla." },
         { L"TipHover",    L"Al pasar el ratón ~0,3 s sobre un archivo del Explorador se muestra una tarjeta junto al cursor (miniatura + detalles). Espacio la abre en vista previa aunque no esté seleccionada." },
@@ -327,6 +378,7 @@ static void ApplyBuiltinSpanish()
         wcsncpy_s(g_cat[g_catN][1], CAT_LEN, s->v, _TRUNCATE);
         ++g_catN;
     }
+    TrRebuildIndex();
 }
 
 /* Language setting: 0 = automatic, 1 = English, then this table. */
@@ -432,6 +484,7 @@ void ApplyLanguage()
         ++g_catN;
     }
     HeapFree(GetProcessHeap(), 0, wbuf);
+    TrRebuildIndex();
 }
 
 static void IniPath(WCHAR* out)
@@ -449,7 +502,6 @@ static const struct { const WCHAR* key; int* val; int def; } g_setKeys[] = {
     { L"TopMost",          &g_settings.TopMost,          1       },
     { L"AutoClose",        &g_settings.AutoClose,        1       },
     { L"ConfirmDelete",    &g_settings.ConfirmDelete,    1       },
-    { L"PreviewTooltip",   &g_settings.PreviewTooltip,   1       },
     { L"FilmStrip",        &g_settings.FilmStrip,        1       },
     { L"AutoFitImage",     &g_settings.AutoFitImage,     1       },
     { L"HoverCards",       &g_settings.HoverCards,       1       },
@@ -472,7 +524,6 @@ void LoadSettings()
     g_settings.TopMost = !!g_settings.TopMost;
     g_settings.AutoClose = !!g_settings.AutoClose;
     g_settings.ConfirmDelete = !!g_settings.ConfirmDelete;
-    g_settings.PreviewTooltip = !!g_settings.PreviewTooltip;
     g_settings.FilmStrip = !!g_settings.FilmStrip;
     g_settings.AutoFitImage = !!g_settings.AutoFitImage;
     g_settings.HoverCards = !!g_settings.HoverCards;
@@ -507,8 +558,25 @@ void ListColsSave(const int* w, int n)
     }
 }
 
+/* [Monitors] cached: MonitorSizeLoad opened and parsed the whole INI file on
+   every viewer open / navigation. Nothing else writes these keys, and
+   MonitorSizeSave writes through both the file and the cache. */
+#define MON_CACHE 16
+static struct { WCHAR key[64]; int w, h, valid; } g_monCache[MON_CACHE];
+static SRWLOCK g_monLock = SRWLOCK_INIT;
+
 BOOL MonitorSizeLoad(const WCHAR* key, int* w, int* h)
 {
+    AcquireSRWLockShared(&g_monLock);
+    for (int i = 0; i < MON_CACHE; ++i) {
+        if (g_monCache[i].valid && !wcscmp(g_monCache[i].key, key)) {
+            *w = g_monCache[i].w;
+            *h = g_monCache[i].h;
+            ReleaseSRWLockShared(&g_monLock);
+            return TRUE;
+        }
+    }
+    ReleaseSRWLockShared(&g_monLock);
     WCHAR p[MAX_PATH], v[32];
     IniPath(p);
     if (!GetPrivateProfileStringW(L"Monitors", key, L"", v, 32, p)) return FALSE;
@@ -521,6 +589,15 @@ BOOL MonitorSizeLoad(const WCHAR* key, int* w, int* h)
         height < 150 || height > 32768) return FALSE;
     *w = (int)width;
     *h = (int)height;
+    AcquireSRWLockExclusive(&g_monLock);
+    int slot = 0;
+    for (int i = 0; i < MON_CACHE; ++i)
+        if (!g_monCache[i].valid || !wcscmp(g_monCache[i].key, key)) { slot = i; break; }
+    wcsncpy_s(g_monCache[slot].key, 64, key, _TRUNCATE);
+    g_monCache[slot].w = *w;
+    g_monCache[slot].h = *h;
+    g_monCache[slot].valid = TRUE;
+    ReleaseSRWLockExclusive(&g_monLock);
     return TRUE;
 }
 
@@ -530,6 +607,14 @@ void MonitorSizeSave(const WCHAR* key, int w, int h)
     IniPath(p);
     swprintf_s(v, L"%dx%d", w, h);
     WritePrivateProfileStringW(L"Monitors", key, v, p);
+    AcquireSRWLockExclusive(&g_monLock);
+    for (int i = 0; i < MON_CACHE; ++i)
+        if (g_monCache[i].valid && !wcscmp(g_monCache[i].key, key)) {
+            g_monCache[i].w = w;
+            g_monCache[i].h = h;
+            break;
+        }
+    ReleaseSRWLockExclusive(&g_monLock);
 }
 
 void SaveSettings()
@@ -571,9 +656,42 @@ static void StartupSet(BOOL on)
     SaveSettings();
 }
 
+/* Information box with the Vista+ TaskDialog look (as in 4Tab). ESC and the
+   close button work although there is only one button. */
+static HWND g_hwndInfo = nullptr;
+
+static HRESULT CALLBACK TaskInfoProc(HWND h, UINT msg, WPARAM, LPARAM, LONG_PTR)
+{
+    if (msg == TDN_CREATED) { g_hwndInfo = h; SetForegroundWindow(h); }
+    else if (msg == TDN_DESTROYED) g_hwndInfo = nullptr;
+    return S_OK;
+}
+
+static void TaskInfo(HWND owner, const WCHAR* text)
+{
+    if (g_hwndInfo) { SetForegroundWindow(g_hwndInfo); return; } /* never stack them */
+    const TASKDIALOG_BUTTON ok = { IDOK, Tr(L"OK") };
+    TASKDIALOGCONFIG c = {};
+    c.cbSize = sizeof(c);
+    c.hwndParent = owner && IsWindowVisible(owner) ? owner : nullptr; /* else centre on the monitor */
+    c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | (c.hwndParent ? TDF_POSITION_RELATIVE_TO_WINDOW : 0);
+    c.pszWindowTitle = APP_NAME;
+    c.pszMainIcon = TD_INFORMATION_ICON;
+    c.pszContent = text;
+    c.cButtons = 1;
+    c.pButtons = &ok;
+    c.nDefaultButton = IDOK;
+    c.pfCallback = TaskInfoProc;
+    TaskDialogIndirect(&c, nullptr, nullptr, nullptr);
+}
+
+/* tray-thread only: tooltip note (e.g. "Everything is elevated — …") */
+static WCHAR g_trayNote[192] = {};
+
 static void TrayAdd(HWND hwnd)
 {
     ZeroMemory(&g_nid, sizeof(g_nid));
+    g_trayNote[0] = 0; /* a re-added icon carries no note: let it be set again */
     g_nid.cbSize = sizeof(g_nid);
     g_nid.hWnd = hwnd;
     g_nid.uID = 1;
@@ -585,10 +703,7 @@ static void TrayAdd(HWND hwnd)
     Shell_NotifyIconW(NIM_ADD, &g_nid);
 }
 
-/* tray-thread only: tooltip note (e.g. "Everything is elevated — …") */
-static WCHAR g_trayNote[192] = {};
-
-void TrayNoteApply(const WCHAR* note)
+void TraySetNote(const WCHAR* note)
 {
     if (!note) note = L"";
     if (!wcscmp(note, g_trayNote)) return;
@@ -762,7 +877,6 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
         SetDlgItemTextW(h, IDC_OPT_TOPMOST, Tr(L"TopMost"));
         SetDlgItemTextW(h, IDC_OPT_AUTOCLOSE, Tr(L"AutoClose"));
         SetDlgItemTextW(h, IDC_OPT_CONFIRMDEL, Tr(L"ConfirmDel"));
-        SetDlgItemTextW(h, IDC_OPT_TIP, Tr(L"PreviewTooltip"));
         SetDlgItemTextW(h, IDC_OPT_STRIP, Tr(L"FilmStrip"));
         SetDlgItemTextW(h, IDC_OPT_AUTOFIT, Tr(L"AutoFitImage"));
         SetDlgItemTextW(h, IDC_OPT_HOVER, Tr(L"HoverCards"));
@@ -773,7 +887,6 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
         CheckDlgButton(h, IDC_OPT_TOPMOST,     g_settings.TopMost ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(h, IDC_OPT_AUTOCLOSE,   g_settings.AutoClose ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(h, IDC_OPT_CONFIRMDEL,  g_settings.ConfirmDelete ? BST_CHECKED : BST_UNCHECKED);
-        CheckDlgButton(h, IDC_OPT_TIP,         g_settings.PreviewTooltip ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(h, IDC_OPT_STRIP,       g_settings.FilmStrip ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(h, IDC_OPT_AUTOFIT,     g_settings.AutoFitImage ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(h, IDC_OPT_HOVER,       g_settings.HoverCards ? BST_CHECKED : BST_UNCHECKED);
@@ -796,7 +909,6 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
         OptionsAddTip(h, IDC_OPT_TOPMOST,    L"TipTopMost");
         OptionsAddTip(h, IDC_OPT_AUTOCLOSE,  L"TipAutoClose");
         OptionsAddTip(h, IDC_OPT_CONFIRMDEL, L"TipConfirmDel");
-        OptionsAddTip(h, IDC_OPT_TIP,        L"TipTooltip");
         OptionsAddTip(h, IDC_OPT_STRIP,      L"TipStrip");
         OptionsAddTip(h, IDC_OPT_AUTOFIT,    L"TipAutoFit");
         OptionsAddTip(h, IDC_OPT_HOVER,      L"TipHover");
@@ -818,7 +930,6 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
             g_settings.TopMost        = IsDlgButtonChecked(h, IDC_OPT_TOPMOST) ? 1 : 0;
             g_settings.AutoClose      = IsDlgButtonChecked(h, IDC_OPT_AUTOCLOSE) ? 1 : 0;
             g_settings.ConfirmDelete  = IsDlgButtonChecked(h, IDC_OPT_CONFIRMDEL) ? 1 : 0;
-            g_settings.PreviewTooltip = IsDlgButtonChecked(h, IDC_OPT_TIP) ? 1 : 0;
             g_settings.FilmStrip      = IsDlgButtonChecked(h, IDC_OPT_STRIP) ? 1 : 0;
             g_settings.AutoFitImage   = IsDlgButtonChecked(h, IDC_OPT_AUTOFIT) ? 1 : 0;
             g_settings.HoverCards     = IsDlgButtonChecked(h, IDC_OPT_HOVER) ? 1 : 0;
@@ -840,8 +951,6 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
                              SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
             HoverSetEnabled(g_settings.HoverCards);
-            if (g_optTip) { DestroyWindow(g_optTip); g_optTip = nullptr; }
-            g_hwndOptions = nullptr;
             EndDialog(h, IDOK);
             return TRUE;
         }
@@ -854,17 +963,14 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
             }
             return TRUE;
         case IDCANCEL:
-            if (g_optTip) { DestroyWindow(g_optTip); g_optTip = nullptr; }
-            g_hwndOptions = nullptr;
             EndDialog(h, IDCANCEL);
             return TRUE;
         }
         break;
-    case WM_CLOSE: /* Alt+F4 on the sysmenu — cancel cleanly */
-        if (g_optTip) { DestroyWindow(g_optTip); g_optTip = nullptr; }
+    case WM_DESTROY:
         g_hwndOptions = nullptr;
-        EndDialog(h, IDCANCEL);
-        return TRUE;
+        g_optTip = nullptr;
+        break;
     }
     return FALSE;
 }
@@ -911,12 +1017,13 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         switch (LOWORD(wp)) {
         case ID_TRAY_QUIT:    DestroyWindow(hwnd); break;
         case ID_TRAY_OPTIONS:
-            DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_OPTIONSBOX), hwnd, OptionsProc, 0);
+            /* a second double-click on the tray must not stack dialogs */
+            if (g_hwndOptions) SetForegroundWindow(g_hwndOptions);
+            else DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_OPTIONSBOX), hwnd, OptionsProc, 0);
             break;
         case ID_TRAY_UPDATE_CHECK:
             if (!UpdateStart(TRUE))
-                MessageBoxW(hwnd, UpdateIsRunning() ? Tr(L"UpdateBusy") : UpdateGetResult(),
-                            APP_NAME, MB_OK | MB_ICONINFORMATION);
+                TaskInfo(hwnd, UpdateIsRunning() ? Tr(L"UpdateBusy") : UpdateGetResult());
             break;
         case ID_TRAY_ABOUT:
             DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_ABOUTBOX), hwnd, AboutProc, 0);
@@ -929,8 +1036,7 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         UpdateNoteCheckDone(answered);
         OptionsUpdateStatus(g_hwndOptions);
         if (manual || UpdateHasStagedUpdate())
-            MessageBoxW(g_hwndOptions ? g_hwndOptions : hwnd, UpdateGetResult(), APP_NAME,
-                        MB_OK | MB_ICONINFORMATION);
+            TaskInfo(g_hwndOptions ? g_hwndOptions : hwnd, UpdateGetResult());
         return 0;
     }
         case WM_SHOW_PREVIEW: {
@@ -941,7 +1047,15 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (!have)
             have = GetSelectedPath(path, _countof(path));
         if (!have) {
-            Sleep(30);
+            /* give Explorer a moment without freezing the LL keyboard hook:
+               it only runs while this thread peeks messages, and Sleep(30)
+               left every keystroke in the system waiting behind it */
+            const ULONGLONG until = GetTickCount64() + 30;
+            MSG m;
+            do {
+                MsgWaitForMultipleObjects(0, nullptr, FALSE, 30, QS_ALLINPUT);
+                PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE);
+            } while (GetTickCount64() < until);
             have = GetSelectedPath(path, _countof(path));
         }
         if (!have)
@@ -961,7 +1075,7 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         /* hover thread: heap-allocated tooltip note (empty string clears) */
         WCHAR* note = (WCHAR*)lp;
         if (note) {
-            TrayNoteApply(note);
+            TraySetNote(note);
             HeapFree(GetProcessHeap(), 0, note);
         }
         return 0;
@@ -1283,7 +1397,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
     LoadSettings();
     ApplyLanguage();
     ApplyBuiltinSpanish();
-    ThemeInit();
+    ThemeRefresh();
 
     WNDCLASSEXW wc = { sizeof(wc) };
     wc.lpfnWndProc   = TrayProc;

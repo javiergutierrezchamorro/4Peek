@@ -23,9 +23,6 @@ static HHOOK   g_hook = nullptr;
 
 static volatile LONG g_open = FALSE;
 static inline BOOL HookIsOpen() { return InterlockedCompareExchange(&g_open, 0, 0) != 0; }
-static DWORD   g_hookThread = 0;
-static HANDLE  g_hookReady = nullptr;
-static HANDLE  g_hookThreadH = nullptr; /* join on uninstall */
 
 static void ClassOf(HWND hwnd, WCHAR* out, int cch)
 {
@@ -96,10 +93,11 @@ static BOOL IsPreviewableClassName(const WCHAR* c)
    can never reach an elevated Everything/TC — surface that instead of
    failing silently ---- */
 
-BOOL SelfIsElevated()
+static BOOL TokenIsElevatedOf(HANDLE process, BOOL denied)
 {
     HANDLE tok = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return FALSE;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &tok))
+        return denied && GetLastError() == ERROR_ACCESS_DENIED;
     TOKEN_ELEVATION el = {};
     DWORD got = 0;
     const BOOL high = GetTokenInformation(tok, TokenElevation, &el, sizeof(el), &got)
@@ -108,29 +106,22 @@ BOOL SelfIsElevated()
     return high;
 }
 
-BOOL WindowIsElevated(HWND hwnd)
+/* TRUE when hwnd belongs to an elevated process and we are not elevated */
+static BOOL WindowOutranksUs(HWND hwnd)
 {
+    if (TokenIsElevatedOf(GetCurrentProcess(), FALSE)) return FALSE;
     DWORD pid = 0;
     GetWindowThreadProcessId(hwnd, &pid);
     if (!pid) return FALSE;
     HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!hp) return FALSE;
-    HANDLE tok = nullptr;
-    if (!OpenProcessToken(hp, TOKEN_QUERY, &tok)) {
-        CloseHandle(hp);
-        /* a lower-IL caller cannot open the token of a higher-IL process */
-        return GetLastError() == ERROR_ACCESS_DENIED;
-    }
-    TOKEN_ELEVATION el = {};
-    DWORD got = 0;
-    const BOOL high = GetTokenInformation(tok, TokenElevation, &el, sizeof(el), &got)
-        && el.TokenIsElevated;
-    CloseHandle(tok);
+    /* a lower-IL caller cannot open the token of a higher-IL process */
+    const BOOL high = TokenIsElevatedOf(hp, TRUE);
     CloseHandle(hp);
     return high;
 }
 
-const WCHAR* AltManagerLabel(const WCHAR* cls)
+static const WCHAR* AltManagerLabel(const WCHAR* cls)
 {
     if (!_wcsicmp(cls, L"EVERYTHING")) return L"Everything";
     if (!_wcsicmp(cls, L"TTOTAL_CMD")) return L"Total Commander";
@@ -138,11 +129,11 @@ const WCHAR* AltManagerLabel(const WCHAR* cls)
     return cls;
 }
 
-/* app + note on the tray tooltip; empty string clears */
-void TraySetNote(const WCHAR* note)
+BOOL ElevatedNote(HWND hwnd, const WCHAR* cls, WCHAR* out, size_t cch)
 {
-    extern void TrayNoteApply(const WCHAR* note); /* 4Peek.cpp, tray thread */
-    TrayNoteApply(note);
+    if (!WindowOutranksUs(hwnd)) return FALSE;
+    _snwprintf_s(out, cch, _TRUNCATE, L"%ls %ls", AltManagerLabel(cls), Tr(L"ElevatedNote"));
+    return TRUE;
 }
 
 /* Shared: hwnd or its root is an Explorer/Desktop window (no process probe). */
@@ -190,13 +181,6 @@ static BOOL IsExplorerOrDesktopHwnd(HWND fg)
     return s_isShell;
 }
 
-static BOOL IsExplorerOrDesktopActive(HWND* outFg)
-{
-    HWND fg = GetForegroundWindow();
-    if (outFg) *outFg = fg;
-    return IsExplorerOrDesktopHwnd(fg);
-}
-
 static BOOL IsUserTypingText(HWND fg)
 {
     GUITHREADINFO gi = { sizeof(gi) };
@@ -221,23 +205,15 @@ static BOOL IsUserTypingText(HWND fg)
 
 static BOOL PathFromShellItem(IShellItem* psi, WCHAR* out, size_t cch)
 {
-    if (!psi || !out || !cch) return FALSE;
-    out[0] = 0;
-    PWSTR path = nullptr;
-    if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path && path[0]) {
-        wcsncpy_s(out, cch, path, _TRUNCATE);
+    static const SIGDN forms[] = { SIGDN_FILESYSPATH, SIGDN_DESKTOPABSOLUTEPARSING };
+    BOOL ok = FALSE;
+    for (int i = 0; i < 2 && !ok; ++i) {
+        PWSTR path = nullptr;
+        if (SUCCEEDED(psi->GetDisplayName(forms[i], &path)) && path && path[0])
+            ok = wcsncpy_s(out, cch, path, _TRUNCATE) == 0;
         CoTaskMemFree(path);
-        return TRUE;
     }
-    if (path) CoTaskMemFree(path);
-    path = nullptr;
-    if (SUCCEEDED(psi->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &path)) && path && path[0]) {
-        wcsncpy_s(out, cch, path, _TRUNCATE);
-        CoTaskMemFree(path);
-        return TRUE;
-    }
-    if (path) CoTaskMemFree(path);
-    return FALSE;
+    return ok;
 }
 
 static BOOL PathFromDataObject(IDataObject* dao, WCHAR* out, size_t cch)
@@ -267,18 +243,7 @@ static BOOL PathFromDataObject(IDataObject* dao, WCHAR* out, size_t cch)
         if (full) {
             IShellItem* psi = nullptr;
             if (SUCCEEDED(SHCreateItemFromIDList(full, IID_PPV_ARGS(&psi))) && psi) {
-                PWSTR path = nullptr;
-                if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path && path[0]) {
-                    ok = (wcsncpy_s(out, cch, path, _TRUNCATE) == 0);
-                    CoTaskMemFree(path);
-                }
-                if (!ok) {
-                    path = nullptr;
-                    if (SUCCEEDED(psi->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &path)) && path && path[0]) {
-                        ok = (wcsncpy_s(out, cch, path, _TRUNCATE) == 0);
-                        CoTaskMemFree(path);
-                    }
-                }
+                ok = PathFromShellItem(psi, out, cch);
                 psi->Release();
             }
             CoTaskMemFree(full);
@@ -307,16 +272,7 @@ static BOOL PathsFromShellBrowser(IShellBrowser* sb, WCHAR* out, size_t cch)
             if (n >= 1) {
                 IShellItem* psi = nullptr;
                 if (SUCCEEDED(psia->GetItemAt(0, &psi)) && psi) {
-                    PWSTR path = nullptr;
-                    if (SUCCEEDED(psi->GetDisplayName(SIGDN_FILESYSPATH, &path)) && path && path[0])
-                        ok = (wcsncpy_s(out, cch, path, _TRUNCATE) == 0);
-                    if (path) CoTaskMemFree(path);
-                    if (!ok) {
-                        path = nullptr;
-                        if (SUCCEEDED(psi->GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING, &path)) && path && path[0])
-                            ok = (wcsncpy_s(out, cch, path, _TRUNCATE) == 0);
-                        if (path) CoTaskMemFree(path);
-                    }
+                    ok = PathFromShellItem(psi, out, cch);
                     psi->Release();
                 }
             }
@@ -336,16 +292,22 @@ static BOOL PathsFromShellBrowser(IShellBrowser* sb, WCHAR* out, size_t cch)
     return ok;
 }
 
-static BOOL PathsFromDispatch(IDispatch* disp, WCHAR* out, size_t cch)
+static IShellBrowser* BrowserOf(IDispatch* disp)
 {
-    if (!disp) return FALSE;
     IServiceProvider* sp = nullptr;
     if (FAILED(disp->QueryInterface(IID_IServiceProvider, (void**)&sp)) || !sp)
-        return FALSE;
+        return nullptr;
     IShellBrowser* sb = nullptr;
-    HRESULT hr = sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void**)&sb);
+    if (FAILED(sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void**)&sb)))
+        sb = nullptr;
     sp->Release();
-    if (FAILED(hr) || !sb) return FALSE;
+    return sb;
+}
+
+static BOOL PathsFromDispatch(IDispatch* disp, WCHAR* out, size_t cch)
+{
+    IShellBrowser* sb = BrowserOf(disp);
+    if (!sb) return FALSE;
     BOOL ok = PathsFromShellBrowser(sb, out, cch);
     sb->Release();
     return ok;
@@ -364,22 +326,24 @@ static HWND HwndOfDispatch(IDispatch* disp)
 
 /* Windows 11 tabs: one IShellWindows entry per tab, all with the same frame HWND.
    The active tab is the first ShellTabWindowClass child in z-order. (ORIGINAL) */
-BOOL IsActiveTab(IDispatch* disp, HWND root)
+static BOOL IsActiveTabSb(IDispatch* disp, IShellBrowser* sb, HWND root)
 {
     HWND active = FindWindowExW(root, nullptr, L"ShellTabWindowClass", nullptr);
     if (!active) return TRUE; /* no tabs */
     BOOL ok = TRUE;
-    IServiceProvider* sp = nullptr;
-    if (SUCCEEDED(disp->QueryInterface(IID_IServiceProvider, (void**)&sp)) && sp) {
-        IShellBrowser* sb = nullptr;
-        if (SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void**)&sb)) && sb) {
-            HWND tab = nullptr;
-            if (SUCCEEDED(sb->GetWindow(&tab))) ok = (tab == active);
-            sb->Release();
-        }
-        sp->Release();
+    BOOL owned = FALSE;
+    if (!sb) { sb = BrowserOf(disp); owned = sb != nullptr; }
+    if (sb) {
+        HWND tab = nullptr;
+        if (SUCCEEDED(sb->GetWindow(&tab))) ok = (tab == active);
+        if (owned) sb->Release();
     }
     return ok;
+}
+
+BOOL IsActiveTab(IDispatch* disp, HWND root)
+{
+    return IsActiveTabSb(disp, nullptr, root);
 }
 
 /* Item `i` of the view, if `name` is its display name or its file name
@@ -443,35 +407,35 @@ BOOL ResolveExplorerItemPath(HWND root, const WCHAR* name, int index, WCHAR* out
         if (FAILED(psw->Item(v, &disp)) || !disp) continue;
 
         HWND hwnd = HwndOfDispatch(disp);
-        HWND browserHwnd = nullptr;
-        IServiceProvider* sp = nullptr;
-        IShellBrowser* sb = nullptr;
-        if (SUCCEEDED(disp->QueryInterface(IID_IServiceProvider, (void**)&sp)) && sp) {
-            if (SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void**)&sb)) && sb)
-                sb->GetWindow(&browserHwnd);
+        /* every IShellBrowser hop is a cross-apartment round trip: a window
+           that fails the frame match cannot match by browser either (get_HWND
+           already returns the frame), so skip the QIs for it */
+        BOOL matchHwnd = hwnd == target || hwnd == root
+            || (hwnd && GetAncestor(hwnd, GA_ROOT) == target);
+        if (!matchHwnd && hwnd && !hwndTab) {
+            disp->Release();
+            continue;
         }
+        HWND browserHwnd = nullptr;
+        IShellBrowser* sb = BrowserOf(disp);
+        if (sb) sb->GetWindow(&browserHwnd);
 
-        BOOL match = hwnd == target || hwnd == root
-            || (hwnd && GetAncestor(hwnd, GA_ROOT) == target)
+        BOOL match = matchHwnd
             || browserHwnd == target || browserHwnd == root
             || (hwndTab && browserHwnd == hwndTab);
         /* Windows 11 tabs share the frame: the visible one first */
         if (match && pass == 0) {
-            match = IsActiveTab(disp, target);
+            match = IsActiveTabSb(disp, sb, target); /* reuse the browser */
             if (match) seenActive = TRUE;
         }
 
         if (!match) {
             if (sb) sb->Release();
-            if (sp) sp->Release();
             disp->Release();
             continue;
         }
 
         BOOL ok = FALSE;
-        if (!sb && sp) {
-            sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void**)&sb);
-        }
         if (sb) {
             IShellView* psv = nullptr;
             if (SUCCEEDED(sb->QueryActiveShellView(&psv)) && psv) {
@@ -484,7 +448,6 @@ BOOL ResolveExplorerItemPath(HWND root, const WCHAR* name, int index, WCHAR* out
             }
             sb->Release();
         }
-        if (sp) sp->Release();
         disp->Release();
         if (ok) {
             psw->Release();
@@ -555,28 +518,28 @@ BOOL GetSelectedPath(WCHAR* out, size_t cch)
         HWND hwnd = HwndOfDispatch(disp);
         BOOL matchHwnd = (hwnd == target || hwnd == fg
             || (hwnd && GetAncestor(hwnd, GA_ROOT) == target));
+        /* frame match failed and there are no tabs: the browser hops cannot
+           rescue it (get_HWND is the frame) — skip 3 cross-apartment calls */
+        if (!matchHwnd && hwnd && !hwndTab) {
+            disp->Release();
+            continue;
+        }
 
         HWND browserHwnd = nullptr;
-        IServiceProvider* sp = nullptr;
-        IShellBrowser* sb = nullptr;
-        if (SUCCEEDED(disp->QueryInterface(IID_IServiceProvider, (void**)&sp)) && sp) {
-            if (SUCCEEDED(sp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser, (void**)&sb)) && sb)
-                sb->GetWindow(&browserHwnd);
-        }
+        IShellBrowser* sb = BrowserOf(disp);
+        if (sb) sb->GetWindow(&browserHwnd);
         BOOL matchTab = browserHwnd && (browserHwnd == target || browserHwnd == fg
             || (hwndTab && browserHwnd == hwndTab));
 
         if (!matchHwnd && !matchTab) {
             if (sb) sb->Release();
-            if (sp) sp->Release();
             disp->Release();
             continue;
         }
         /* never take the selection of a hidden tab while the visible one is known */
         if (pass == 0) {
-            if (!IsActiveTab(disp, target)) {
+            if (!IsActiveTabSb(disp, sb, target)) { /* reuse the browser */
                 if (sb) sb->Release();
-                if (sp) sp->Release();
                 disp->Release();
                 continue;
             }
@@ -585,7 +548,6 @@ BOOL GetSelectedPath(WCHAR* out, size_t cch)
 
         BOOL ok = FALSE;
         if (sb) { ok = PathsFromShellBrowser(sb, out, cch); sb->Release(); }
-        if (sp) sp->Release();
         if (!ok) ok = PathsFromDispatch(disp, out, cch);
         disp->Release();
         if (ok && out[0]) {
@@ -627,10 +589,7 @@ BOOL GetSelectedPathViaClipboard(WCHAR* out, size_t cch)
 
     const DWORD before = GetClipboardSequenceNumber();
     HWND cmdTo = nullptr; /* Total Commander: internal command, not Ctrl+C */
-    {
-        WCHAR cls[96]; ClassOf(fg, cls, 96);
-        if (!_wcsicmp(cls, L"TTOTAL_CMD")) cmdTo = fg;
-    }
+    if (!_wcsicmp(cls, L"TTOTAL_CMD")) cmdTo = fg;
     if (cmdTo) {
         /* cm_CopyFullNamesToClip (2018): Ctrl+C copies names WITHOUT paths
            there, so the plain fallback can never resolve them. */
@@ -648,10 +607,13 @@ BOOL GetSelectedPathViaClipboard(WCHAR* out, size_t cch)
     BOOL ok = FALSE;
     const ULONGLONG until = GetTickCount64() + 400;
     while (!ok && GetTickCount64() < until) {
-        /* serve only sent messages: the keyboard hook lives on this thread */
+        /* PM_NOREMOVE dispatches nothing (no nested WM_SHOW_PREVIEW), but the
+           peek still runs the LL keyboard hook notifications: the hook lives
+           on this thread, and with the old QS_SENDMESSAGE-only filter every
+           keystroke in the system queued behind this 400 ms wait. */
         MSG m;
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, 20, QS_SENDMESSAGE);
-        PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE | PM_QS_SENDMESSAGE);
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 20, QS_ALLINPUT);
+        PeekMessageW(&m, nullptr, 0, 0, PM_NOREMOVE);
         if (GetClipboardSequenceNumber() == before || !OpenClipboard(g_hwndTray)) continue;
         HDROP drop = (HDROP)GetClipboardData(CF_HDROP);
         ok = drop && DragQueryFileW(drop, 0, out, (UINT)cch) > 0;
@@ -682,7 +644,7 @@ BOOL GetSelectedPathViaClipboard(WCHAR* out, size_t cch)
     }
     /* put the user's clipboard back on every exit path, not only success:
        a failed Ctrl+C must not eat it (1.37 regression) */
-    if (saved && OpenClipboard(g_hwndTray)) {
+    if (saved && GetClipboardSequenceNumber() != before && OpenClipboard(g_hwndTray)) {
         EmptyClipboard();
         if (SetClipboardData(CF_UNICODETEXT, saved)) saved = nullptr;
         CloseClipboard();
@@ -690,29 +652,12 @@ BOOL GetSelectedPathViaClipboard(WCHAR* out, size_t cch)
     if (saved) GlobalFree(saved);
     if (ok) {
         TraySetNote(L"");
-    } else if (!SelfIsElevated() && WindowIsElevated(fg)) {
+    } else {
         /* keystrokes never reach an elevated target from here (UIPI): say so */
-        WCHAR note[160];
-        swprintf_s(note, L"%ls %ls", AltManagerLabel(cls), Tr(L"ElevatedNote"));
-        TraySetNote(note);
+        WCHAR note[192];
+        if (ElevatedNote(fg, cls, note, _countof(note))) TraySetNote(note);
     }
     return ok;
-}
-
-/* QuickPeek (yunhuaCN): a fullscreen game/app/presentation must not lose its
-   Space keystroke. The desktop (Progman/WorkerW) covers the monitor too but is
-   allowed. */
-static BOOL IsFullScreenApp(HWND fg)
-{
-    WCHAR c[96]; ClassOf(fg, c, 96);
-    if (!wcscmp(c, L"Progman") || !wcscmp(c, L"WorkerW")) return FALSE;
-    HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
-    if (!mon) return FALSE;
-    MONITORINFO mi = { sizeof(mi) };
-    if (!GetMonitorInfoW(mon, &mi)) return FALSE;
-    RECT r;
-    if (!GetWindowRect(fg, &r)) return FALSE;
-    return EqualRect(&r, &mi.rcMonitor);
 }
 
 static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
@@ -760,8 +705,7 @@ static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
         if (viewerFocused) {
             if (!PreviewActive()) return CallNextHookEx(g_hook, code, wp, lp);
         } else {
-            HWND shellFg = fg;
-            if (!IsExplorerOrDesktopHwnd(shellFg) || !shellFg || IsUserTypingText(shellFg))
+            if (!IsExplorerOrDesktopHwnd(fg) || IsUserTypingText(fg))
                 return CallNextHookEx(g_hook, code, wp, lp);
         }
         if (zoom) {
@@ -785,9 +729,8 @@ static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
     if (vk == VK_SPACE) {
         HWND fg = GetForegroundWindow();
         if (fg && IsExplorerOrDesktopHwnd(fg)) {
-            if (!IsUserTypingText(fg)) {
-                /* Always queue the preview request; tip updates on the tray thread. */
-                PostMessageW(tray, WM_SHOW_PREVIEW, (WPARAM)fg, 0);
+            /* eat the key only when the preview request was really queued */
+            if (!IsUserTypingText(fg) && PostMessageW(tray, WM_SHOW_PREVIEW, (WPARAM)fg, 0)) {
                 s_spaceTaken = TRUE;
                 return 1;
             }
@@ -801,36 +744,18 @@ static LRESULT CALLBACK LLKey(int code, WPARAM wp, LPARAM lp)
    Windows silently dropped the hook and Space went straight to Explorer. */
 void HookInstall()
 {
-    if (g_hook) return;
-    g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, LLKey, GetModuleHandleW(nullptr), 0);
-    if (g_hookThreadH) {
-        if (g_hookThread) PostThreadMessageW(g_hookThread, WM_QUIT, 0, 0);
-        WaitForSingleObject(g_hookThreadH, 500);
-        CloseHandle(g_hookThreadH);
-        g_hookThreadH = nullptr;
-        g_hookThread = 0;
-    }
+    if (!g_hook)
+        g_hook = SetWindowsHookExW(WH_KEYBOARD_LL, LLKey, GetModuleHandleW(nullptr), 0);
 }
 
-BOOL HookIsInstalled() { return g_hook != nullptr; }
-void HookNotifyClosed() { InterlockedExchange(&g_open, FALSE); }
 void HookSetOpen(BOOL on) { InterlockedExchange(&g_open, on ? TRUE : FALSE); }
 
 void HookUninstall()
 {
-    InterlockedExchange(&g_open, FALSE);
+    HookSetOpen(FALSE);
     if (g_hook) {
         UnhookWindowsHookEx(g_hook);
         g_hook = nullptr;
-    }
-    if (g_hookThread) {
-        PostThreadMessageW(g_hookThread, WM_QUIT, 0, 0);
-        g_hookThread = 0;
-    }
-    if (g_hookThreadH) {
-        WaitForSingleObject(g_hookThreadH, 1000);
-        CloseHandle(g_hookThreadH);
-        g_hookThreadH = nullptr;
     }
 }
 

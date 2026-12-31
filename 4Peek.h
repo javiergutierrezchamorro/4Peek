@@ -67,7 +67,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-#define APP_VERSION     L"1.48"
+#define APP_VERSION     L"1.55"
 #define APP_NAME        L"4Peek"
 #define APP_AUTHOR      L"Javier Guti\u00E9rrez Chamorro"
 #define APP_YEAR        L"2026"
@@ -111,7 +111,6 @@ struct Settings {
     int TopMost;        /* 1 = viewer always on top when not pinned (Peek setting) */
     int AutoClose;      /* 1 = hide when the window loses focus (Peek) */
     int ConfirmDelete;  /* 1 = confirm before moving to Recycle Bin (Peek) */
-    int PreviewTooltip; /* 1 = hover metadata tooltip over content (Peek) */
     int FilmStrip;      /* 1 = clickable file strip in the bottom bar (Peekie) */
     int AutoFitImage;   /* 1 = resize window to the image (Peek) */
     int HoverCards;     /* 1 = preview card when hovering files in Explorer (HoverPeek) */
@@ -141,10 +140,9 @@ BOOL IsShellExplorerHwnd(HWND hwnd);
 /* non-Explorer file managers (Everything, DOpus, TC, [Settings] ExtraWindows) */
 BOOL IsAltFileManagerClassName(const WCHAR* cls);
 void HookSetExtraWindows(const WCHAR* csv);
-/* UIPI: a lower-integrity process cannot reach an elevated one (input, UIA) */
-BOOL SelfIsElevated();
-BOOL WindowIsElevated(HWND hwnd);
-const WCHAR* AltManagerLabel(const WCHAR* cls);
+/* UIPI: a lower-integrity process cannot reach an elevated one (input, UIA).
+   Fills the tray note when hwnd outranks us. */
+BOOL ElevatedNote(HWND hwnd, const WCHAR* cls, WCHAR* out, size_t cch);
 /* tray tooltip note (e.g. "Everything is elevated — run 4Peek as admin") */
 void TraySetNote(const WCHAR* note);
 /* PE header report for EXE/DLL previews */
@@ -177,9 +175,7 @@ BOOL GetSelectedPathViaClipboard(WCHAR* out, size_t cch);
 /* Windows 11 tabs: is this IShellWindows entry the visible tab of frame root? */
 BOOL IsActiveTab(IDispatch* disp, HWND root);
 void HookInstall();
-BOOL HookIsInstalled();
 void HookUninstall();
-void HookNotifyClosed();
 void HookSetOpen(BOOL on);
 
 void GdiplusEnsure();
@@ -195,7 +191,6 @@ void ViewerNav(int delta);
 void ViewerDestroy();   /* free window + content (idle trim) */
 void ViewerOnLanguageChanged();
 
-void ThemeInit();
 void ThemeRefresh();
 BOOL ThemeDark();
 COLORREF ThemeBg();
@@ -290,6 +285,7 @@ Gdiplus::Bitmap* CreateGdipBitmap(INT width, INT height, Gdiplus::PixelFormat fo
 /* thumbOnly: fail instead of returning the file-type icon */
 BOOL LoadShellThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, BOOL thumbOnly = FALSE, BOOL cacheOnly = FALSE, BOOL iconOnly = FALSE);
 void ShellThumbCacheClear(); /* drop process-local provider LRU (bitmaps) */
+void DocCacheClear();
 void GetFileMeta(const WCHAR* path, FileMeta* m);
 
 /* Generic preview card: everything gathered on the worker, paint does no I/O. */

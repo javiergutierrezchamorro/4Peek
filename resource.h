@@ -21,7 +21,6 @@
 #define IDC_OPT_TOPMOST     1104
 #define IDC_OPT_AUTOCLOSE   1105
 #define IDC_OPT_CONFIRMDEL  1106
-#define IDC_OPT_TIP         1107
 #define IDC_OPT_STRIP       1108
 #define IDC_OPT_AUTOFIT     1109
 #define IDC_OPT_HOVER       1110

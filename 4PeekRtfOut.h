@@ -5,8 +5,19 @@
 #include <cstdio>
 
 /* set by the app (GDI+/WIC): re-encode any picture as a modest JPEG */
-typedef bool (*OfficeShrinkFn)(const unsigned char*, size_t, std::string&);
+/* re-encodes a picture so that its long edge is at most maxEdge pixels */
+typedef bool (*OfficeShrinkFn)(const unsigned char*, size_t, unsigned maxEdge, std::string&);
 inline OfficeShrinkFn g_officeShrink = nullptr;
+
+/* pixels worth keeping for a picture shown at wTw x hTw twips.
+   1.0x the 96-dpi shown size (twips/15): RichEdit rescales every picture on
+   every repaint, so a 1.5x buffer multiplied the scroll cost of image-heavy
+   decks by ~2.25 without visible benefit at 100%. */
+inline unsigned PictureEdge(long wTw, long hTw)
+{
+    const long px = (wTw > hTw ? wTw : hTw) / 15;
+    return px <= 0 || px > 1280 ? 1280u : px < 480 ? 480u : (unsigned)px;
+}
 
 struct OfficeRtf {
     std::string body;
@@ -32,7 +43,12 @@ struct OfficeRtf {
         else if (c >= 32 && c < 127) o += (char)c;
         else if (c >= 127) {
             unsigned long u = (unsigned long)c;
-            auto put = [&](unsigned v) { o += "\\u"; o += std::to_string((short)v); o += '?'; };
+            /* fixed buffer: std::to_string heap-allocated per CJK character
+               (hundreds of thousands of temporaries per deck) */
+            auto put = [&](unsigned v) {
+                char b[16];
+                o.append(b, (size_t)snprintf(b, sizeof(b), "\\u%hd?", (short)v));
+            };
             if (u > 0xFFFF) { u -= 0x10000; put(0xD800 + (u >> 10)); put(0xDC00 + (u & 0x3FF)); }
             else put((unsigned)u);
         }
@@ -110,10 +126,15 @@ struct OfficeRtf {
                 }
             }
         }
-        /* Re-encode when: not PNG/JPEG, larger than 600 KiB, or size unknown. */
+        /* RichEdit rescales a picture on every repaint, so keep it close to the
+           shown size (1.5 x the 96 dpi pixels). Also re-encode when: not
+           PNG/JPEG, larger than 600 KiB, or size unknown. */
+        const long shownTw = wTw > 0 && wTw < maxW ? wTw : maxW;
+        const unsigned edge = PictureEdge(shownTw, hTw > 0 && wTw > 0 ? (long)((long long)hTw * shownTw / wTw) : 0);
         if (!Full() && g_officeShrink && n && n <= (32u << 20) &&
-            (!IsPngOrJpeg(p, n) || n > (600u << 10) || !ImageSize(p, n, pw, ph, png))) {
-            if (g_officeShrink(p, n, shrunk)) {
+            (!IsPngOrJpeg(p, n) || n > (600u << 10) || !ImageSize(p, n, pw, ph, png)
+             || pw > edge || ph > edge)) {
+            if (g_officeShrink(p, n, edge, shrunk)) {
                 p = (const unsigned char*)shrunk.data();
                 n = shrunk.size();
                 pw = ph = 0; png = false; /* force re-measure after shrink */

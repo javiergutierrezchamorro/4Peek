@@ -69,6 +69,16 @@ inline bool BuildScaledDib(HBITMAP* out, Gdiplus::Bitmap* b, int cx, int cy)
     return true;
 }
 
+/* One compatible DC per thread for blitting scaled DIBs: Create/Delete per
+   frame was the churn the main backbuffer already dropped. The hover card
+   paints on its own thread, hence thread_local; it lives for the process. */
+inline HDC ScaledDibDc(HDC ref)
+{
+    thread_local HDC t_dc = nullptr;
+    if (!t_dc) t_dc = CreateCompatibleDC(ref);
+    return t_dc;
+}
+
 /* a picture kept already scaled to its on-screen size: repaints are one blend.
    Transient (cache=false) frames use nearest-neighbour GDI+ and skip the DIB
    so rapid zoom/pan stays responsive; the sharp DIB is rebuilt once motion stops. */
@@ -76,45 +86,85 @@ struct ScaledBitmap {
     HBITMAP dib = nullptr;
     int w = 0, h = 0;
     const Gdiplus::Bitmap* src = nullptr;
+    bool opaque = false; /* source carries no alpha: the DIB blits as a plain copy */
+
+    /* 24/48bpp RGB and friends; indexed formats can carry transparency even
+       though IsAlphaPixelFormat says false (GIF, PNG-8), so they stay blended.
+       GetPixelFormat is not const in the GDI+ headers and the PixelFormat
+       typedef is not a global name here: take INT. */
+    static bool SourceOpaque(const Gdiplus::Bitmap* b)
+    {
+        if (!b) return false;
+        const INT f = (INT)const_cast<Gdiplus::Bitmap*>(b)->GetPixelFormat();
+        return !(f & (PixelFormatIndexed | PixelFormatAlpha | PixelFormatPAlpha));
+    }
 
     void Drop()
     {
         if (dib) DeleteObject(dib);
-        dib = nullptr; src = nullptr; w = h = 0;
+        dib = nullptr; src = nullptr; w = h = 0; opaque = false;
     }
-    bool Matches(const Gdiplus::Bitmap* b, int cx, int cy) const { return dib && src == b && w == cx && h == cy; }
+    /* the cached DIB never exceeds the picture: enlarging is a stretch of it */
+    static int DibEdge(int shown, UINT native) { return MinVal(shown, (int)native); }
+    bool Matches(Gdiplus::Bitmap* b, int cx, int cy) const
+    {
+        return dib && src == b && w == DibEdge(cx, b->GetWidth()) && h == DibEdge(cy, b->GetHeight());
+    }
     /* claim a DIB built elsewhere (the load worker) */
     void Adopt(HBITMAP d, int cx, int cy, const Gdiplus::Bitmap* b)
     {
         Drop();
-        dib = d; w = cx; h = cy; src = b;
+        dib = d; w = cx; h = cy; src = b; opaque = SourceOpaque(b);
     }
     bool Build(Gdiplus::Bitmap* b, int cx, int cy)
     {
         Drop();
         HBITMAP d = nullptr;
         if (!BuildScaledDib(&d, b, cx, cy)) return false;
-        dib = d; w = cx; h = cy; src = b;
+        dib = d; w = cx; h = cy; src = b; opaque = SourceOpaque(b);
         return true;
     }
     /* cache=false: nearest-neighbour straight from the source, for transient frames */
     void Draw(HDC dc, const RECT& clip, Gdiplus::Bitmap* b, int x, int y, int cx, int cy, bool cache = true)
     {
         if (!b || cx < 1 || cy < 1) return;
+        const int dw = DibEdge(cx, b->GetWidth()), dh = DibEdge(cy, b->GetHeight());
         /* 16 MP cap keeps the scaled DIB under ~64 MiB. */
-        if (cache && (long long)cx * cy <= 16000000LL && (Matches(b, cx, cy) || Build(b, cx, cy))) {
-            HDC mem = CreateCompatibleDC(dc);
+        if (cache && (long long)dw * dh <= 16000000LL && (Matches(b, cx, cy) || Build(b, dw, dh))) {
+            HDC mem = ScaledDibDc(dc);
             if (mem) {
                 const HGDIOBJ prev = SelectObject(mem, dib);
                 const RECT all = { x, y, x + cx, y + cy };
                 RECT v;
                 if (IntersectRect(&v, &all, &clip)) {
-                    const BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-                    AlphaBlend(dc, v.left, v.top, v.right - v.left, v.bottom - v.top,
-                               mem, v.left - x, v.top - y, v.right - v.left, v.bottom - v.top, bf);
+                    if (opaque && dw == cx && dh == cy) {
+                        /* alpha is 255 everywhere: a plain copy, no per-pixel
+                           source-over math (a 2560x1440 photo blended ~3.7M
+                           pixels per repaint) */
+                        BitBlt(dc, v.left, v.top, v.right - v.left, v.bottom - v.top,
+                               mem, v.left - x, v.top - y, SRCCOPY);
+                    } else {
+                        const BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+                        if (dw == cx && dh == cy)
+                            AlphaBlend(dc, v.left, v.top, v.right - v.left, v.bottom - v.top,
+                                       mem, v.left - x, v.top - y, v.right - v.left, v.bottom - v.top, bf);
+                        else if (opaque) { /* enlarged, no alpha: one stretch, as DrawStretched */
+                            const int saved = SaveDC(dc);
+                            IntersectClipRect(dc, v.left, v.top, v.right, v.bottom);
+                            const int oldMode = SetStretchBltMode(dc, COLORONCOLOR);
+                            StretchBlt(dc, x, y, cx, cy, mem, 0, 0, dw, dh, SRCCOPY);
+                            SetStretchBltMode(dc, oldMode);
+                            RestoreDC(dc, saved);
+                        } else { /* enlarged with alpha: GDI clips to what shows */
+                            const int saved = SaveDC(dc);
+                            IntersectClipRect(dc, v.left, v.top, v.right, v.bottom);
+                            SetStretchBltMode(dc, COLORONCOLOR);
+                            AlphaBlend(dc, x, y, cx, cy, mem, 0, 0, dw, dh, bf);
+                            RestoreDC(dc, saved);
+                        }
+                    }
                 }
                 SelectObject(mem, prev);
-                DeleteDC(mem);
                 return;
             }
         }
@@ -130,7 +180,7 @@ struct ScaledBitmap {
     void DrawStretched(HDC dc, const RECT& clip, int x, int y, int cx, int cy)
     {
         if (!dib || cx < 1 || cy < 1) return;
-        HDC mem = CreateCompatibleDC(dc);
+        HDC mem = ScaledDibDc(dc);
         if (!mem) return;
         const HGDIOBJ prev = SelectObject(mem, dib);
         const int saved = SaveDC(dc);
@@ -140,7 +190,6 @@ struct ScaledBitmap {
         SetStretchBltMode(dc, oldMode);
         RestoreDC(dc, saved);
         SelectObject(mem, prev);
-        DeleteDC(mem);
     }
     /* centred inside box, keeping the aspect ratio */
     void DrawFit(HDC dc, const RECT& box, Gdiplus::Bitmap* b, bool upscale, bool top = false)

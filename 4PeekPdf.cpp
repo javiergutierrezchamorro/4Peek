@@ -80,17 +80,22 @@ using ABI::Windows::Storage::Streams::IRandomAccessStream;
 #define PDF_RATIO_BLOCK 64
 
 /* A rendered page: the renderer's BMP kept as an aligned DIB, so painting is a
-   plain GDI copy (no codec, no GDI+ surface, no resampling at 1:1). */
+   plain GDI copy (no codec, no GDI+ surface, no resampling at 1:1). Pages
+   rendered to a BMP keep the render HGLOBAL itself (own != nullptr): the
+   pixels are used in place instead of copying up to 32 MiB out of it. */
 struct PageImg {
     int w, h;
     size_t bytes;                /* pixel bytes, for the cache budget */
-    BYTE* bits;                  /* inside the same allocation */
+    BYTE* bits;                  /* HeapAlloc tail (own == nullptr) or inside the render HGLOBAL */
     union { BITMAPINFO info; BYTE raw[sizeof(BITMAPV5HEADER) + 3 * sizeof(DWORD)]; } hdr;
+    HGLOBAL own = nullptr;       /* render HGLOBAL, kept locked for the page lifetime */
 };
 
 static void FreePage(PageImg* p)
 {
-    if (p) HeapFree(GetProcessHeap(), 0, p);
+    if (!p) return;
+    if (p->own) { GlobalUnlock(p->own); GlobalFree(p->own); }
+    HeapFree(GetProcessHeap(), 0, p);
 }
 
 struct PdfDoc {
@@ -107,7 +112,7 @@ struct PdfDoc {
     SRWLOCK lock;                /* guards slots, byte count, ratios and Fenwick index */
     volatile LONG busyPre;       /* read-ahead lane; `busy` is the visible lane */
     size_t cachedBytes;
-    struct { int page, width; PageImg* img; size_t bytes; } slot[PDF_SLOTS];
+    struct { int page, width; PageImg* img; } slot[PDF_SLOTS];
     double zoom;                 /* UI thread only */
 };
 
@@ -219,6 +224,9 @@ static PageImg* PageFromBmp(IStream* mem)
     if (!mem || FAILED(mem->Stat(&stat, STATFLAG_NONAME)) || FAILED(GetHGlobalFromStream(mem, &g)))
         return nullptr;
     const ULONGLONG size = stat.cbSize.QuadPart;
+    /* g is never freed here: PageFromGdiplus reads the same HGLOBAL when this
+       fast reader fails. On total failure RenderPage frees it; on success the
+       PageImg owns it and FreePage unlocks + frees. */
     if (size < sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER)) return nullptr;
     const BYTE* p = (const BYTE*)GlobalLock(g);
     if (!p) return nullptr;
@@ -239,19 +247,23 @@ static PageImg* PageFromBmp(IStream* mem)
         const size_t headAt = sizeof(fh);
         if (headAt + head <= size && fh.bfOffBits >= headAt + head &&
             fh.bfOffBits <= size && bytes <= size - fh.bfOffBits) {
+            /* use the pixels in place: one alloc + one 32 MiB memcpy less per
+               page decode, on both lanes. The HGLOBAL stays locked and owned
+               by the PageImg until FreePage (the stream itself was created
+               with fDeleteOnRelease = FALSE). */
             const size_t base = (sizeof(PageImg) + 15) & ~(size_t)15;
-            out = (PageImg*)HeapAlloc(GetProcessHeap(), 0, base + bytes);
+            out = (PageImg*)HeapAlloc(GetProcessHeap(), 0, base);
             if (out) {
                 out->w = ih.biWidth;
                 out->h = h;
                 out->bytes = bytes;
-                out->bits = (BYTE*)out + base;
+                out->bits = (BYTE*)p + fh.bfOffBits;
+                out->own = g;
                 memcpy(out->hdr.raw, p + headAt, head);
-                memcpy(out->bits, p + fh.bfOffBits, bytes);
             }
         }
     }
-    GlobalUnlock(g);
+    if (!out) GlobalUnlock(g);
     return out;
 }
 
@@ -269,7 +281,7 @@ static PageImg* PageFromGdiplus(IStream* mem)
     const size_t bytes = (size_t)w * h * 4;
     PageImg* p = (PageImg*)HeapAlloc(GetProcessHeap(), 0, base + bytes);
     if (!p) return nullptr;
-    p->w = (int)w; p->h = (int)h; p->bytes = bytes; p->bits = (BYTE*)p + base;
+    p->w = (int)w; p->h = (int)h; p->bytes = bytes; p->bits = (BYTE*)p + base; p->own = nullptr;
     ZeroMemory(&p->hdr, sizeof(p->hdr));
     BITMAPINFOHEADER& ih = p->hdr.info.bmiHeader;
     ih.biSize = sizeof(ih); ih.biWidth = (LONG)w; ih.biHeight = -(LONG)h;
@@ -293,6 +305,7 @@ static PageImg* BlankPage()
     p->w = p->h = 1;
     p->bytes = 4;
     p->bits = (BYTE*)p + base;
+    p->own = nullptr; /* HEAP_ZERO_MEMORY covers it; kept explicit */
     memset(p->bits, 0xFF, 4);
     BITMAPINFOHEADER& ih = p->hdr.info.bmiHeader;
     ih.biSize = sizeof(ih); ih.biWidth = 1; ih.biHeight = 1;
@@ -360,7 +373,7 @@ static PageImg* RenderPage(PdfDoc* d, UINT index, int width, float* ratio)
             { 0x69be8bb4, 0xd66d, 0x47c8, { 0x86, 0x5a, 0xed, 0x15, 0x89, 0x43, 0x37, 0x82 } };
         if (SUCCEEDED(Activate(RuntimeClass_Windows_Data_Pdf_PdfPageRenderOptions,
                                __uuidof(Pdf::IPdfPageRenderOptions), (void**)&opt, FALSE)) && opt &&
-            SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &mem)) && mem &&
+            SUCCEEDED(CreateStreamOnHGlobal(nullptr, FALSE, &mem)) && mem &&
             g_rt.CreateRandomAccessStreamOverStream &&
             SUCCEEDED(g_rt.CreateRandomAccessStreamOverStream(mem, BSOS_DEFAULT,
                                __uuidof(IRandomAccessStream), (void**)&ras)) && ras &&
@@ -376,13 +389,19 @@ static PageImg* RenderPage(PdfDoc* d, UINT index, int width, float* ratio)
     }
     if (act) act->Release();
     if (ras) ras->Release();
-    if (mem) mem->Release();
+    if (mem) {
+        HGLOBAL g = nullptr;
+        if (SUCCEEDED(GetHGlobalFromStream(mem, &g)) && g && (!out || !out->own))
+            GlobalFree(g); /* no PageImg adopted it (fast reader failed, GDI+
+                              fallback copied the pixels out, or both failed) */
+        mem->Release();
+    }
     if (opt) opt->Release();
     if (page) page->Release();
     return out;
 }
 
-void PdfRelease(PdfDoc* d)
+static void PdfRelease(PdfDoc* d)
 {
     if (!d || InterlockedDecrement(&d->ref)) return;
     for (auto& s : d->slot) { FreePage(s.img); s.img = nullptr; }
@@ -393,7 +412,6 @@ void PdfRelease(PdfDoc* d)
     HeapFree(GetProcessHeap(), 0, d);
 }
 
-/* UI thread, on unload: in-flight renders stop notifying */
 UINT PdfPageCount(PdfDoc* d)
 {
     return d ? d->pages : 0;
@@ -419,6 +437,7 @@ int PdfStartScrollY(PdfDoc* d, int w)
     return (int)MinVal((long long)INT_MAX, y);
 }
 
+/* UI thread, on unload: in-flight renders stop notifying */
 void PdfClose(PdfDoc* d)
 {
     if (!d) return;
@@ -515,7 +534,7 @@ PdfDoc* PdfOpen(const WCHAR* path, int width)
             d->startPage = 0;
             content = TRUE;
             if (d->cachedBytes + pg->bytes <= PDF_CACHE_MAX) {
-                d->slot[0] = { 0, firstWidth, pg, pg->bytes };
+                d->slot[0] = { 0, firstWidth, pg };
                 d->cachedBytes += pg->bytes;
                 pg = nullptr;
             }
@@ -565,7 +584,7 @@ PdfDoc* PdfOpen(const WCHAR* path, int width)
                 if (d->cachedBytes + p3->bytes <= PDF_CACHE_MAX) {
                     for (auto& slot : d->slot) {
                         if (slot.img) continue;
-                        slot = { (int)d->startPage, firstWidth, p3, p3->bytes };
+                        slot = { (int)d->startPage, firstWidth, p3 };
                         d->cachedBytes += p3->bytes;
                         p3 = nullptr;
                         break;
@@ -586,10 +605,10 @@ static void PdfDropSlot(PdfDoc* d, int index)
 {
     auto& slot = d->slot[index];
     if (slot.img) {
+        d->cachedBytes -= slot.img->bytes;
         FreePage(slot.img);
-        d->cachedBytes = d->cachedBytes >= slot.bytes ? d->cachedBytes - slot.bytes : 0;
     }
-    slot = { -1, 0, nullptr, 0 };
+    slot = { -1, 0, nullptr };
 }
 
 /* Fenwick prefix of page heights plus inter-page gaps. One page-ratio update
@@ -662,7 +681,7 @@ static DWORD WINAPI PageWorker(LPVOID param)
                     victim = farthest;
                     PdfDropSlot(j.d, victim);
                 }
-                j.d->slot[victim] = { j.page, j.width, bmp, bytes };
+                j.d->slot[victim] = { j.page, j.width, bmp };
                 j.d->cachedBytes += bytes;
                 bmp = nullptr; /* ownership transferred to the page cache */
                 stored = TRUE;
@@ -798,9 +817,9 @@ void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scr
         else lo = mid + 1;
     }
 
-    int want = -1, after = -1, shown = 0;
+    int want = -1, after = -1, before = -1, shown = 0;
     size_t shownBytes = 0;   /* cache used by what is on screen */
-    float afterRatio = 0;
+    float afterRatio = 0, beforeRatio = 0;
     if (lo < d->ratioBlocks) {
         const UINT firstPage = lo * PDF_RATIO_BLOCK;
         const int x = cr.left + (cw - w) / 2 + *scrollX;
@@ -818,6 +837,10 @@ void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scr
                     if (slot.img && slot.page == (int)i) { bmp = slot.img; have = slot.width; break; }
                 }
                 if (visible) {
+                    if (before < 0 && (int)i > 0) {
+                        before = (int)i - 1;
+                        beforeRatio = d->ratio[before];
+                    }
                     const int drawY = (int)y; /* visible implies it fits the client RECT range */
                     if (bmp) {
                         /* 1 px of float rounding must not turn a copy into a resample */
@@ -850,11 +873,27 @@ void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scr
     }
     ReleaseSRWLockShared(&d->lock);
     /* Read ahead only if it fits next to the visible pages. Otherwise it evicts
-       one of them, which is re-rendered, which evicts the read-ahead: forever. */
+       one of them, which is re-rendered, which evicts the read-ahead: forever.
+       Prefer the page the user is scrolling toward (tracked via scroll delta). */
+    static int s_lastScrollY = 0;
+    const int scrollDelta = *scrollY - s_lastScrollY;
+    s_lastScrollY = *scrollY;
     BOOL pre = FALSE;
-    if (want < 0 && after >= 0 && after < (int)d->pages && shown < PDF_SLOTS) {
-        const double px = (double)renderW * (double)renderW * (double)afterRatio;
-        if (shownBytes + (size_t)(MinVal(px, 8000000.0) * 4.0) <= PDF_CACHE_MAX) { want = after; pre = TRUE; }
+    if (want < 0 && shown < PDF_SLOTS) {
+        /* scrolling up -> warm the previous page; otherwise the next one */
+        const BOOL goUp = scrollDelta < 0;
+        int candidate = -1;
+        float candRatio = 0;
+        if (goUp && before >= 0) { candidate = before; candRatio = beforeRatio; }
+        else if (after >= 0 && after < (int)d->pages) { candidate = after; candRatio = afterRatio; }
+        else if (before >= 0) { candidate = before; candRatio = beforeRatio; }
+        if (candidate >= 0) {
+            const double px = (double)renderW * (double)renderW * (double)candRatio;
+            if (shownBytes + (size_t)(MinVal(px, 8000000.0) * 4.0) <= PDF_CACHE_MAX) {
+                want = candidate;
+                pre = TRUE;
+            }
+        }
     }
     if (want >= 0) QueuePage(d, want, renderW, notify, pre);
 }

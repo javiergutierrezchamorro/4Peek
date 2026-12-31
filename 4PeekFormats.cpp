@@ -16,36 +16,6 @@
 
 #pragma comment(lib, "odbc32.lib")
 
-#if defined(_M_IX86) || defined(_M_X64)
-#include <emmintrin.h>
-#endif
-
-/* BGRA row copy: SSE2 on x86/x64, memcpy elsewhere (WIC already SIMD-decodes). */
-static void CopyBGRA_SSE2(BYTE* dst, INT dstStride, const BYTE* src, UINT srcStride, UINT widthBytes, UINT height)
-{
-    for (UINT y = 0; y < height; ++y) {
-        const BYTE* s = src + (size_t)y * srcStride;
-        BYTE* d = dst + (ptrdiff_t)y * (ptrdiff_t)dstStride;
-#if defined(_M_IX86) || defined(_M_X64)
-        UINT x = 0;
-        for (; x + 64 <= widthBytes; x += 64) {
-            __m128i a = _mm_loadu_si128((const __m128i*)(s + x));
-            __m128i b = _mm_loadu_si128((const __m128i*)(s + x + 16));
-            __m128i c = _mm_loadu_si128((const __m128i*)(s + x + 32));
-            __m128i e = _mm_loadu_si128((const __m128i*)(s + x + 48));
-            _mm_storeu_si128((__m128i*)(d + x), a);
-            _mm_storeu_si128((__m128i*)(d + x + 16), b);
-            _mm_storeu_si128((__m128i*)(d + x + 32), c);
-            _mm_storeu_si128((__m128i*)(d + x + 48), e);
-        }
-        for (; x + 16 <= widthBytes; x += 16)
-            _mm_storeu_si128((__m128i*)(d + x), _mm_loadu_si128((const __m128i*)(s + x)));
-        for (; x < widthBytes; ++x) d[x] = s[x];
-#else
-        memcpy(d, s, widthBytes);
-#endif
-    }
-}
 
 #pragma comment(lib, "windowscodecs.lib")
 
@@ -288,6 +258,23 @@ Kind DetectKind(const WCHAR* path)
 
 /* ---------- WIC decode → Gdiplus::Bitmap (scaled) ---------- */
 
+/* New PARGB bitmap, locked for writing with tightly packed top-down rows
+   (w * 4 bytes), so decoders write straight into it: no temporary copy of the
+   picture. The caller unlocks. */
+static Gdiplus::Bitmap* NewLockedPargb(int w, int h, Gdiplus::BitmapData* bd)
+{
+    GdiplusEnsure();
+    Gdiplus::Bitmap* bmp = CreateGdipBitmap(w, h, PixelFormat32bppPARGB);
+    const Gdiplus::Rect r(0, 0, w, h);
+    if (bmp && bmp->GetLastStatus() == Gdiplus::Ok &&
+        bmp->LockBits(&r, Gdiplus::ImageLockModeWrite, PixelFormat32bppPARGB, bd) == Gdiplus::Ok) {
+        if (bd->Scan0 && (long long)bd->Stride == (long long)w * 4) return bmp;
+        bmp->UnlockBits(bd);
+    }
+    delete bmp;
+    return nullptr;
+}
+
 /* orientOut: EXIF orientation taken from the already-open frame, so the old
    second decoder + CoCreateInstance per image disappear. */
 static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, int* orientOut)
@@ -406,28 +393,13 @@ static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
         SUCCEEDED(conv->Initialize(src, GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
 
-        const UINT stride = (UINT)stride64;
-        const UINT bufSz = (UINT)bytes64;
-        BYTE* pixels = (BYTE*)HeapAlloc(GetProcessHeap(), 0, bufSz);
-        if (pixels && SUCCEEDED(conv->CopyPixels(nullptr, stride, bufSz, pixels))) {
-            /* Gdiplus Bitmap that owns a copy of the pixels. */
-            Gdiplus::Bitmap* bmp = CreateGdipBitmap((INT)dw, (INT)dh, PixelFormat32bppPARGB);
-            if (bmp && bmp->GetLastStatus() == Gdiplus::Ok) {
-                Gdiplus::BitmapData bd = {};
-                Gdiplus::Rect r(0, 0, (INT)dw, (INT)dh);
-                if (bmp->LockBits(&r, Gdiplus::ImageLockModeWrite, PixelFormat32bppPARGB, &bd) == Gdiplus::Ok) {
-                    const size_t absStride = bd.Stride == INT_MIN ? 0u : (size_t)(bd.Stride < 0 ? -bd.Stride : bd.Stride);
-                    if (bd.Scan0 && absStride >= stride) {
-                        CopyBGRA_SSE2((BYTE*)bd.Scan0, bd.Stride, pixels, stride, stride, dh);
-                        ok = TRUE;
-                    }
-                    bmp->UnlockBits(&bd);
-                    if (ok) *out = bmp;
-                    else delete bmp;
-                } else delete bmp;
-            } else delete bmp;
+        Gdiplus::BitmapData bd = {};
+        if (Gdiplus::Bitmap* bmp = NewLockedPargb((int)dw, (int)dh, &bd)) {
+            ok = SUCCEEDED(conv->CopyPixels(nullptr, (UINT)stride64, (UINT)bytes64, (BYTE*)bd.Scan0));
+            bmp->UnlockBits(&bd);
+            if (ok) *out = bmp;
+            else delete bmp;
         }
-        if (pixels) HeapFree(GetProcessHeap(), 0, pixels);
     }
 
     if (conv) conv->Release();
@@ -506,24 +478,14 @@ static BOOL GdipLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge
 static BOOL PargbFromBits(int w, int h, const BYTE* bits, size_t stride, Gdiplus::Bitmap** out)
 {
     *out = nullptr;
-    GdiplusEnsure();
-    if (w < 1 || h < 1 || !bits || stride < (size_t)w * 4u ||
-        (size_t)h > SIZE_MAX / stride) return FALSE;
-    Gdiplus::Bitmap* bmp = CreateGdipBitmap(w, h, PixelFormat32bppPARGB);
-    if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) { delete bmp; return FALSE; }
+    if (!bits || stride != (size_t)w * 4u) return FALSE;
     Gdiplus::BitmapData bd = {};
-    Gdiplus::Rect r(0, 0, w, h);
-    if (bmp->LockBits(&r, Gdiplus::ImageLockModeWrite, PixelFormat32bppPARGB, &bd) == Gdiplus::Ok) {
-        const size_t absStride = bd.Stride == INT_MIN ? 0u : (size_t)(bd.Stride < 0 ? -bd.Stride : bd.Stride);
-        if (!bd.Scan0 || absStride < stride) { bmp->UnlockBits(&bd); delete bmp; return FALSE; }
-        for (int y = 0; y < h; ++y)
-            memcpy((BYTE*)bd.Scan0 + (ptrdiff_t)y * (ptrdiff_t)bd.Stride, bits + (size_t)y * stride, stride);
-        bmp->UnlockBits(&bd);
-        *out = bmp;
-        return TRUE;
-    }
-    delete bmp;
-    return FALSE;
+    Gdiplus::Bitmap* bmp = NewLockedPargb(w, h, &bd);
+    if (!bmp) return FALSE;
+    memcpy(bd.Scan0, bits, stride * (size_t)h);
+    bmp->UnlockBits(&bd);
+    *out = bmp;
+    return TRUE;
 }
 
 /* 32-bpp top-down copy of any HBITMAP; reports whether the source carries an
@@ -559,15 +521,17 @@ static BOOL HbitmapToBitmapPargb(HBITMAP hbmp, Gdiplus::Bitmap** out)
     if (w < 1 || h < 1 || w > 4096 || h > 4096) return FALSE;
 
     const size_t stride = (size_t)w * 4;
-    BYTE* bits = (BYTE*)HeapAlloc(GetProcessHeap(), 0, stride * (size_t)h);
-    if (!bits) return FALSE;
-
+    Gdiplus::BitmapData bd = {};
+    Gdiplus::Bitmap* bmp = NewLockedPargb(w, h, &bd);
+    if (!bmp) return FALSE;
+    BYTE* bits = (BYTE*)bd.Scan0;
     BOOL alpha = FALSE;
-    BOOL ok = HbitmapBits32(hbmp, w, h, bits, stride, &alpha);
+    const BOOL ok = HbitmapBits32(hbmp, w, h, bits, stride, &alpha);
     if (ok && !alpha) /* widened 24-bpp content: make it opaque, not black */
         for (size_t i = 3; i < stride * (size_t)h; i += 4) bits[i] = 0xFF;
-    if (ok) ok = PargbFromBits(w, h, bits, stride, out);
-    HeapFree(GetProcessHeap(), 0, bits);
+    bmp->UnlockBits(&bd);
+    if (ok) *out = bmp;
+    else delete bmp;
     return ok;
 }
 
@@ -688,7 +652,7 @@ struct ShellThumbEntry {
     ULONGLONG tick;
     FILETIME written;       /* a modified file must not show its old picture */
 };
-static ShellThumbEntry g_shellThumbLru[10] = {};
+static ShellThumbEntry g_shellThumbLru[16] = {};
 static SRWLOCK g_shellThumbLock = SRWLOCK_INIT;
 
 static Gdiplus::Bitmap* ShellThumbLruGet(const WCHAR* path, int edge)
@@ -952,10 +916,8 @@ static Gdiplus::Bitmap* DecodeEmbeddedImage(const void* data, size_t bytes, int 
                             WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
                         target = scaleInto(sw, sh, [&](Gdiplus::Bitmap* out, UINT dw, UINT dh, UINT /*sw*/, UINT /*sh*/) {
                             Gdiplus::BitmapData bd = {};
-                            bd.Width = dw; bd.Height = dh; bd.Stride = (INT)(dw * 4);
-                            bd.PixelFormat = PixelFormat32bppPARGB;
                             Gdiplus::Rect r(0, 0, (INT)dw, (INT)dh);
-                            if (out->LockBits(&r, Gdiplus::ImageLockModeWrite | Gdiplus::ImageLockModeUserInputBuf,
+                            if (out->LockBits(&r, Gdiplus::ImageLockModeWrite,
                                               PixelFormat32bppPARGB, &bd) != Gdiplus::Ok)
                                 return false;
                             BOOL ok = FALSE;
@@ -1033,23 +995,31 @@ BOOL LoadOoxPackageThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEd
     BOOL ok = FALSE;
     if (GetFileSizeEx(file, &size) && size.QuadPart > 0) {
         try {
+            static const WCHAR* names[] = {
+                L"docProps/thumbnail.jpeg", L"docProps/thumbnail.png",
+                L"Thumbnails/thumbnail.png", L"Thumbnails/thumbnail.jpeg", nullptr
+            };
             std::vector<OoxZipEntry> entries;
-            if (OoxZipEntries(ImageFileRead, file, (unsigned long long)size.QuadPart, entries)) {
-                static const WCHAR* names[] = {
-                    L"docProps/thumbnail.jpeg", L"docProps/thumbnail.png",
-                    L"Thumbnails/thumbnail.png", L"Thumbnails/thumbnail.jpeg", nullptr
-                };
-                for (const WCHAR** name = names; *name && !ok; ++name) {
-                    for (const OoxZipEntry& entry : entries) {
-                        if (!_wcsicmp(entry.name.c_str(), *name) && entry.size >= 8 && entry.size <= (16u << 20)) {
-                            std::string bytes;
-                            if (OoxZipMember(ImageFileRead, file, (unsigned long long)size.QuadPart,
-                                             entry.name, bytes) && bytes.size() == entry.size) {
-                                *out = DecodeEmbeddedImage(bytes.data(), bytes.size(), maxEdge);
-                                ok = *out != nullptr;
-                            }
-                            break;
-                        }
+            std::string bytes;
+            /* one central-directory pass for entries + the first candidate;
+               the second pass below only runs when the first name missed */
+            if (OoxZipEntriesMember(ImageFileRead, file, (unsigned long long)size.QuadPart,
+                                    entries, names[0], bytes)) {
+                const OoxZipEntry* hit = nullptr;
+                for (const WCHAR** name = names; *name && !hit; ++name)
+                    for (const OoxZipEntry& entry : entries)
+                        if (!_wcsicmp(entry.name.c_str(), *name)
+                            && entry.size >= 8 && entry.size <= (16u << 20)) { hit = &entry; break; }
+                if (hit && !_wcsicmp(hit->name.c_str(), names[0])
+                    && !bytes.empty() && bytes.size() == (size_t)hit->size) {
+                    *out = DecodeEmbeddedImage(bytes.data(), bytes.size(), maxEdge);
+                    ok = *out != nullptr;
+                } else if (hit) {
+                    std::string m;
+                    if (OoxZipMember(ImageFileRead, file, (unsigned long long)size.QuadPart,
+                                     hit->name, m) && m.size() == (size_t)hit->size) {
+                        *out = DecodeEmbeddedImage(m.data(), m.size(), maxEdge);
+                        ok = *out != nullptr;
                     }
                 }
             }
@@ -1063,9 +1033,9 @@ BOOL LoadOoxPackageThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEd
    far cheaper than decoding Photoshop's layered composite and works even
    when Windows has no PSD codec. A normal GDI+ bitmap is returned, so the
    existing image viewer, zoom and film strip need no PSD-specific code. */
-static bool ShrinkForRtf(const unsigned char* data, size_t n, std::string& out)
+static bool ShrinkForRtf(const unsigned char* data, size_t n, unsigned maxEdge, std::string& out)
 {
-    Gdiplus::Bitmap* src = DecodeEmbeddedImage(data, n, 1280);
+    Gdiplus::Bitmap* src = DecodeEmbeddedImage(data, n, (int)maxEdge);
     if (!src) return false;
     bool ok = false;
     const INT w = (INT)src->GetWidth(), h = (INT)src->GetHeight();
@@ -1614,23 +1584,52 @@ static std::wstring OdbcWideText(const SQLWCHAR* value)
     return result;
 }
 
-static BOOL OdbcConnectAccess(SQLHENV env, const WCHAR* path, SQLHDBC* connected)
+/* the driver list cannot change mid-process: SQLDriversW walks the whole
+   odbcinst registry on every .accdb preview, so enumerate once */
+static std::vector<std::wstring> g_odbcDrivers;
+static BOOL g_odbcDriversDone = FALSE;
+static SRWLOCK g_odbcLock = SRWLOCK_INIT;
+
+static BOOL OdbcAccessDrivers(std::vector<std::wstring>& out, SQLHENV env)
 {
-    if (!env || !path || !connected) return FALSE;
-    *connected = SQL_NULL_HDBC;
-    std::vector<std::wstring> drivers;
+    AcquireSRWLockShared(&g_odbcLock);
+    if (g_odbcDriversDone) {
+        out = g_odbcDrivers;
+        ReleaseSRWLockShared(&g_odbcLock);
+        return TRUE;
+    }
+    ReleaseSRWLockShared(&g_odbcLock);
     SQLWCHAR desc[512] = {}, attrs[2048] = {};
     SQLSMALLINT descLen = 0, attrsLen = 0;
     SQLRETURN dr = SQLDriversW(env, SQL_FETCH_FIRST, desc, (SQLSMALLINT)_countof(desc),
                                &descLen, attrs, (SQLSMALLINT)_countof(attrs), &attrsLen);
+    std::vector<std::wstring> found;
     while (SQL_SUCCEEDED(dr)) {
         desc[_countof(desc) - 1] = 0;
-        std::wstring name = OdbcWideText(desc);
-        if (name.find(L"Microsoft Access Driver") != std::wstring::npos)
-            drivers.push_back(std::move(name));
+        found.push_back(OdbcWideText(desc));
         dr = SQLDriversW(env, SQL_FETCH_NEXT, desc, (SQLSMALLINT)_countof(desc),
                          &descLen, attrs, (SQLSMALLINT)_countof(attrs), &attrsLen);
     }
+    AcquireSRWLockExclusive(&g_odbcLock);
+    if (!g_odbcDriversDone) {
+        g_odbcDrivers = found;
+        g_odbcDriversDone = TRUE;
+    }
+    out = g_odbcDrivers;
+    ReleaseSRWLockExclusive(&g_odbcLock);
+    return TRUE;
+}
+
+static BOOL OdbcConnectAccess(SQLHENV env, const WCHAR* path, SQLHDBC* connected)
+{
+    if (!env || !path || !connected) return FALSE;
+    *connected = SQL_NULL_HDBC;
+    std::vector<std::wstring> all;
+    OdbcAccessDrivers(all, env);
+    std::vector<std::wstring> drivers;
+    for (const auto& d : all)
+        if (d.find(L"Microsoft Access Driver") != std::wstring::npos)
+            drivers.push_back(d);
     /* Driver enumeration may be unavailable on older Driver Managers. */
     const WCHAR* known[] = {
         L"Microsoft Access Driver (*.mdb, *.accdb)",
@@ -2077,6 +2076,14 @@ struct DocCached {
 static DocCached g_docCache[3];
 static unsigned g_docCacheNext = 0;
 static SRWLOCK g_docCacheLock = SRWLOCK_INIT;
+
+/* idle trim: up to 12 MiB of converted documents go back to the system */
+void DocCacheClear()
+{
+    AcquireSRWLockExclusive(&g_docCacheLock);
+    for (auto& c : g_docCache) c = DocCached();
+    ReleaseSRWLockExclusive(&g_docCacheLock);
+}
 
 static BOOL DocStamp(const WCHAR* lp, ULONGLONG* size, ULONGLONG* stamp)
 {
@@ -2675,14 +2682,36 @@ void FormatDateW(const FILETIME* ft, WCHAR* out, size_t cch)
 void GetTypeDescW(const WCHAR* path, WCHAR* out, size_t cch)
 {
     out[0] = 0;
+    if (!path || !path[0] || !cch) return;
+    /* Extension-keyed LRU: SHGetFileInfo with USEFILEATTRIBUTES is a registry
+       walk — cheap per call, but TipsUpdate/cards hit it often while paging. */
+    const WCHAR* e = PathFindExtensionW(path);
+    static struct { WCHAR ext[32]; WCHAR desc[128]; } cache[32] = {};
+    static int cacheN = 0;
+    if (e && e[0] && e[0] == L'.') {
+        for (int i = 0; i < cacheN; ++i) {
+            if (!_wcsicmp(cache[i].ext, e)) {
+                wcsncpy_s(out, cch, cache[i].desc, _TRUNCATE);
+                return;
+            }
+        }
+    }
     SHFILEINFOW sfi = {};
     /* Registry lookup by extension only: do not touch the actual file again. */
     if (SHGetFileInfoW(path, FILE_ATTRIBUTE_NORMAL,
                        &sfi, sizeof(sfi), SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) && sfi.szTypeName[0]) {
         wcsncpy_s(out, cch, sfi.szTypeName, _TRUNCATE);
+        if (e && e[0] == L'.' && wcslen(e) < 32) {
+            if (cacheN >= 32) {
+                memmove(&cache[0], &cache[1], sizeof(cache[0]) * 31);
+                cacheN = 31;
+            }
+            wcsncpy_s(cache[cacheN].ext, e, _TRUNCATE);
+            wcsncpy_s(cache[cacheN].desc, sfi.szTypeName, _TRUNCATE);
+            ++cacheN;
+        }
         return;
     }
-    const WCHAR* e = PathFindExtensionW(path);
     if (e && e[0]) wcsncpy_s(out, cch, e + 1, _TRUNCATE); /* skip the dot */
 }
 

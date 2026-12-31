@@ -25,6 +25,7 @@
 #include <map>
 #include <array>
 #include <unordered_map>
+#include <memory>
 
 namespace {
 
@@ -188,8 +189,15 @@ static bool Inflate(const u8* src, size_t n, std::string& out, size_t cap)
                 const size_t back = db[dsym] + extra;
                 if (back > out.size()) return false;
                 const size_t copy = std::min(len, cap - out.size());
-                size_t from = out.size() - back;
-                for (size_t j = 0; j < copy; ++j, ++from) out.push_back(out[from]);
+                /* LZ77 match copy: one write pass instead of a per-byte
+                   push_back (most output bytes are matches). Reads stay
+                   ahead of writes for self-overlapping refs (back < copy). */
+                const size_t base = out.size();
+                out.resize(base + copy);
+                const char* s = out.data() + (base - back);
+                char* d = &out[base];
+                if (back >= copy) memcpy(d, s, copy);
+                else for (size_t j = 0; j < copy; ++j) d[j] = s[j];
                 if (copy != len) return true; /* exact output cap reached mid-match */
             }
         } else {
@@ -286,11 +294,18 @@ struct Zip {
         /* deflate never needs more input than this for cap bytes of output */
         const size_t want = std::min<size_t>((size_t)e.csize, cap + cap / 8 + 1024);
         if (data + want > size) return out;
-        std::vector<u8> in(want + 1);
-        if (!read(ctx, data, in.data(), want)) return out;
+        if (e.method == 0) { /* stored: straight into the output — no buffer
+                                memset, no second copy (media parts are big) */
+            out.resize(std::min(want, cap));
+            if (!out.empty() && !read(ctx, data, &out[0], out.size())) out.clear();
+            return out;
+        }
+        /* default-init input: read() fills every byte, value-init would
+           memset up to 24 MB first (vector<u8> in(want + 1)) */
+        std::unique_ptr<u8[]> in(new u8[want + 1]);
+        if (!read(ctx, data, in.get(), want)) return out;
         out.reserve(std::min<size_t>((size_t)e.usize, cap) + 258); /* usize is a hint; cap bounds it */
-        if (e.method == 0) out.assign((const char*)in.data(), std::min(want, cap));
-        else if (e.method != 8 || !Inflate(in.data(), want, out, cap)) out.clear();
+        if (e.method != 8 || !Inflate(in.get(), want, out, cap)) out.clear();
         return out;
     }
 };
@@ -389,11 +404,15 @@ static void Emit(std::wstring& o, const std::wstring& first, const std::wstring&
 {
     const size_t room = WRAP - std::min<size_t>(PlainLen(first), WRAP / 2);
     size_t at = 0;
+    /* last-space memo, scanned forward: rfind re-walks the whole prefix every
+       line, quadratic for space-free paragraphs (URLs, code, hashes) */
+    size_t scanned = 0, lastSp = std::wstring::npos;
     do {
         size_t len = text.size() - at;
         if (len > room) {
-            const size_t sp = text.rfind(L' ', at + room);
-            len = sp != std::wstring::npos && sp > at ? sp - at : room;
+            const size_t upto = std::min(at + room + 1, text.size()); /* rfind saw at+room too */
+            while (scanned < upto) { if (text[scanned++] == L' ') lastSp = scanned - 1; }
+            len = lastSp != std::wstring::npos && lastSp > at ? lastSp - at : room;
         }
         o += at ? std::wstring(PlainLen(first), L' ') : first;
         o.append(text, at, len); o += L'\n';
@@ -645,20 +664,6 @@ static void Date(double v, std::wstring& o)
     o += b;
 }
 
-static bool IsDateFormat(const std::string& f)
-{
-    bool quoted = false, br = false;
-    for (size_t i = 0; i < f.size(); ++i) {
-        const char c = f[i];
-        if (c == '\\') { ++i; continue; }
-        if (c == '&') { i = f.find(';', i); if (i == std::string::npos) break; continue; }
-        if (c == '"') quoted = !quoted;
-        else if (c == '[') br = true;
-        else if (c == ']') br = false;
-        else if (!quoted && !br && strchr("ymdhsYMDHS", c)) return true;
-    }
-    return false;
-}
 
 /* relationship target for an r:id inside a package part */
 static std::string RelsTarget(const std::string& rl, const std::string& id)
@@ -669,6 +674,23 @@ static std::string RelsTarget(const std::string& rl, const std::string& id)
     while (r.Next(k))
         if (k.tag && !k.close && k.name == "Relationship" && Attr(k, "Id") == id) { part = Attr(k, "Target"); break; }
     return part;
+}
+
+/* whole rels part parsed once: decks look up many r:ids per file and the
+   per-id form re-tokenized the same XML every time. First Id wins, like
+   the scan above. */
+static std::unordered_map<std::string, std::string> RelsMap(const std::string& rl)
+{
+    std::unordered_map<std::string, std::string> m;
+    if (rl.empty()) return m;
+    m.reserve(64);
+    Xml r(rl); Tok k;
+    while (r.Next(k))
+        if (k.tag && !k.close && k.name == "Relationship") {
+            const std::string id = Attr(k, "Id");
+            if (!id.empty()) m.emplace(std::move(id), Attr(k, "Target"));
+        }
+    return m;
 }
 
 static bool XlsxGrid(Zip& z, OoxSheet& s)
@@ -1355,10 +1377,11 @@ static bool RtfText(OoxRead read, void* ctx, unsigned long long size,
 {
     const unsigned long long cap = std::min<unsigned long long>(size, 8u << 20);
     if (cap < 6) return false;
-    std::vector<u8> buf((size_t)cap + 1);
-    if (!read(ctx, 0, buf.data(), (size_t)cap)) return false;
-    if (memcmp(buf.data(), "{\\rtf", 5)) return false;
-    const u8* p = buf.data();
+    /* default-init: read() overwrites every byte, value-init memsets 8 MiB first */
+    std::unique_ptr<u8[]> buf(new u8[(size_t)cap + 1]);
+    if (!read(ctx, 0, buf.get(), (size_t)cap)) return false;
+    if (memcmp(buf.get(), "{\\rtf", 5)) return false;
+    const u8* p = buf.get();
 
     UINT cur = 0;                     /* style currently emitted */
     std::vector<UINT> st;             /* group style stack */
@@ -1706,8 +1729,9 @@ static bool EmlText(OoxRead read, void* ctx, unsigned long long size,
     if (cap64 < 8) return false;
     /* The cap is bounded to 8 MiB, so the conversion is safe on Win32 and x64. */
     const size_t cap = static_cast<size_t>(cap64);
-    std::vector<u8> buf(cap);
-    if (!read(ctx, 0, buf.data(), cap)) return false;
+    /* default-init: read() overwrites every byte */
+    std::unique_ptr<u8[]> buf(new u8[cap]);
+    if (!read(ctx, 0, buf.get(), cap)) return false;
 
     /* headers end at the first blank line */
     size_t hb = cap;
@@ -1716,8 +1740,8 @@ static bool EmlText(OoxRead read, void* ctx, unsigned long long size,
         if (buf[i + 1] == '\n') { hb = i + 2; break; }
         if (buf[i + 1] == '\r' && i + 2 < cap && buf[i + 2] == '\n') { hb = i + 3; break; }
     }
-    std::string hdrs((const char*)buf.data(), hb);
-    const u8* body = buf.data() + hb;
+    std::string hdrs((const char*)buf.get(), hb);
+    const u8* body = buf.get() + hb;
     const size_t bn = cap - hb;
 
     bool got = false;
@@ -1831,9 +1855,6 @@ static u32 GzCrc32(const char* p, size_t n)
     return c ^ 0xFFFFFFFFu;
 }
 
-static u32 Gz32(const u8* p) { return R32(p); }
-static u32 Gz16(const u8* p) { return R16(p); }
-
 /* One RFC 1952 member. Output is bounded; when capped, the preview is a
    deliberate prefix and the trailer checksum cannot be checked. */
 static bool GzipInflate(OoxRead read, void* ctx, unsigned long long size,
@@ -1842,38 +1863,40 @@ static bool GzipInflate(OoxRead read, void* ctx, unsigned long long size,
     out.clear();
     if (wasTruncated) *wasTruncated = false;
     if (!read || size < 18 || size > (64ull << 20) || !cap) return false;
-    std::vector<u8> in((size_t)size);
-    if (!read(ctx, 0, in.data(), in.size())) return false;
+    const size_t n = (size_t)size;
+    /* default-init: read() fills every byte; vector value-init memsets up to 64 MiB */
+    std::unique_ptr<u8[]> in(new u8[n]);
+    if (!read(ctx, 0, in.get(), n)) return false;
     if (in[0] != 0x1F || in[1] != 0x8B || in[2] != 8 || (in[3] & 0xE0)) return false;
     const u8 flags = in[3];
     size_t at = 10;
     if (flags & 4) {
-        if (at + 2 > in.size() - 8) return false;
-        const size_t extra = Gz16(in.data() + at); at += 2;
-        if (extra > in.size() - 8 - at) return false;
+        if (at + 2 > n - 8) return false;
+        const size_t extra = R16(in.get() + at); at += 2;
+        if (extra > n - 8 - at) return false;
         at += extra;
     }
     auto skipString = [&]() {
-        while (at < in.size() - 8 && in[at]) ++at;
-        if (at >= in.size() - 8) return false;
+        while (at < n - 8 && in[at]) ++at;
+        if (at >= n - 8) return false;
         ++at;
         return true;
     };
     if ((flags & 8) && !skipString()) return false;
     if ((flags & 16) && !skipString()) return false;
     if (flags & 2) {
-        if (at + 2 > in.size() - 8 || (u16)GzCrc32((const char*)in.data(), at) != Gz16(in.data() + at)) return false;
+        if (at + 2 > n - 8 || (u16)GzCrc32((const char*)in.get(), at) != R16(in.get() + at)) return false;
         at += 2;
     }
-    if (at >= in.size() - 8) return false;
-    const size_t deflateBytes = in.size() - 8 - at;
-    if (!Inflate(in.data() + at, deflateBytes, out, cap + 1)) return false;
+    if (at >= n - 8) return false;
+    const size_t deflateBytes = n - 8 - at;
+    if (!Inflate(in.get() + at, deflateBytes, out, cap + 1)) return false;
     const bool truncated = out.size() > cap;
     if (wasTruncated) *wasTruncated = truncated;
     if (truncated) out.resize(cap);
     else {
-        const u32 crc = Gz32(in.data() + in.size() - 8);
-        const u32 isize = Gz32(in.data() + in.size() - 4);
+        const u32 crc = R32(in.get() + n - 8);
+        const u32 isize = R32(in.get() + n - 4);
         if ((u32)out.size() != isize || GzCrc32(out.data(), out.size()) != crc) return false;
     }
     return true;
@@ -2064,11 +2087,17 @@ static bool Epub(Zip& z, size_t maxChars, std::wstring& out)
     const size_t sl = opf.rfind('/');
     if (sl != std::string::npos) base = opf.substr(0, sl + 1);
 
+    /* manifest lookup by id: the linear rescan per spine entry is O(spine×man) */
+    std::unordered_map<std::string, std::string> manById;
+    manById.reserve(man.size());
+    for (auto& m : man) manById[m.first] = std::move(m.second); /* last wins, as before */
+
     int docs = 0;
     for (const auto& id : spine) {
         if (docs >= 8 || out.size() >= maxChars) break;
         std::string href;
-        for (const auto& m : man) if (m.first == id) href = m.second;
+        const auto hit = manById.find(id);
+        if (hit != manById.end()) href = hit->second;
         if (href.empty()) continue;
         UrlUnescape(href);
         const size_t dot = href.rfind('.');
@@ -2141,7 +2170,8 @@ bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
         }
         if ((doc == DOC_ODT || doc == DOC_ODP) && z.Open()) {
             const std::string c = z.Part("content.xml", 24u << 20);
-            const bool ok = !c.empty() && OdtRtf(z.Part("styles.xml", 8u << 20), c, &z, rtf, pageTw, marTw);
+            const bool ok = !c.empty() && OdtRtf(z.Part("styles.xml", 8u << 20), c, &z, rtf, pageTw, marTw,
+                                                 doc == DOC_ODP);
             if (ok && pages)
                 DocPropsFromZip(z, doc == DOC_ODP ? OOX_ODF_SLIDES : OOX_ODF_TEXT, pages, nullptr);
             return ok;
@@ -2149,7 +2179,7 @@ bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
         if (!size || size > (24u << 20)) return false;
         std::string d((size_t)size, 0);
         if (!read(ctx, 0, d.data(), d.size())) return false;
-        if (doc == DOC_ODT) return OdtRtf(std::string(), d, nullptr, rtf, pageTw, marTw);
+        if (doc == DOC_ODT) return OdtRtf(std::string(), d, nullptr, rtf, pageTw, marTw, false);
         if (doc == DOC_FB2) return Fb2Rtf(d, rtf);
         if (doc == DOC_MD) return MarkdownRtf(d, rtf);
         if (d.compare(0, 5, "{\\rtf")) return false;
@@ -2159,22 +2189,26 @@ bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
     } catch (...) { return false; }
 }
 
+bool IsDateFormat(const std::string& f)
+{
+    bool quoted = false, br = false;
+    for (size_t i = 0; i < f.size(); ++i) {
+        const char c = f[i];
+        if (c == '\\') { ++i; continue; }
+        if (c == '&') { i = f.find(';', i); if (i == std::string::npos) break; continue; }
+        if (c == '"') quoted = !quoted;
+        else if (c == '[') br = true;
+        else if (c == ']') br = false;
+        else if (!quoted && !br && strchr("ymdhsYMDHS", c)) return true;
+    }
+    return false;
+}
+
 void OoxSheetAdd(OoxSheet& s, const std::wstring& name, OoxGrid& g, bool more)
 {
     AddSheet(s, name, g, more);
 }
 
-/* build the joined cell text + offsets on the first Ctrl+F */
-void OoxGridEmit(std::wstring& o, const OoxGrid& g, size_t maxChars,
-                 bool gutter, bool rules)
-{
-    EmitGrid(o, g, maxChars, gutter, rules);
-}
-
-void OoxGridTrim(OoxGrid& g)
-{
-    TrimGrid(g);
-}
 
 bool OoxmlToText(OoxRead read, void* ctx, unsigned long long size,
                  OoxKind kind, size_t maxChars, std::wstring& out,
@@ -2317,6 +2351,44 @@ bool OoxZipEntries(OoxRead read, void* ctx, unsigned long long size,
             x.dosDate = e.dosDate;
             out.push_back(std::move(x));
         }
+        return true;
+    } catch (...) { return false; }
+}
+
+/* entries + one member's bytes in a single central-directory pass: the package
+   thumbnail path used to build the whole directory twice per opened file.
+   data stays empty when the member is absent, empty or oversized. */
+bool OoxZipEntriesMember(OoxRead read, void* ctx, unsigned long long size,
+                         std::vector<OoxZipEntry>& out,
+                         const std::wstring& member, std::string& data)
+{
+    out.clear();
+    data.clear();
+    try {
+        Zip z;
+        z.read = read; z.ctx = ctx; z.size = size;
+        if (!z.Open()) return false;
+        out.reserve(z.idx.size());
+        for (const auto& e : z.idx) {
+            OoxZipEntry x{}; /* isDir must start false */
+            if (e.utf8) Decode(x.name, e.name, e.nl);
+            else for (u32 k = 0; k < e.nl; ++k) x.name += (wchar_t)(u8)e.name[k];
+            while (!x.name.empty() && (x.name.back() == L'/' || x.name.back() == L'\\')) {
+                x.isDir = true;
+                x.name.pop_back();
+            }
+            x.size = e.usize;
+            x.dosTime = e.dosTime;
+            x.dosDate = e.dosDate;
+            out.push_back(std::move(x));
+        }
+        const std::string utf = Utf8Of(member);
+        const int ei = z.Find(utf.c_str(), utf.size());
+        if (ei < 0) return true;
+        const Zip::Ent& entry = z.idx[ei];
+        if (entry.usize > (256ull << 20)) return true;
+        if (entry.usize == 0) { data.clear(); return true; }
+        data = z.PartAt(ei, (size_t)entry.usize);
         return true;
     } catch (...) { return false; }
 }

@@ -2,7 +2,6 @@
 
 static BOOL g_dark = FALSE;
 
-void ThemeInit() { ThemeRefresh(); }
 
 void ThemeRefresh()
 {

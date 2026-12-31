@@ -50,7 +50,10 @@ static inline LONG HvGeneration() { return InterlockedCompareExchange(&g_hvGen, 
 static int    g_hvTicks = 0;
 
 static HANDLE  g_hvThread = nullptr;
+static HANDLE  g_hvRetired = nullptr; /* thread still draining its last COM call */
 static DWORD   g_hvTid = 0;
+static UINT_PTR g_hvTimer = 0;
+static UINT    g_hvPeriod = 100; /* adaptive: 100 ms busy, 250 ms idle */
 static IUIAutomation* g_hvUia = nullptr;      /* cached for the thread's life */
 static IShellWindows* g_hvShell = nullptr;
 
@@ -71,6 +74,20 @@ static void HvPublish(const WCHAR* path)
 
 static int HvDpi()
 {
+    /* per-paint GetDC + GetDeviceCaps + ReleaseDC was two GDI round trips
+       on every poll and paint. GetDpiForSystem is resolved at runtime like
+       DpiOfWindow does for GetDpiForWindow: a static import would keep the
+       EXE from loading where user32 lacks the export. */
+    typedef UINT (WINAPI *PFN_GetDpiForSystem)();
+    static PFN_GetDpiForSystem pGet = []() -> PFN_GetDpiForSystem {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        return u ? (PFN_GetDpiForSystem)(void*)GetProcAddress(u, "GetDpiForSystem")
+                 : nullptr;
+    }();
+    if (pGet) {
+        const UINT d = pGet();
+        if (d) return (int)d;
+    }
     HDC dc = GetDC(nullptr);
     if (!dc) return 96;
     const int dpi = GetDeviceCaps(dc, LOGPIXELSY);
@@ -198,13 +215,13 @@ static BOOL HvPathFromTab(HWND root, const WCHAR* name, WCHAR* out, size_t cch)
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(found, &fd);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
+    WCHAR first[MAX_PATH];
+    wcsncpy_s(first, fd.cFileName, _TRUNCATE); /* fd is reused by FindNextFileW */
     const BOOL many = FindNextFileW(h, &fd);
     FindClose(h);
     if (many) return FALSE;
-    h = FindFirstFileW(found, &fd);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    FindClose(h);
-    return _snwprintf_s(out, cch, _TRUNCATE, L"%ls%ls%ls", dir, sep, fd.cFileName) >= 0;
+    /* the first entry was already read: no second enumeration of name.* */
+    return _snwprintf_s(out, cch, _TRUNCATE, L"%ls%ls%ls", dir, sep, first) >= 0;
 }
 
 /* ---------- other file managers (Everything, Opus, TC, ExtraWindows) ---------- */
@@ -242,19 +259,21 @@ static BOOL HvJoinDir(const WCHAR* dir, const WCHAR* name, WCHAR* out, size_t cc
     WIN32_FIND_DATAW fd;
     HANDLE h = FindFirstFileW(pat, &fd);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
+    WCHAR first[MAX_PATH];
+    wcsncpy_s(first, fd.cFileName, _TRUNCATE); /* fd is reused by FindNextFileW */
     const BOOL many = FindNextFileW(h, &fd);
     FindClose(h);
     if (many) return FALSE;
-    h = FindFirstFileW(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return FALSE;
-    FindClose(h);
-    return _snwprintf_s(out, cch, _TRUNCATE, L"%ls%ls%ls", dir, sep, fd.cFileName) >= 0;
+    return _snwprintf_s(out, cch, _TRUNCATE, L"%ls%ls%ls", dir, sep, first) >= 0;
 }
 
 /* Folders seen recently per root window: after one row resolves (Path column,
    title), the neighbours resolve from the same folder without any of that. */
 static struct { HWND root; DWORD pid; WCHAR dir[LONG_PATH]; } g_hvDirs[4] = {};
 static int g_hvDirsN = 0;
+
+/* the active IFolderView2 of the root we are hovering (hover thread only) */
+static struct { HWND root; IFolderView2* view; } g_hvViewCache = {};
 
 /* a closed window must not hand its folder to an HWND reused by another app */
 static void HvPruneDirs()
@@ -362,39 +381,187 @@ static BOOL HvResolve(HWND root, const WCHAR* name, int index, const WCHAR* hint
     if (!shell)
         return HvResolveAlt(root, name, hint, out, cch);
 
-    IFolderView2* view = HvViewOfWindow(root);
+    /* the active view of a root is stable while we hover it: HvViewOfWindow
+       walks every open Explorer window per resolve (10+ cross-process calls),
+       so keep it until the item is no longer found there or the card hides */
+    IFolderView2* view = nullptr;
+    if (g_hvViewCache.root == root && g_hvViewCache.view && IsWindow(root)) {
+        view = g_hvViewCache.view;
+    } else {
+        if (g_hvViewCache.view) {
+            g_hvViewCache.view->Release();
+            g_hvViewCache.view = nullptr;
+            g_hvViewCache.root = nullptr;
+        }
+        view = HvViewOfWindow(root);
+        if (view) { g_hvViewCache.root = root; g_hvViewCache.view = view; }
+    }
     BOOL ok = FALSE;
     if (view) {
         ok = ViewFindItem(view, name, index, out, cch);
-        view->Release();
+        if (!ok) { /* item gone or the tab navigated: next resolve re-acquires */
+            view->Release();
+            g_hvViewCache.view = nullptr;
+            g_hvViewCache.root = nullptr;
+        }
     }
-    /* second chance: looser window matching (never used for the desktop) */
-    return ok || ResolveExplorerItemPath(root, name, index, out, cch)
-        || HvPathFromTab(root, name, out, cch);
+    /* second chance: looser window matching (never used for the desktop).
+       Only when no view was in hand: a miss on the very view we resolved
+       through cannot be fixed by re-enumerating the same windows. */
+    if (!ok && !view) ok = ResolveExplorerItemPath(root, name, index, out, cch);
+    return ok || HvPathFromTab(root, name, out, cch);
 }
 
 /* ---------- item under the cursor (UI Automation) ---------- */
 
+/* Every get_Current call on a remote element is one cross-process call into
+   explorer.exe; a hover walk used to pay 20-60 of them serialized. One cache
+   request (the five properties a walk reads) turns each Find or parent step
+   into a single marshalled batch, and every reader falls back to the Current
+   call when the element did not carry the property. The conditions and the
+   request live for the whole thread; they used to be rebuilt per walk. */
+static IUIAutomationCacheRequest* g_hvCacheReq = nullptr;
+static IUIAutomationCondition* g_hvCondName = nullptr; /* AutomationId = System.ItemNameDisplay */
+static IUIAutomationCondition* g_hvCondText = nullptr; /* ControlType = Text */
+static IUIAutomationCondition* g_hvCondRow = nullptr;  /* ListItem | DataItem | Custom */
+
+static void HvUiaFreeShared()
+{
+    if (g_hvCondRow)  { g_hvCondRow->Release();  g_hvCondRow = nullptr; }
+    if (g_hvCondText) { g_hvCondText->Release(); g_hvCondText = nullptr; }
+    if (g_hvCondName) { g_hvCondName->Release(); g_hvCondName = nullptr; }
+    if (g_hvCacheReq) { g_hvCacheReq->Release(); g_hvCacheReq = nullptr; }
+}
+
+static BOOL HvUiaEnsureShared()
+{
+    if (g_hvCacheReq && g_hvCondName && g_hvCondText && g_hvCondRow) return TRUE;
+    if (!g_hvUia) return FALSE;
+    HvUiaFreeShared();
+    if (FAILED(g_hvUia->CreateCacheRequest(&g_hvCacheReq)) || !g_hvCacheReq) return FALSE;
+    static const PROPERTYID props[] = {
+        UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_AutomationIdPropertyId,
+        UIA_BoundingRectanglePropertyId, UIA_ValueValuePropertyId
+    };
+    for (const PROPERTYID p : props)
+        if (FAILED(g_hvCacheReq->AddProperty(p))) { HvUiaFreeShared(); return FALSE; }
+    g_hvCacheReq->put_TreeScope(TreeScope_Element);
+    {
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_BSTR;
+        v.bstrVal = SysAllocString(L"System.ItemNameDisplay");
+        if (v.bstrVal) g_hvUia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v, &g_hvCondName);
+        VariantClear(&v);
+    }
+    {
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_I4;
+        v.lVal = UIA_TextControlTypeId;
+        g_hvUia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &g_hvCondText);
+    }
+    {
+        IUIAutomationCondition* a = nullptr;
+        IUIAutomationCondition* b = nullptr;
+        VARIANT v;
+        VariantInit(&v);
+        v.vt = VT_I4;
+        v.lVal = UIA_ListItemControlTypeId;
+        g_hvUia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &a);
+        v.lVal = UIA_DataItemControlTypeId;
+        g_hvUia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &b);
+        if (a && b) g_hvUia->CreateOrCondition(a, b, &g_hvCondRow);
+        if (g_hvCondRow) {
+            IUIAutomationCondition* c = nullptr;
+            v.lVal = UIA_CustomControlTypeId;
+            g_hvUia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &c);
+            if (c) {
+                IUIAutomationCondition* wide = nullptr;
+                if (SUCCEEDED(g_hvUia->CreateOrCondition(g_hvCondRow, c, &wide)) && wide) {
+                    g_hvCondRow->Release(); /* wide holds its own references */
+                    g_hvCondRow = wide;
+                }
+                c->Release();
+            }
+        } else if (a && b) { /* no OR: fall back to ListItem only */
+            g_hvCondRow = a; a = nullptr; /* ownership moved; b released below */
+        }
+        if (a) a->Release();
+        if (b) b->Release();
+    }
+    return g_hvCacheReq && g_hvCondName && g_hvCondText && g_hvCondRow;
+}
+
+static CONTROLTYPEID HvElType(IUIAutomationElement* el)
+{
+    CONTROLTYPEID t = 0;
+    if (FAILED(el->get_CachedControlType(&t)) || !t)
+        el->get_CurrentControlType(&t);
+    return t;
+}
+
+static BOOL HvElName(IUIAutomationElement* el, BSTR* out)
+{
+    if (SUCCEEDED(el->get_CachedName(out)) && *out && *out[0]) return TRUE;
+    return SUCCEEDED(el->get_CurrentName(out)) && *out && *out[0];
+}
+
+static BOOL HvElAid(IUIAutomationElement* el, BSTR* out)
+{
+    if (SUCCEEDED(el->get_CachedAutomationId(out)) && *out && *out[0]) return TRUE;
+    return SUCCEEDED(el->get_CurrentAutomationId(out)) && *out && *out[0];
+}
+
+static BOOL HvElRect(IUIAutomationElement* el, RECT* rc)
+{
+    if (SUCCEEDED(el->get_CachedBoundingRectangle(rc))
+        && rc->right > rc->left && rc->bottom > rc->top) return TRUE;
+    return SUCCEEDED(el->get_CurrentBoundingRectangle(rc))
+        && rc->right > rc->left && rc->bottom > rc->top;
+}
+
+/* Value pattern's value (the name cell text), cached first, then current.
+   The generic property reads are methods (no get_ prefix): GetCachedPropertyValue. */
+static BOOL HvElValue(IUIAutomationElement* el, VARIANT* val)
+{
+    if (SUCCEEDED(el->GetCachedPropertyValue(UIA_ValueValuePropertyId, val))
+        && val->vt == VT_BSTR && val->bstrVal && val->bstrVal[0]) return TRUE;
+    VariantClear(val);
+    return SUCCEEDED(el->GetCurrentPropertyValue(UIA_ValueValuePropertyId, val))
+        && val->vt == VT_BSTR && val->bstrVal && val->bstrVal[0];
+}
+
+/* a Find* that rides the cache request when it is up */
+static HRESULT HvElFindAll(IUIAutomationElement* el, TreeScope scope,
+                           IUIAutomationCondition* cond, IUIAutomationElementArray** out)
+{
+    if (g_hvCacheReq && SUCCEEDED(el->FindAllBuildCache(scope, cond, g_hvCacheReq, out))) return S_OK;
+    return el->FindAll(scope, cond, out);
+}
+
+static HRESULT HvElFindFirst(IUIAutomationElement* el, TreeScope scope,
+                             IUIAutomationCondition* cond, IUIAutomationElement** out)
+{
+    if (g_hvCacheReq && SUCCEEDED(el->FindFirstBuildCache(scope, cond, g_hvCacheReq, out)) && *out) return S_OK;
+    return el->FindFirst(scope, cond, out);
+}
+
 /* First text descendant of a row: the name cell in Details-like views. */
 static BOOL HvFirstTextChild(IUIAutomationElement* row, WCHAR* out, size_t cch, BOOL deep)
 {
-    VARIANT tv;
-    VariantInit(&tv);
-    tv.vt = VT_I4;
-    tv.lVal = UIA_TextControlTypeId;
-    IUIAutomationCondition* tcond = nullptr;
     BOOL ok = FALSE;
-    if (g_hvUia && SUCCEEDED(g_hvUia->CreatePropertyCondition(UIA_ControlTypePropertyId, tv, &tcond)) && tcond) {
+    if (g_hvUia && (g_hvCondText || HvUiaEnsureShared())) {
         IUIAutomationElementArray* texts = nullptr;
-        if (SUCCEEDED(row->FindAll(deep ? TreeScope_Descendants : TreeScope_Children,
-                                   tcond, &texts)) && texts) {
+        if (SUCCEEDED(HvElFindAll(row, deep ? TreeScope_Descendants : TreeScope_Children,
+                                  g_hvCondText, &texts)) && texts) {
             int n = 0;
             texts->get_Length(&n);
             for (int i = 0; i < n && !ok; ++i) {
                 IUIAutomationElement* t = nullptr;
                 if (FAILED(texts->GetElement(i, &t)) || !t) continue;
                 BSTR tn = nullptr;
-                if (SUCCEEDED(t->get_CurrentName(&tn)) && tn && tn[0]) {
+                if (HvElName(t, &tn) && tn && tn[0]) {
                     wcsncpy_s(out, cch, tn, _TRUNCATE);
                     HvTrimName(out);
                     ok = out[0] != 0;
@@ -404,7 +571,6 @@ static BOOL HvFirstTextChild(IUIAutomationElement* row, WCHAR* out, size_t cch, 
             }
             texts->Release();
         }
-        tcond->Release();
     }
     return ok;
 }
@@ -419,23 +585,18 @@ static BOOL HvRowName(IUIAutomationElement* row, WCHAR* item, size_t icch, int* 
                       WCHAR* hint, size_t hch, WCHAR* alt, size_t acch)
 {
     BOOL ok = FALSE;
-    VARIANT v;
-    VariantInit(&v);
-    v.vt = VT_BSTR;
-    v.bstrVal = SysAllocString(L"System.ItemNameDisplay");
-    IUIAutomationCondition* cond = nullptr;
-    if (v.bstrVal && SUCCEEDED(g_hvUia->CreatePropertyCondition(UIA_AutomationIdPropertyId, v, &cond)) && cond) {
+    const BOOL shared = HvUiaEnsureShared();
+    if (shared) {
         IUIAutomationElement* cell = nullptr;
         /* Children first; some Win11 Details layouts nest the name one level deeper. */
-        if (SUCCEEDED(row->FindFirst(TreeScope_Children, cond, &cell)) && cell) {
+        if (SUCCEEDED(HvElFindFirst(row, TreeScope_Children, g_hvCondName, &cell)) && cell) {
             VARIANT val;
             VariantInit(&val);
-            if (SUCCEEDED(cell->GetCurrentPropertyValue(UIA_ValueValuePropertyId, &val))
-                && val.vt == VT_BSTR && val.bstrVal && val.bstrVal[0])
+            if (HvElValue(cell, &val))
                 ok = wcsncpy_s(item, icch, val.bstrVal, _TRUNCATE) == 0;
             if (!ok) {
                 BSTR cn = nullptr;
-                if (SUCCEEDED(cell->get_CurrentName(&cn)) && cn && cn[0])
+                if (HvElName(cell, &cn) && cn && cn[0])
                     ok = wcsncpy_s(item, icch, cn, _TRUNCATE) == 0;
                 SysFreeString(cn);
             }
@@ -444,15 +605,14 @@ static BOOL HvRowName(IUIAutomationElement* row, WCHAR* item, size_t icch, int* 
         }
         if (!ok) {
             IUIAutomationElement* deep = nullptr;
-            if (SUCCEEDED(row->FindFirst(TreeScope_Descendants, cond, &deep)) && deep) {
+            if (SUCCEEDED(HvElFindFirst(row, TreeScope_Descendants, g_hvCondName, &deep)) && deep) {
                 VARIANT val;
                 VariantInit(&val);
-                if (SUCCEEDED(deep->GetCurrentPropertyValue(UIA_ValueValuePropertyId, &val))
-                    && val.vt == VT_BSTR && val.bstrVal && val.bstrVal[0])
+                if (HvElValue(deep, &val))
                     ok = wcsncpy_s(item, icch, val.bstrVal, _TRUNCATE) == 0;
                 if (!ok) {
                     BSTR cn = nullptr;
-                    if (SUCCEEDED(deep->get_CurrentName(&cn)) && cn && cn[0])
+                    if (HvElName(deep, &cn) && cn && cn[0])
                         ok = wcsncpy_s(item, icch, cn, _TRUNCATE) == 0;
                     SysFreeString(cn);
                 }
@@ -460,12 +620,10 @@ static BOOL HvRowName(IUIAutomationElement* row, WCHAR* item, size_t icch, int* 
                 deep->Release();
             }
         }
-        cond->Release();
     }
-    VariantClear(&v);
     if (!ok) { /* tiles, icons, list, XAML rows: the row's own name */
         BSTR name = nullptr;
-        if (SUCCEEDED(row->get_CurrentName(&name)) && name && name[0]) {
+        if (HvElName(row, &name) && name && name[0]) {
             wcsncpy_s(item, icch, name, _TRUNCATE);
             HvTrimName(item);
             ok = item[0] != 0;
@@ -475,8 +633,7 @@ static BOOL HvRowName(IUIAutomationElement* row, WCHAR* item, size_t icch, int* 
     if (!ok) {
         VARIANT val;
         VariantInit(&val);
-        if (SUCCEEDED(row->GetCurrentPropertyValue(UIA_ValueValuePropertyId, &val))
-            && val.vt == VT_BSTR && val.bstrVal && val.bstrVal[0]) {
+        if (HvElValue(row, &val)) {
             wcsncpy_s(item, icch, val.bstrVal, _TRUNCATE);
             HvTrimName(item);
             ok = item[0] != 0;
@@ -484,47 +641,41 @@ static BOOL HvRowName(IUIAutomationElement* row, WCHAR* item, size_t icch, int* 
         VariantClear(&val);
     }
     if (!ok) ok = HvFirstTextChild(row, item, icch, FALSE);
-    if (alt && acch) {
-        alt[0] = 0;
-        WCHAR tmp[260];
-        if (HvFirstTextChild(row, tmp, _countof(tmp), TRUE) && _wcsicmp(tmp, item))
-            wcsncpy_s(alt, acch, tmp, _TRUNCATE);
-    }
-    if (hint && hch) {
-        hint[0] = 0;
-        VARIANT tv;
-        VariantInit(&tv);
-        tv.vt = VT_I4;
-        tv.lVal = UIA_TextControlTypeId;
-        IUIAutomationCondition* tcond = nullptr;
-        if (SUCCEEDED(g_hvUia->CreatePropertyCondition(UIA_ControlTypePropertyId, tv, &tcond)) && tcond) {
-            IUIAutomationElementArray* texts = nullptr;
-            if (SUCCEEDED(row->FindAll(TreeScope_Descendants, tcond, &texts)) && texts) {
-                int n = 0;
-                texts->get_Length(&n);
-                /* the widest path-like text wins (rows can show name + path) */
-                for (int i = 0; i < n && i < 32; ++i) {
-                    IUIAutomationElement* t = nullptr;
-                    if (FAILED(texts->GetElement(i, &t)) || !t) continue;
-                    BSTR tn = nullptr;
-                    if (SUCCEEDED(t->get_CurrentName(&tn)) && tn && HvPathLikeText(tn)
-                        && wcslen(tn) > wcslen(hint))
+    /* alt + hint come from one descendant-text scan: the two separate walks
+       (FindAll(Text) each, up to 64 round trips) read the same subtree */
+    if (alt && acch) alt[0] = 0;
+    if (hint && hch) hint[0] = 0;
+    if ((alt && acch) || (hint && hch)) {
+        IUIAutomationElementArray* texts = nullptr;
+        if (g_hvCondText && SUCCEEDED(HvElFindAll(row, TreeScope_Descendants,
+                                                  g_hvCondText, &texts)) && texts) {
+            int n = 0;
+            texts->get_Length(&n);
+            for (int i = 0; i < n && i < 32; ++i) {
+                IUIAutomationElement* t = nullptr;
+                if (FAILED(texts->GetElement(i, &t)) || !t) continue;
+                BSTR tn = nullptr;
+                if (HvElName(t, &tn) && tn && tn[0]) {
+                    if (alt && acch && !alt[0] && _wcsicmp(tn, item)) {
+                        wcsncpy_s(alt, acch, tn, _TRUNCATE);
+                        HvTrimName(alt); /* HvFirstTextChild trimmed before comparing */
+                    }
+                    if (hint && hch && HvPathLikeText(tn) && wcslen(tn) > wcslen(hint))
                         wcsncpy_s(hint, hch, tn, _TRUNCATE);
-                    SysFreeString(tn);
-                    t->Release();
                 }
-                texts->Release();
+                SysFreeString(tn);
+                t->Release();
             }
-            tcond->Release();
+            texts->Release();
         }
     }
     BSTR aid = nullptr;
-    if (ok && SUCCEEDED(row->get_CurrentAutomationId(&aid)) && aid && aid[0] >= L'0' && aid[0] <= L'9')
+    if (ok && HvElAid(row, &aid) && aid && aid[0] >= L'0' && aid[0] <= L'9')
         *index = _wtoi(aid);
     SysFreeString(aid);
     if (ok) {
         /* remember where the row is: polls inside it skip UIA entirely */
-        row->get_CurrentBoundingRectangle(&g_hvRowRect);
+        HvElRect(row, &g_hvRowRect);
         if (alt) wcsncpy_s(g_hvAlt, alt, _TRUNCATE); else g_hvAlt[0] = 0;
         if (hint) wcsncpy_s(g_hvHint, hint, _TRUNCATE); else g_hvHint[0] = 0;
         g_hvIndex = *index;
@@ -541,26 +692,27 @@ static BOOL HvIsFileRowType(CONTROLTYPEID type)
 }
 
 /* Details / grouped lists: the hit can be the list or a group between cells.
-   Search children and one level of descendants for the row under the point. */
+   One OR condition over the three row types replaces three whole subtree
+   enumerations; rows arrive with cached rects, so the point test reads no
+   cross-process data. */
 static BOOL HvRowAt(IUIAutomationElement* list, POINT pt, WCHAR* item, size_t icch,
                     int* index, WCHAR* hint, size_t hch, WCHAR* alt, size_t acch)
 {
     if (!list || !g_hvUia) return FALSE;
-    static const CONTROLTYPEID types[] = {
-        UIA_ListItemControlTypeId, UIA_DataItemControlTypeId, UIA_CustomControlTypeId
-    };
+    /* blank-area misses re-enumerated up to 400 rows per poll; a miss waits
+       1 s. A move onto a real row never reaches here (ElementFromPoint hands
+       back the row itself through the climb), so the card path is unaffected. */
+    static DWORD_PTR s_list = 0;
+    static DWORD s_miss = 0;
+    UIA_HWND uh = {}; /* the API takes UIA_HWND*, not HWND* */
+    list->get_CurrentNativeWindowHandle(&uh);
+    const DWORD_PTR lh = (DWORD_PTR)uh;
+    if (lh && lh == s_list && GetTickCount() - s_miss < 1000) return FALSE;
     BOOL ok = FALSE;
-    for (int t = 0; t < 3 && !ok; ++t) {
-        VARIANT v;
-        VariantInit(&v);
-        v.vt = VT_I4;
-        v.lVal = types[t];
-        IUIAutomationCondition* cond = nullptr;
-        if (FAILED(g_hvUia->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &cond)) || !cond)
-            continue;
+    if (HvUiaEnsureShared()) {
         IUIAutomationElementArray* rows = nullptr;
         /* Descendants catch rows nested under Group headers in Details. */
-        if (SUCCEEDED(list->FindAll(TreeScope_Descendants, cond, &rows)) && rows) {
+        if (SUCCEEDED(HvElFindAll(list, TreeScope_Descendants, g_hvCondRow, &rows)) && rows) {
             int n = 0;
             rows->get_Length(&n);
             /* Cap: virtualized lists can report thousands of off-screen rows. */
@@ -569,15 +721,18 @@ static BOOL HvRowAt(IUIAutomationElement* list, POINT pt, WCHAR* item, size_t ic
                 IUIAutomationElement* row = nullptr;
                 if (FAILED(rows->GetElement(i, &row)) || !row) continue;
                 RECT rc = {};
-                if (SUCCEEDED(row->get_CurrentBoundingRectangle(&rc))
-                    && rc.right > rc.left && rc.bottom > rc.top
-                    && PtInRect(&rc, pt))
+                if (HvElRect(row, &rc) && PtInRect(&rc, pt))
                     ok = HvRowName(row, item, icch, index, hint, hch, alt, acch);
                 row->Release();
             }
             rows->Release();
         }
-        cond->Release();
+    }
+    if (!ok) {
+        s_list = lh;
+        s_miss = GetTickCount();
+    } else {
+        s_list = 0;
     }
     return ok;
 }
@@ -588,7 +743,10 @@ static BOOL HvItemAtUia(POINT pt, WCHAR* item, size_t icch, int* index, WCHAR* h
                                             IID_IUIAutomation, (void**)&g_hvUia)))
         return FALSE;
     IUIAutomationElement* el = nullptr;
-    if (FAILED(g_hvUia->ElementFromPoint(pt, &el)) || !el) return FALSE;
+    /* one batched fetch instead of a per-property Current read on the point */
+    if (HvUiaEnsureShared() && FAILED(g_hvUia->ElementFromPointBuildCache(pt, g_hvCacheReq, &el)))
+        el = nullptr;
+    if (!el && FAILED(g_hvUia->ElementFromPoint(pt, &el))) return FALSE;
 
     IUIAutomationTreeWalker* walker = nullptr;
     /* Raw walker sees more of the Details-view hierarchy than Control walker. */
@@ -599,8 +757,7 @@ static BOOL HvItemAtUia(POINT pt, WCHAR* item, size_t icch, int* index, WCHAR* h
     /* the hit is usually the text, icon or column cell inside the row.
        Depth 16 covers nested XAML / group / cell / text chains in Win11 Details. */
     for (int depth = 0; el && depth < 16 && !ok; ++depth) {
-        CONTROLTYPEID type = 0;
-        el->get_CurrentControlType(&type);
+        const CONTROLTYPEID type = HvElType(el);
         if (HvIsFileRowType(type)) {
             ok = HvRowName(el, item, icch, index, hint, hch, alt, acch);
             if (ok) break;
@@ -617,7 +774,16 @@ static BOOL HvItemAtUia(POINT pt, WCHAR* item, size_t icch, int* index, WCHAR* h
             ok = HvRowAt(el, pt, item, icch, index, hint, hch, alt, acch);
 
         IUIAutomationElement* parent = nullptr;
-        if (walker) walker->GetParentElement(el, &parent);
+        if (walker) {
+            /* the parent arrives with the cached properties, so the next
+               climb step needs no Current read */
+            if (g_hvCacheReq && SUCCEEDED(walker->GetParentElementBuildCache(el, g_hvCacheReq, &parent)) && parent) {
+                /* cached path */
+            } else {
+                parent = nullptr;
+                walker->GetParentElement(el, &parent);
+            }
+        }
         el->Release();
         el = parent;
     }
@@ -832,21 +998,27 @@ static void HvShow(int x, int y, const WCHAR* path)
     delete g_hvBmp;
     g_hvBmp = nullptr;
     wcsncpy_s(g_hvPath, path, _TRUNCATE);
-    WCHAR tyS[128] = L"?", szS[64] = L"?";
-    GetTypeDescW(g_hvPath, tyS, 128);
-    FileMeta fm;
-    GetFileMeta(g_hvPath, &fm);
+    /* "?" placeholder like the thumbnail one: on slow UNC shares the stat call
+       used to delay the first paint of the card */
+    g_hvLine1[0] = L'?'; g_hvLine1[1] = 0;
     g_hvLine2[0] = 0;
-    if (fm.valid) {
-        FormatSizeW(fm.size, szS, 64);
-        FormatDateW(&fm.modified, g_hvLine2, 192);
-    }
-    swprintf_s(g_hvLine1, L"%s \x2022 %s", tyS, szS);
     HvPublish(g_hvPath);
 
     int w = MulDiv(300, g_hvDpi, 96), h = MulDiv(246, g_hvDpi, 96);
     SetWindowPos(g_hvCard, HWND_TOPMOST, x, y, w, h,
                  SWP_SHOWWINDOW | SWP_NOACTIVATE);
+
+    /* metadata after the card is on screen; one repaint when it lands */
+    WCHAR tyS[128] = L"?", szS[64] = L"?";
+    GetTypeDescW(g_hvPath, tyS, 128);
+    FileMeta fm;
+    GetFileMeta(g_hvPath, &fm);
+    if (fm.valid) {
+        FormatSizeW(fm.size, szS, 64);
+        FormatDateW(&fm.modified, g_hvLine2, 192);
+    }
+    swprintf_s(g_hvLine1, L"%s \x2022 %s", tyS, szS);
+    InvalidateRect(g_hvCard, nullptr, FALSE);
 
     HoverResult* j = (HoverResult*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(HoverResult));
     if (!j) return;
@@ -870,6 +1042,13 @@ static void HvHideNow()
     g_hvIndex = -1;
     g_hvRoot = nullptr;
     g_hvPath[0] = 0;
+    /* a cached IFolderView2 must not outlive the hover: a tab switch or a
+       navigation while hidden would resolve against a stale view */
+    if (g_hvViewCache.view) {
+        g_hvViewCache.view->Release();
+        g_hvViewCache.view = nullptr;
+        g_hvViewCache.root = nullptr;
+    }
     HvPublish(L"");
     if (g_hvCard && IsWindowVisible(g_hvCard))
         ShowWindow(g_hvCard, SW_HIDE);
@@ -908,17 +1087,26 @@ static void HvPoll()
         return;
     }
 
-    /* Explorer's own infotip is topmost too and appears after ours: stay above */
-    if (g_hvCard && IsWindowVisible(g_hvCard))
+    /* Explorer's own infotip is topmost too and appears after ours: stay above.
+       A no-op raise still crosses into win32k per tick, so only fire when
+       something is actually above the card in the topmost band. */
+    if (g_hvCard && IsWindowVisible(g_hvCard) && GetWindow(g_hvCard, GW_HWNDPREV))
         SetWindowPos(g_hvCard, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 
     /* still cursor: card already up, or nothing there -> skip the costly hit-test
-       (recheck about once a second in case the view scrolled under it) */
+       (recheck about once a second in case the view scrolled under it). When the
+       cursor rests on a shown card, slow the poll to 250 ms so Explorer keeps
+       the UI thread free; snap back to 100 ms on the first move. */
     static POINT s_last = { -1, -1 };
     static int s_still = 0;
     const BOOL still = pt.x == s_last.x && pt.y == s_last.y;
     s_last = pt;
     s_still = still ? s_still + 1 : 0;
+    const UINT wantPeriod = (still && g_hvCard && IsWindowVisible(g_hvCard)) ? 250u : 100u;
+    if (g_hvTimer && wantPeriod != g_hvPeriod) {
+        g_hvPeriod = wantPeriod;
+        SetTimer(nullptr, g_hvTimer, g_hvPeriod, nullptr);
+    }
     if (still && (g_hvPath[0] || !g_hvItem[0] || g_hvTicks >= 2) && s_still % 10) return;
 
     WCHAR item[260] = {};
@@ -960,13 +1148,14 @@ static void HvPoll()
         /* an elevated manager rejects UIA/input from this process (UIPI):
            surface the reason on the tray tooltip instead of staying silent */
         static HWND s_notedRoot = nullptr;
+        WCHAR text[192];
         if (IsAltFileManagerClassName(cls) && root != s_notedRoot
-            && !SelfIsElevated() && WindowIsElevated(root)) {
+            && ElevatedNote(root, cls, text, _countof(text))) {
             s_notedRoot = root;
-            WCHAR* note = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, 192 * sizeof(WCHAR));
+            const size_t bytes = (wcslen(text) + 1) * sizeof(WCHAR);
+            WCHAR* note = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, bytes);
             if (note) {
-                _snwprintf_s(note, 192, _TRUNCATE, L"%ls %ls",
-                             AltManagerLabel(cls), Tr(L"ElevatedNote"));
+                memcpy(note, text, bytes);
                 if (!g_hwndTray || !PostMessageW(g_hwndTray, WM_APP_SET_NOTE, 0, (LPARAM)note))
                     HeapFree(GetProcessHeap(), 0, note);
             }
@@ -995,29 +1184,40 @@ static DWORD WINAPI HvThread(LPVOID ready)
     PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); /* create the queue */
     SetEvent((HANDLE)ready);
     if (FAILED(co)) return 1; /* COM is required by UIA and ShellWindows */
-    const UINT_PTR timer = SetTimer(nullptr, 0, 100, nullptr);
-    BOOL busy = FALSE; /* COM calls pump messages: never nest a poll */
-
+    g_hvPeriod = 100;
+    g_hvTimer = SetTimer(nullptr, 0, g_hvPeriod, nullptr);
+    const UINT_PTR timer = g_hvTimer;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (!msg.hwnd && msg.message == HVM_HIDE) HvHideNow();
         else if (!msg.hwnd && msg.message == WM_TIMER) {
-            if (!busy) { busy = TRUE; HvPoll(); busy = FALSE; }
+            HvPoll(); /* nested COM pumps never re-enter this loop */
         }
         else DispatchMessageW(&msg);
     }
 
     KillTimer(nullptr, timer);
+    g_hvTimer = 0;
     HvHideNow();
     if (g_hvCard) DestroyWindow(g_hvCard);
     g_hvCard = nullptr;
     HvFreeGdi();
     if (g_hvShell) { g_hvShell->Release(); g_hvShell = nullptr; }
+    HvUiaFreeShared();
     if (g_hvUia) { g_hvUia->Release(); g_hvUia = nullptr; }
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;
 }
 
 /* ---------- public API (UI thread) ---------- */
+
+/* a retired hover thread is reaped on the next toggle or destroy */
+static void HvReapRetired()
+{
+    if (g_hvRetired && WaitForSingleObject(g_hvRetired, 0) == WAIT_OBJECT_0) {
+        CloseHandle(g_hvRetired);
+        g_hvRetired = nullptr;
+    }
+}
 
 void HoverHide()
 {
@@ -1027,15 +1227,25 @@ void HoverHide()
 
 void HoverDestroy()
 {
+    HvReapRetired();
     if (!g_hvThread) return;
+    /* kill card state from here instead of joining: the hover thread lives in
+       blocking cross-process calls (UIA, network shares), and WM_QUIT is only
+       read when the current one returns — a 3 s join froze the viewer UI */
+    InterlockedIncrement(&g_hvGen);                 /* in-flight results go stale */
+    if (g_hvCard) ShowWindow(g_hvCard, SW_HIDE);    /* cross-thread hide: no card after this */
     PostThreadMessageW(g_hvTid, WM_QUIT, 0, 0);
-    if (WaitForSingleObject(g_hvThread, 3000) == WAIT_OBJECT_0) {
+    if (WaitForSingleObject(g_hvThread, 0) == WAIT_OBJECT_0) {
         CloseHandle(g_hvThread);
         g_hvThread = nullptr;
         g_hvTid = 0;
+        return;
     }
-    /* On timeout keep the handle: HoverSetEnabled can reap it once the COM
-       call returns, instead of orphaning a live thread. */
+    /* still inside a blocking call: retire the handle and reap it on a later
+       call, instead of orphaning a live thread */
+    g_hvRetired = g_hvThread;
+    g_hvThread = nullptr;
+    g_hvTid = 0;
 }
 
 /* Pure thread toggle — settings belong to the caller (Options dialog).
@@ -1044,6 +1254,7 @@ void HoverDestroy()
 void HoverSetEnabled(BOOL on)
 {
     if (!on) { HoverDestroy(); return; }
+    HvReapRetired();
     if (g_hvThread) {
         if (WaitForSingleObject(g_hvThread, 0) == WAIT_TIMEOUT) return;
         CloseHandle(g_hvThread);

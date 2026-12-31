@@ -83,7 +83,7 @@ struct CodeRunCacheEntry {
     int nRuns = 0;
     CodeRun runs[64];
 };
-static CodeRunCacheEntry g_runCache[96];
+static CodeRunCacheEntry g_runCache[160];
 struct RichRow {
     int off, len;    /* slice of g_txt (markers included) */
     int y, h;        /* vertical placement */
@@ -95,6 +95,7 @@ static std::vector<RichRow> g_richRows;
 static HFONT g_fontRichCache[3][16];
 static OoxSheet* g_sheet = nullptr;  /* parsed spreadsheet -> Excel-look grid */
 static WCHAR    g_fmtInfo[160] = {}; /* format-specific tooltip line */
+static WCHAR    g_titleExtra[220] = {}; /* secondary title-bar: dims/pages/size… */
 static int    g_sheetIdx = 0;        /* active sheet tab */
 static int*   g_colW = nullptr;      /* [sheet*60+col] pixel widths (16 x 60) */
 static int    g_colN[16] = {};       /* column count per sheet */
@@ -239,6 +240,7 @@ static BOOL  g_layoutReady = FALSE; /* line offsets precomputed on worker */
 /* cached GDI — avoid CreateFont/Brush every WM_PAINT */
 static HFONT  g_fontText = nullptr;
 static HFONT  g_fontCell = nullptr;  /* spreadsheet cells (Calibri 11 pt, Excel look) */
+static HFONT  g_fontCellLink = nullptr; /* same, underlined: URLs and e-mails */
 static HFONT  g_fontDoc = nullptr;   /* rich document body (Calibri 12 pt) */
 static HFONT  g_fontH1 = nullptr;    /* rich heading 1 */
 static HFONT  g_fontH2 = nullptr;    /* rich heading 2 */
@@ -372,7 +374,7 @@ static HWND   g_tip = nullptr;
 /* Reused paint DIB so we do not allocate a full-window bitmap every WM_PAINT. */
 static BackBuffer g_back;
 
-static void StartHandlerIfNeeded(HWND hwnd);
+static BOOL StartHandlerIfNeeded(HWND hwnd); /* TRUE = the handler start was kicked now */
 static void QueueCard(const WCHAR* path);
 static BOOL SheetMode();          /* spreadsheet grid mode (Excel-look painter) */
 static BOOL WordLike(const WCHAR* path); /* Word/ODF/RTF: rich document painter */
@@ -388,6 +390,42 @@ static int RichMeasure(HDC dc, const WCHAR* line, int kind, UINT f0, int color0,
 static HFONT RichFont(int kind, UINT f);
 static void LayoutTitle(HWND hwnd);
 static void LayoutStrip(HWND hwnd);
+/* Secondary title-bar line: format-specific facts + size. Built once per
+   content change so DrawTitleBar stays allocation-free. */
+static void BuildTitleExtra()
+{
+    g_titleExtra[0] = 0;
+    WCHAR parts[4][160] = {};
+    int n = 0;
+    if (g_fmtInfo[0] && n < 4)
+        wcsncpy_s(parts[n++], g_fmtInfo, _TRUNCATE);
+    /* Skip on-disk size when fmt already carries it (ZIP "comp → uncomp"). */
+    if (g_meta.valid && g_meta.size && !g_listZip
+        && !(g_meta.attributes & FILE_ATTRIBUTE_DIRECTORY) && n < 4) {
+        WCHAR hs[48];
+        FormatSizeW(g_meta.size, hs, _countof(hs));
+        /* Prefer "2.3 MB" over the long "2.3 MB (2 412 032 bytes)" form used in tips */
+        wcsncpy_s(parts[n++], hs, _TRUNCATE);
+    }
+    if (g_kind == K_FOLDER && (g_fldFiles || g_fldDirs) && n < 4) {
+        swprintf_s(parts[n++], L"%llu %s",
+                   (unsigned long long)(g_fldFiles + g_fldDirs), Tr(L"Items"));
+    }
+    if (!n) return;
+    size_t used = 0;
+    for (int i = 0; i < n; ++i) {
+        if (i) {
+            if (used + 3 >= _countof(g_titleExtra)) break;
+            g_titleExtra[used++] = L' ';
+            g_titleExtra[used++] = 0x2022; /* bullet */
+            g_titleExtra[used++] = L' ';
+            g_titleExtra[used] = 0;
+        }
+        wcsncat_s(g_titleExtra, parts[i], _TRUNCATE);
+        used = wcslen(g_titleExtra);
+    }
+}
+
 static void SetTitleIfChanged(HWND hwnd, const WCHAR* name);
 static void ContentLoaded(HWND hwnd);
 static void TextFreeLayoutPool();
@@ -469,20 +507,20 @@ static RECT ContentRect(HWND hwnd)
    The start is further deferred while the icon placeholder is still loading:
    the file's icon is the guaranteed first thing on screen and the preview
    lands 2-3 s later — an order the pipeline enforces, not a cosmetic delay. */
-static void StartHandlerIfNeeded(HWND hwnd)
+static BOOL StartHandlerIfNeeded(HWND hwnd)
 {
     /* PreviewActive guard: the deferred timer and WM_WARM_READY can both fire
        after a start — never unload+reload a running handler. */
     /* g_wantHandler (set per file by Load, cleared on failure/teardown) gates
        the start; the placeholder keeps painting while the host thread works. */
-    if (!g_wantHandler || !hwnd || PreviewActive()) return;
-    if ((g_loading || PreviewWarmPending()) && ++g_handlerDefers <= 100) {
+    if (!g_wantHandler || !hwnd || PreviewActive()) return FALSE;
+    if ((g_loading || PreviewWarmPending()) && ++g_handlerDefers <= 150) {
         /* the icon placeholder or the surrogate warm-up is still running
            off-thread: keep waiting so the icon paints first and the heavy
            handler start never competes with the first paint. After ~3 s
            start anyway (stuck worker / stuck warm-up). */
         SetTimer(hwnd, IDT_HANDLER, 30, nullptr);
-        return;
+        return FALSE; /* deferred ticks change nothing on screen */
     }
     RECT rc = ContentRect(hwnd);
     /* async: PreviewStart returns at once; the host thread runs
@@ -490,30 +528,26 @@ static void StartHandlerIfNeeded(HWND hwnd)
        WM_HANDLER_READY / WM_HANDLER_FAILED (wp = load tag). While it works,
        Paint keeps showing the shell thumbnail / loading dots. */
     PreviewStart(hwnd, g_path, &rc, LoadGeneration());
+    return TRUE;
 }
 
 /* ---------- cached GDI objects ---------- */
+
+/* everything whose colour follows the theme */
+static void FreeThemeGdi()
+{
+    const auto drop = [](auto&... h) { ((DeleteObject(h), h = nullptr), ...); };
+    drop(g_brBg, g_brHeadBg, g_brSelTint, g_brSelFill, g_penGrid, g_penSel, g_penBorder,
+         g_brHot, g_brClose, g_brAccent, g_brBorder, g_brFindBg, g_brFindCur, g_brFindBar);
+    if (g_ico16 && g_ico16Owned) DestroyIcon(g_ico16);
+    g_ico16 = nullptr; g_ico16Owned = FALSE;
+}
 
 static void EnsurePaintGdi()
 {
     const BOOL dark = ThemeDark() ? TRUE : FALSE;
     if (g_brDark != dark) {
-        if (g_brBg)     { DeleteObject(g_brBg);     g_brBg = nullptr; }
-        if (g_brHeadBg) { DeleteObject(g_brHeadBg); g_brHeadBg = nullptr; }
-        if (g_brSelTint){ DeleteObject(g_brSelTint);g_brSelTint = nullptr; }
-        if (g_brSelFill){ DeleteObject(g_brSelFill);g_brSelFill = nullptr; }
-        if (g_penGrid)  { DeleteObject(g_penGrid);  g_penGrid = nullptr; }
-        if (g_penSel)   { DeleteObject(g_penSel);   g_penSel = nullptr; }
-        if (g_penBorder){ DeleteObject(g_penBorder);g_penBorder = nullptr; }
-        if (g_brHot)    { DeleteObject(g_brHot);    g_brHot = nullptr; }
-        if (g_brClose)  { DeleteObject(g_brClose);  g_brClose = nullptr; }
-        if (g_brAccent) { DeleteObject(g_brAccent); g_brAccent = nullptr; }
-        if (g_brBorder) { DeleteObject(g_brBorder); g_brBorder = nullptr; }
-        if (g_brFindBg)   { DeleteObject(g_brFindBg);   g_brFindBg = nullptr; }
-        if (g_brFindCur)  { DeleteObject(g_brFindCur);  g_brFindCur = nullptr; }
-        if (g_brFindBar)  { DeleteObject(g_brFindBar);  g_brFindBar = nullptr; }
-        if (g_ico16 && g_ico16Owned) DestroyIcon(g_ico16);
-        g_ico16 = nullptr; g_ico16Owned = FALSE;
+        FreeThemeGdi();
         g_brDark = dark;
     }
     if (!g_brBg)     g_brBg     = CreateSolidBrush(ThemeBg());
@@ -543,6 +577,9 @@ static void EnsurePaintGdi()
     if (!g_fontCell)
         g_fontCell = CreateFontW(-MulDiv(15, g_dpi, 96), 0, 0, 0, FW_NORMAL, 0, 0, 0,
             DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Calibri"); /* Excel cell font */
+    if (!g_fontCellLink)
+        g_fontCellLink = CreateFontW(-MulDiv(15, g_dpi, 96), 0, 0, 0, FW_NORMAL, 0, TRUE, 0,
+            DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Calibri");
     if (!g_fontDoc)
         g_fontDoc = CreateFontW(-MulDiv(16, g_dpi, 96), 0, 0, 0, FW_NORMAL, 0, 0, 0,
             DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Calibri");
@@ -574,38 +611,15 @@ static void EnsurePaintGdi()
 
 static void FreePaintGdi()
 {
-    if (g_fontText)  { DeleteObject(g_fontText);  g_fontText = nullptr; }
-    if (g_fontCell)  { DeleteObject(g_fontCell);  g_fontCell = nullptr; }
-    if (g_fontDoc)   { DeleteObject(g_fontDoc);   g_fontDoc = nullptr; }
-    if (g_fontH1)    { DeleteObject(g_fontH1);    g_fontH1 = nullptr; }
-    if (g_fontH2)    { DeleteObject(g_fontH2);    g_fontH2 = nullptr; }
+    const auto drop = [](auto&... h) { ((DeleteObject(h), h = nullptr), ...); };
+    drop(g_fontText, g_fontCell, g_fontCellLink, g_fontDoc, g_fontH1, g_fontH2, g_fontUi, g_fontTitle,
+         g_fontStrip, g_fontStripB, g_fontGlyph, g_fontCap);
     for (auto& row : g_fontRichCache)
         for (auto& f : row)
-            if (f) { DeleteObject(f); f = nullptr; }
+            drop(f);
     /* specimen fonts are DPI-scaled too; rebuild them after a monitor change. */
     FontPreviewFontsReset();
-    if (g_fontUi)    { DeleteObject(g_fontUi);    g_fontUi = nullptr; }
-    if (g_fontTitle) { DeleteObject(g_fontTitle); g_fontTitle = nullptr; }
-    if (g_fontStrip) { DeleteObject(g_fontStrip); g_fontStrip = nullptr; }
-    if (g_fontStripB) { DeleteObject(g_fontStripB); g_fontStripB = nullptr; }
-    if (g_fontGlyph) { DeleteObject(g_fontGlyph); g_fontGlyph = nullptr; }
-    if (g_fontCap)   { DeleteObject(g_fontCap);   g_fontCap = nullptr; }
-    if (g_brBg)     { DeleteObject(g_brBg);     g_brBg = nullptr; }
-    if (g_brHeadBg) { DeleteObject(g_brHeadBg); g_brHeadBg = nullptr; }
-    if (g_brSelTint){ DeleteObject(g_brSelTint);g_brSelTint = nullptr; }
-    if (g_brSelFill){ DeleteObject(g_brSelFill);g_brSelFill = nullptr; }
-    if (g_penGrid)  { DeleteObject(g_penGrid);  g_penGrid = nullptr; }
-    if (g_penSel)   { DeleteObject(g_penSel);   g_penSel = nullptr; }
-    if (g_penBorder){ DeleteObject(g_penBorder);g_penBorder = nullptr; }
-    if (g_brHot)    { DeleteObject(g_brHot);    g_brHot = nullptr; }
-    if (g_brClose)  { DeleteObject(g_brClose);  g_brClose = nullptr; }
-    if (g_brAccent) { DeleteObject(g_brAccent); g_brAccent = nullptr; }
-    if (g_brBorder) { DeleteObject(g_brBorder); g_brBorder = nullptr; }
-    if (g_brFindBg)   { DeleteObject(g_brFindBg);   g_brFindBg = nullptr; }
-    if (g_brFindCur)  { DeleteObject(g_brFindCur);  g_brFindCur = nullptr; }
-    if (g_brFindBar)  { DeleteObject(g_brFindBar);  g_brFindBar = nullptr; }
-    if (g_ico16 && g_ico16Owned) DestroyIcon(g_ico16);
-    g_ico16 = nullptr; g_ico16Owned = FALSE;
+    FreeThemeGdi();
     g_brDark = -1;
 }
 
@@ -635,12 +649,33 @@ static void ImageCacheDrop()
 }
 
 /* draws g_bmp at x,y sized w×h, clipped to cr */
+/* Decode edge for the current monitor: native view + modest zoom headroom,
+   never more than 2560. Large photos then paint from a already-screen-sized
+   DIB instead of resampling multi-MP sources on the UI thread. */
+static int ImageDecodeEdge()
+{
+    int edge = 1920;
+    if (g_hwndViewer) {
+        HMONITOR mon = MonitorFromWindow(g_hwndViewer, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi = { sizeof(mi) };
+        if (GetMonitorInfoW(mon, &mi)) {
+            const int mw = mi.rcWork.right - mi.rcWork.left;
+            const int mh = mi.rcWork.bottom - mi.rcWork.top;
+            edge = MaxVal(mw, mh);
+            /* 1.25x headroom for light zoom-in without re-decode */
+            edge = MinVal(2560, MaxVal(1280, edge + edge / 4));
+        }
+    }
+    return edge;
+}
+
 static void DrawImageFast(HDC dc, const RECT& cr, int x, int y, int w, int h)
 {
     /* animations change every frame: no cache */
     bool cache = g_animN <= 1;
     /* the worker already built this exact DIB: claim it, no UI resample */
-    if (cache && g_preDib && g_preSrc == g_bmp && g_preW == w && g_preH == h) {
+    if (cache && g_preDib && g_preSrc == g_bmp && g_preW == ScaledBitmap::DibEdge(w, g_bmp->GetWidth())
+        && g_preH == ScaledBitmap::DibEdge(h, g_bmp->GetHeight())) {
         g_scaled.Adopt(g_preDib, g_preW, g_preH, g_bmp);
         g_preDib = nullptr;
     }
@@ -648,9 +683,9 @@ static void DrawImageFast(HDC dc, const RECT& cr, int x, int y, int w, int h)
         /* zooming or resizing in quick steps: draw rough now, sharpen when it settles */
         static ULONGLONG last = 0;
         const ULONGLONG now = GetTickCount64();
-        if (g_scaled.src == g_bmp && now - last < 120 && g_hwndViewer) {
+        if (g_scaled.src == g_bmp && now - last < 90 && g_hwndViewer) {
             cache = false;
-            SetTimer(g_hwndViewer, IDT_SHARP, 130, nullptr);
+            SetTimer(g_hwndViewer, IDT_SHARP, 95, nullptr);
         }
         last = now;
     }
@@ -686,6 +721,7 @@ static void FreeContent()
     if (g_animDelays) { HeapFree(GetProcessHeap(), 0, g_animDelays); g_animDelays = nullptr; }
     g_txtN = 0; g_txtH = 0;
     g_fmtInfo[0] = 0;
+    g_titleExtra[0] = 0;
     TextFreeLayoutPool();
     g_cpl = 0; g_layoutW = 0;
     for (auto& e : g_runCache) e.line = -1;
@@ -710,6 +746,15 @@ static void FreeDib()
     g_memDc = nullptr;
 }
 
+static void PrefetchDrop()
+{
+    if (g_pfBmp) { delete g_pfBmp; g_pfBmp = nullptr; }
+    if (g_pfTxt) { HeapFree(GetProcessHeap(), 0, g_pfTxt); g_pfTxt = nullptr; }
+    PdfClose(g_pfPdf); g_pfPdf = nullptr;
+    g_pfTxtN = 0; g_pfKind = K_NONE;
+    g_pfPath[0] = 0;
+}
+
 /* ---------- sibling list (nav) ---------- */
 
 static void FreeFiles()
@@ -724,9 +769,10 @@ static BOOL PushFile(const WCHAR* name)
 {
     if (g_nFiles >= g_capFiles) {
         int nc = g_capFiles ? g_capFiles * 2 : 32;
-        WCHAR** nf = (WCHAR**)HeapReAlloc(GetProcessHeap(), 0, g_files, nc * sizeof(WCHAR*));
-        if (!nf && g_files) return FALSE;
-        if (!g_files) nf = (WCHAR**)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, nc * sizeof(WCHAR*));
+        /* HeapReAlloc does not accept a null block: first growth must allocate */
+        WCHAR** nf = (WCHAR**)(g_files
+            ? HeapReAlloc(GetProcessHeap(), 0, g_files, nc * sizeof(WCHAR*))
+            : HeapAlloc(GetProcessHeap(), 0, nc * sizeof(WCHAR*)));
         if (!nf) return FALSE;
         g_files = nf; g_capFiles = nc;
     }
@@ -844,7 +890,6 @@ struct LoadResult {
     WCHAR path[LONG_PATH];
     WCHAR fontFamily[LF_FACESIZE];
     BOOL fontAdded;
-    BOOL interim;           /* placeholder picture only: the load goes on */
 };
 
 static BOOL LoadPrivateFont(const WCHAR* path, WCHAR* family, size_t cch)
@@ -1024,27 +1069,6 @@ static void PostSlowThumb(const WCHAR* path, LONG gen, int mode)
     }
 }
 
-/* Big DOC/XLS/PPT: show an already existing picture (cache or embedded, never
-   a provider) while the converter runs. */
-static void PostInterimThumb(const LoadResult* r)
-{
-    if (!r->meta.valid || r->meta.size < (512u << 10) || r->gen != LoadGeneration() || !g_hwndViewer)
-        return;
-    Gdiplus::Bitmap* bmp = nullptr;
-    if (!LoadQuickThumbnail(r->path, &bmp, 1280) || !bmp ||
-        (bmp->GetWidth() < 128 && bmp->GetHeight() < 128)) {
-        delete bmp;
-        return;
-    }
-    LoadResult* ph = (LoadResult*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(LoadResult));
-    if (!ph) { delete bmp; return; }
-    ph->gen = r->gen;
-    ph->interim = TRUE;
-    ph->bmp = bmp;
-    if (!PostMessageW(g_hwndViewer, WM_CONTENT_READY, 0, (LPARAM)ph))
-        FreeLoadResult(ph);
-}
-
 static DWORD WINAPI LoadWorker(LPVOID param)
 {
     LoadResult* r = (LoadResult*)param;
@@ -1106,14 +1130,24 @@ static DWORD WINAPI LoadWorker(LPVOID param)
                 presentationImage = LoadQuickThumbnail(r->path, &r->bmp, 1280);
                 deckPending = !presentationImage; /* provider: after the text */
             }
-            if (!presentation && (DocKindForPath(r->path) || IsSheetPath(r->path)))
-                PostInterimThumb(r);
+            /* no guard here: TXT/DOC/sheet/PPTX all flow through this chain —
+               a dangling `if (!presentation && (Doc||Sheet))` in the uploaded
+               1.50 tree gated the whole chain and sent TXT/INI/CPP (and PPTX)
+               to the fallback card */
             if (presentation && presentationImage) {
                 r->kind = K_IMAGE;
             } else if (IsSheetPath(r->path)) {
                 r->sheet = new (std::nothrow) OoxSheet();
                 if (r->sheet && LoadSheetFile(r->path, r->sheet)) {
                     /* Grid ready — the Excel-look painter needs no text layout. */
+                    const int si = 0;
+                    const int rows = r->sheet->Rows(si);
+                    const int cols = rows ? r->sheet->Cols(si, 0) : 0;
+                    const int sheets = (int)r->sheet->names.size();
+                    if (sheets > 1)
+                        swprintf_s(r->fmt, L"%d × %d · %d sheets", cols, rows, sheets);
+                    else
+                        swprintf_s(r->fmt, L"%d × %d", cols, rows);
                 } else {
                     delete r->sheet;
                     r->sheet = nullptr;
@@ -1151,32 +1185,6 @@ static DWORD WINAPI LoadWorker(LPVOID param)
             } else /* encrypted / unusual package: the handler can still try */
                 r->kind = OoxKindForPath(r->path) != OOX_NONE && HasPreviewHandler(r->path) ? K_HANDLER : K_FALLBACK;
         } else if (want == K_PDF) {
-            /* Explorer-cached page-1 thumbnail first: the interim result is
-               posted now and PaintContent shows it while this same worker
-               keeps running the real render (PostMessage is async). A PDF
-               therefore paints its page within milliseconds instead of
-               showing a details card for the whole PdfOpen. */
-            if (!LoadQuickThumbnail(r->path, &r->bmp, 1280) ||
-                (r->bmp && r->bmp->GetWidth() < 128 && r->bmp->GetHeight() < 128)) {
-                delete r->bmp; r->bmp = nullptr;
-                /* no cached page: the PDF icon answers instantly and never
-                   runs a provider (same pattern as the handler branch) */
-                LoadShellThumbnail(r->path, &r->bmp, 256, FALSE, FALSE, TRUE);
-            }
-            if (r->bmp && r->gen == LoadGeneration() && g_hwndViewer) {
-                LoadResult* ph = (LoadResult*)HeapAlloc(GetProcessHeap(),
-                                                        HEAP_ZERO_MEMORY, sizeof(LoadResult));
-                if (ph) {
-                    *ph = *r; /* path, gen, meta, kind; everything else is empty */
-                    ph->pdf = nullptr;
-                    ph->txt = nullptr; ph->txtN = 0;
-                    ph->preDib = nullptr; ph->preW = ph->preH = 0;
-                    ph->bmp = r->bmp;
-                    r->bmp = nullptr; /* ownership moves to the interim result */
-                    if (!PostMessageW(g_hwndViewer, WM_CONTENT_READY, 0, (LPARAM)ph))
-                        FreeLoadResult(ph);
-                }
-            }
             r->pdf = PdfOpen(r->path, r->pdfW);
             if (r->pdf) /* tooltip: page count (+ where content starts) */
             {
@@ -1194,8 +1202,9 @@ static DWORD WINAPI LoadWorker(LPVOID param)
             const WCHAR* ie = PathFindExtensionW(r->path);
             const BOOL icon = !_wcsicmp(ie, L".ico") || !_wcsicmp(ie, L".cur"); /* quick in Shell */
             int orient = 0;
-            if (icon ? LoadImageFile(r->path, &r->bmp, 1920, &orient)
-                     : LoadImageFileNoShell(r->path, &r->bmp, 1920, &orient)) {
+            const int edge = ImageDecodeEdge();
+            if (icon ? LoadImageFile(r->path, &r->bmp, edge, &orient)
+                     : LoadImageFileNoShell(r->path, &r->bmp, edge, &orient)) {
                 ApplyExifOrientation(orient, r->bmp);
                 if (r->bmp) /* tooltip: dimensions + colour depth */
                     swprintf_s(r->fmt, L"%s: %lu \u00D7 %lu \u00B7 %u bpp",
@@ -1215,8 +1224,9 @@ static DWORD WINAPI LoadWorker(LPVOID param)
                meanwhile simply mismatches and falls back to the old path. */
             if (r->bmp && g_hwndViewer) {
                 const double z = MaxVal(0.4, MinVal(4.0, g_zoom));
-                const int pw = (int)(r->bmp->GetWidth() * z);
-                const int ph = (int)(r->bmp->GetHeight() * z);
+                /* enlargements are stretched at paint time from a 1:1 DIB */
+                const int pw = (int)(r->bmp->GetWidth() * MinVal(1.0, z));
+                const int ph = (int)(r->bmp->GetHeight() * MinVal(1.0, z));
                 if (pw > 0 && ph > 0 && (long long)pw * ph <= 16000000LL &&
                     BuildScaledDib(&r->preDib, r->bmp, pw, ph)) {
                     r->preW = pw;
@@ -1230,7 +1240,8 @@ static DWORD WINAPI LoadWorker(LPVOID param)
         } else if (want == K_FALLBACK && r->meta.valid && r->meta.size
                    && !IsPePath(r->path) /* PE files use the details card */
                    && !(r->meta.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE | 0x00400000u))
-                   && !HeadLooksText(r->path)
+                   && !plain /* same sniff the worker already ran: no second
+                                open + 4 KB read before every hex dump */
                    && LoadHexDump(r->path, &r->txt, &r->txtN, r->fmt, _countof(r->fmt))) {
             /* opaque binary without a reader: offset/hex/ASCII table of the
                first 8 KiB beats an empty "no preview available" card */
@@ -1243,21 +1254,23 @@ static DWORD WINAPI LoadWorker(LPVOID param)
             if (!LoadQuickThumbnail(r->path, &r->bmp, 256))
                 upgrade = UP_CARD;
         }
-        else {
-            /* K_HANDLER: INSTANT placeholder via the shared quick path
-               (cache → package → own decoder). Never runs a provider so the
-               same document is parsed only once by DoPreview. On a miss show
-               the type icon immediately. */
-            if (!LoadQuickThumbnail(r->path, &r->bmp, 256) ||
-                (r->bmp && r->bmp->GetWidth() < 128 && r->bmp->GetHeight() < 128)) {
-                delete r->bmp; r->bmp = nullptr;
-                LoadShellThumbnail(r->path, &r->bmp, 256, FALSE, FALSE, TRUE);
-            }
-        }
     }
     if (r->gen == LoadGeneration() && r->kind == K_FALLBACK) {
         ReadFileVersionInfo(r->path, &r->vinfo);
         ReadFileDetails(r->path, &r->det, &r->meta);
+        /* Title/tooltip facts from shell properties when the decoder left fmt empty:
+           Duration (audio/video), Dimensions (images via provider), Pages. */
+        if (!r->fmt[0] && r->det.n) {
+            for (int i = 0; i < r->det.n; ++i) {
+                const WCHAR* k = r->det.prop[i].key;
+                if (!k) continue;
+                if (!wcscmp(k, L"Duration") || !wcscmp(k, L"Dimensions") ||
+                    !wcscmp(k, L"Pages")) {
+                    swprintf_s(r->fmt, L"%s: %s", Tr(k), r->det.prop[i].val);
+                    break;
+                }
+            }
+        }
     }
 
     /* copy before posting: r belongs to the UI thread afterwards */
@@ -1282,7 +1295,6 @@ static void QueueCard(const WCHAR* path)
     if (!r) return;
     r->gen = LoadGeneration();
     r->kind = K_FALLBACK;
-    delete g_bmp; g_bmp = nullptr; /* the handler's placeholder thumbnail */
     wcsncpy_s(r->path, path, _TRUNCATE);
     g_loading = TRUE;
     g_cardNow = TRUE;
@@ -1313,7 +1325,7 @@ static DWORD WINAPI PrefetchWorker(LPVOID param)
                 fa.nFileSizeLow <= (16u << 20))
                 j->pdf = PdfOpen(j->path, j->pdfW);
         } else if (want == K_IMAGE) {
-            if (LoadImageFile(j->path, &j->bmp, 1920, &j->exifOrient) && j->bmp) { /* same size as a direct load */
+            if (LoadImageFile(j->path, &j->bmp, ImageDecodeEdge(), &j->exifOrient) && j->bmp) { /* same size as a direct load */
                 ApplyExifOrientation(j->exifOrient, j->bmp);
                 ToPargb(&j->bmp);
                 j->kind = K_IMAGE;
@@ -1639,6 +1651,7 @@ static void TextBuildLayout(HWND hwnd)
         ReleaseDC(hwnd, dc);
         g_txtH = y;
         g_cpl = 1;            /* rich rows wrap themselves: no horizontal scroll */
+        g_layoutW = cr.right - cr.left; /* height-only WM_SIZE must not rebuild this */
         g_layoutDirty = FALSE;
         ClampScrolls(hwnd);
         return;
@@ -2028,50 +2041,73 @@ static void TipsEnsure(HWND hwnd)
 
 static void TipsUpdate(HWND hwnd)
 {
-    if (!g_tip || !IsWindow(g_tip)) return;
     EnsurePaintGdi();
     LayoutTitle(hwnd);
     LayoutStrip(hwnd);
 
-    /* metadata text (Peek tooltip: name, type, size, modified) */
-    if (g_path[0]) {
-        const FileMeta& m = g_meta;
-        WCHAR szS[64] = L"-", dtS[128] = L"-", tyS[128] = L"-";
-        if (m.valid) {
-            FormatSizeW(m.size, szS, 64);
-            FormatDateW(&m.modified, dtS, 128);
+    /* title-bar info line (was the content tooltip: type, size, modified, path).
+       Rebuild only when the file identity or format facts change — TipsUpdate
+       runs on every chrome hover and paint, so the expensive FormatDateW/
+       GetTypeDescW path must not fire on each mouse move. One line now: the
+       title bar draws it under the file name. */
+    {
+        static WCHAR s_tipPath[LONG_PATH] = {};
+        static WCHAR s_tipFmt[160] = {};
+        static Kind s_tipKind = K_NONE;
+        static int s_tipSheet = -1;
+        static LONG s_tipGen = -1;
+        const BOOL dirty = (s_tipGen != LoadGeneration())
+            || wcscmp(s_tipPath, g_path)
+            || wcscmp(s_tipFmt, g_fmtInfo)
+            || s_tipKind != g_kind
+            || s_tipSheet != g_sheetIdx;
+        if (dirty) {
+            s_tipGen = LoadGeneration();
+            wcsncpy_s(s_tipPath, g_path, _TRUNCATE);
+            wcsncpy_s(s_tipFmt, g_fmtInfo, _TRUNCATE);
+            s_tipKind = g_kind;
+            s_tipSheet = g_sheetIdx;
+            if (g_path[0]) {
+                const FileMeta& m = g_meta;
+                WCHAR szS[64] = L"-", dtS[128] = L"-", tyS[128] = L"-";
+                if (m.valid) {
+                    FormatSizeW(m.size, szS, 64);
+                    FormatDateW(&m.modified, dtS, 128);
+                }
+                static WCHAR s_tyPath[LONG_PATH], s_ty[128];
+                if (wcscmp(s_tyPath, g_path)) {
+                    GetTypeDescW(g_path, s_ty, 128);
+                    wcsncpy_s(s_tyPath, g_path, _TRUNCATE);
+                }
+                wcsncpy_s(tyS, s_ty, _TRUNCATE);
+                if (g_kind == K_FOLDER)
+                    swprintf_s(g_tipMeta, L"%llu %s \x2022 %s",
+                               (unsigned long long)(g_fldFiles + g_fldDirs), Tr(L"Items"), g_path);
+                else if (g_vinfo.desc[0])
+                    swprintf_s(g_tipMeta, L"%s \x2022 %s: %s \x2022 %s: %s \x2022 %s: %s \x2022 %s",
+                               g_vinfo.desc, Tr(L"Type"), tyS, Tr(L"Size"), szS,
+                               Tr(L"Modified"), dtS, g_path);
+                else
+                    swprintf_s(g_tipMeta, L"%s: %s \x2022 %s: %s \x2022 %s: %s \x2022 %s",
+                               Tr(L"Type"), tyS, Tr(L"Size"), szS,
+                               Tr(L"Modified"), dtS, g_path);
+                if (g_fmtInfo[0]) {
+                    wcsncat_s(g_tipMeta, L" \x2022 ", _TRUNCATE);
+                    wcsncat_s(g_tipMeta, g_fmtInfo, _TRUNCATE);
+                } else if (g_sheet) {
+                    const int si = MinVal(g_sheetIdx, 15);
+                    WCHAR shS[160];
+                    swprintf_s(shS, L"%s: %d \u00B7 %d \u00D7 %d \x2022 ", Tr(L"Sheets"),
+                               (int)g_sheet->names.size(), g_sheet->Rows(si),
+                               g_sheet->Rows(si) ? g_sheet->Cols(si, 0) : 0);
+                    wcsncat_s(g_tipMeta, shS, _TRUNCATE);
+                    wcsncat_s(g_tipMeta, g_path, _TRUNCATE);
+                }
+            } else g_tipMeta[0] = 0;
         }
-        static WCHAR s_tyPath[LONG_PATH], s_ty[128];
-        if (wcscmp(s_tyPath, g_path)) {
-            GetTypeDescW(g_path, s_ty, 128);
-            wcsncpy_s(s_tyPath, g_path, _TRUNCATE);
-        }
-        wcsncpy_s(tyS, s_ty, _TRUNCATE);
-        if (g_kind == K_FOLDER)
-            swprintf_s(g_tipMeta, L"%s\n%llu %s", g_path,
-                       (unsigned long long)(g_fldFiles + g_fldDirs), Tr(L"Items"));
-        else if (g_vinfo.desc[0])
-            swprintf_s(g_tipMeta, L"%s\n%s\n%s: %s\n%s: %s\n%s: %s",
-                       g_path, g_vinfo.desc, Tr(L"Type"), tyS, Tr(L"Size"), szS,
-                       Tr(L"Modified"), dtS);
-        else
-            swprintf_s(g_tipMeta, L"%s\n%s: %s\n%s: %s\n%s: %s",
-                       g_path, Tr(L"Type"), tyS, Tr(L"Size"), szS,
-                       Tr(L"Modified"), dtS);
-        if (g_fmtInfo[0]) {
-            wcsncat_s(g_tipMeta, L"\n", _TRUNCATE);
-            wcsncat_s(g_tipMeta, g_fmtInfo, _TRUNCATE);
-        } else if (g_sheet) { /* spreadsheets: sheet count + used extent */
-            const int si = MinVal(g_sheetIdx, 15);
-            WCHAR shS[160];
-            swprintf_s(shS, L"%s: %d \u00B7 %d \u00D7 %d", Tr(L"Sheets"),
-                       (int)g_sheet->names.size(), g_sheet->Rows(si),
-                       g_sheet->Rows(si) ? g_sheet->Cols(si, 0) : 0);
-            wcsncat_s(g_tipMeta, L"\n", _TRUNCATE);
-            wcsncat_s(g_tipMeta, shS, _TRUNCATE);
-        }
-    } else g_tipMeta[0] = 0;
+    }
 
+    if (!g_tip || !IsWindow(g_tip)) return; /* buttons only, from here down */
     TOOLINFO ti = { sizeof(ti) };
     ti.hwnd = hwnd;
     ti.uFlags = TTF_SUBCLASS;
@@ -2082,9 +2118,8 @@ static void TipsUpdate(HWND hwnd)
         SendMessageW(g_tip, TTM_NEWTOOLRECT, 0, (LPARAM)&ti);
         SendMessageW(g_tip, TTM_UPDATETIPTEXT, 0, (LPARAM)&ti);
     };
-    /* Fullscreen: no chrome — only the content tooltip stays */
+    /* fullscreen: no chrome, and the content tooltip is gone (title bar) */
     RECT empty = { 0, 0, 0, 0 };
-    RECT cr = ContentRect(hwnd);
     if (g_fs) {
         set(TB_PREV,  empty, Tr(L"PrevTip"));
         set(TB_NEXT,  empty, Tr(L"NextTip"));
@@ -2094,7 +2129,6 @@ static void TipsUpdate(HWND hwnd)
         set(TB_MIN,   empty, Tr(L"MinimizeTip"));
         set(TB_MAX,   empty, Tr(L"MaximizeTip"));
         set(TB_CLOSE, empty, Tr(L"CloseTip"));
-        set(20, cr, g_settings.PreviewTooltip && g_kind != K_FOLDER ? g_tipMeta : L""); /* would cover the rows */
         set(21, empty, L"");
         set(22, empty, L"");
         return;
@@ -2113,7 +2147,6 @@ static void TipsUpdate(HWND hwnd)
     set(TB_MIN,   rt(TB_MIN),   Tr(L"MinimizeTip"));
     set(TB_MAX,   rt(TB_MAX),   IsZoomed(hwnd) ? Tr(L"RestoreTip") : Tr(L"MaximizeTip"));
     set(TB_CLOSE, rt(TB_CLOSE), Tr(L"CloseTip"));
-    set(20, cr, g_settings.PreviewTooltip && g_kind != K_FOLDER ? g_tipMeta : L""); /* would cover the rows */
     if (StripVisible() && g_nFiles > 1)
         set(21, g_rcStrip, g_path);
     else
@@ -2268,6 +2301,7 @@ static void DrawGlyph(HDC dc, const RECT& r, const WCHAR* glyph, HFONT f, COLORR
 static void DrawTitleBar(HDC dc, HWND hwnd)
 {
     LayoutTitle(hwnd);
+    TipsUpdate(hwnd); /* title info line, cached per generation */
     RECT rc; GetClientRect(hwnd, &rc);
     EnsurePaintGdi();
 
@@ -2275,42 +2309,77 @@ static void DrawTitleBar(HDC dc, HWND hwnd)
     RECT div = { 0, g_tbH - 1, rc.right, g_tbH };
     FillRect(dc, &div, g_brBorder);
 
-    /* icon + file name + "i / n" counter (Peek title) */
+    /* icon + file name + "i / n" counter (Peek title), upper line */
     int isz = MulDiv(16, g_dpi, 96);
     HICON titleIcon = g_kind == K_FOLDER ? g_ico16 :
         (g_fileIconSmall ? g_fileIconSmall : LoadIconW(nullptr, IDI_APPLICATION));
-    DrawIconEx(dc, MulDiv(14, g_dpi, 96), (g_tbH - isz) / 2, titleIcon, isz, isz, 0, nullptr, DI_NORMAL);
+    DrawIconEx(dc, MulDiv(14, g_dpi, 96), (g_tbH / 2 + 4 - isz) / 2, titleIcon, isz, isz, 0, nullptr, DI_NORMAL);
 
     if (g_path[0]) {
         HFONT of = (HFONT)SelectObject(dc, g_fontTitle);
         COLORREF ocol = SetTextColor(dc, ThemeFg());
         RECT tr = g_rcTitle;
-        DrawTextW(dc, PathFindFileNameW(g_path), -1, &tr,
+        tr.bottom = g_tbH / 2 + 4; /* name sits on the upper half; info below */
+        const WCHAR* nm = PathFindFileNameW(g_path);
+        /* Measure name once per generation/DPI — band repaints on every hover */
+        static WCHAR s_mName[MAX_PATH] = {};
+        static int s_mW = 0, s_mDpi = 0;
+        static LONG s_mGen = -1;
+        if (s_mGen != LoadGeneration() || s_mDpi != g_dpi || wcscmp(nm, s_mName) != 0) {
+            SIZE sz = {};
+            GetTextExtentPoint32W(dc, nm, (int)MinVal(wcslen(nm), (size_t)260), &sz);
+            s_mW = sz.cx;
+            wcsncpy_s(s_mName, nm, _TRUNCATE);
+            s_mDpi = g_dpi;
+            s_mGen = LoadGeneration();
+        }
+        DrawTextW(dc, nm, -1, &tr,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        /* Counter and format/size facts share the residual title band in dim colour */
+        int x = tr.left + s_mW + MulDiv(4, g_dpi, 96);
+        SetTextColor(dc, ThemeDim());
         if (g_nFiles > 1 && g_idx >= 0) {
-            WCHAR ctr[32];
-            swprintf_s(ctr, L"  \x2022  %d / %d", g_idx + 1, g_nFiles);
-            /* the name is stable per load: measure it once, the band repaints
-               on every button hover */
-            static WCHAR s_mName[MAX_PATH] = {};
-            static int s_mW = 0, s_mDpi = 0;
-            static LONG s_mGen = -1;
-            const WCHAR* nm = PathFindFileNameW(g_path);
-            if (s_mGen != LoadGeneration() || s_mDpi != g_dpi || wcscmp(nm, s_mName) != 0) {
-                SIZE sz = {};
-                GetTextExtentPoint32W(dc, nm, (int)MinVal(wcslen(nm), (size_t)260), &sz);
-                s_mW = sz.cx;
-                wcsncpy_s(s_mName, nm, _TRUNCATE);
-                s_mDpi = g_dpi;
-                s_mGen = LoadGeneration();
+            WCHAR ctr[40];
+            swprintf_s(ctr, L"\x2022  %d / %d", g_idx + 1, g_nFiles);
+            /* width cached like the name above: the band repaints on hover */
+            static WCHAR s_cTxt[40] = {};
+            static int s_cW = 0;
+            static int s_cDpi = 0;
+            static LONG s_cGen = -1;
+            if (s_cGen != LoadGeneration() || s_cDpi != g_dpi || wcscmp(ctr, s_cTxt) != 0) {
+                SIZE cz = {};
+                GetTextExtentPoint32W(dc, ctr, (int)wcslen(ctr), &cz);
+                s_cW = cz.cx;
+                wcscpy_s(s_cTxt, ctr);
+                s_cDpi = g_dpi;
+                s_cGen = LoadGeneration();
             }
-            RECT cr2 = { tr.left + s_mW + MulDiv(4, g_dpi, 96), 0, tr.right, g_tbH };
-            SetTextColor(dc, ThemeDim());
+            RECT cr2 = { x, 0, tr.right, tr.bottom };
             DrawTextW(dc, ctr, -1, &cr2,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            x += s_cW + MulDiv(8, g_dpi, 96);
+        }
+        if (g_titleExtra[0] && x < tr.right - MulDiv(24, g_dpi, 96)) {
+            WCHAR line[240];
+            swprintf_s(line, L"\x2022  %s", g_titleExtra);
+            RECT cr3 = { x, 0, tr.right, tr.bottom };
+            DrawTextW(dc, line, -1, &cr3,
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         SetTextColor(dc, ocol);
         SelectObject(dc, of);
+    }
+
+    /* line 2 — the old content tooltip (type · size · modified · path) */
+    if (!g_fs && g_tipMeta[0]) {
+        HFONT of2 = (HFONT)SelectObject(dc, g_fontUi);
+        COLORREF oc2 = SetTextColor(dc, ThemeDim());
+        RECT ir = { g_rcTitle.left, g_tbH / 2, g_rcTitle.right, g_tbH };
+        DrawTextW(dc, g_tipMeta, -1, &ir,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SetTextColor(dc, oc2);
+        SelectObject(dc, of2);
     }
 
     /* buttons */
@@ -2493,32 +2562,48 @@ static void DrawFallbackCard(HDC dc, const RECT& cr)
     };
 
     static WCHAR szS[96], dtS[128], crS[128], acS[128], atS[160], dir[LONG_PATH]; /* reused — paint is UI-thread only */
-    szS[0] = dtS[0] = crS[0] = acS[0] = atS[0] = 0;
-    if (g_meta.valid) {
-        WCHAR hs[32];
-        FormatSizeW(g_meta.size, hs, 32);
-        swprintf_s(szS, L"%s (%llu bytes)", hs, (unsigned long long)g_meta.size);
-        /* dates and attributes straight from the cached metadata: the card
-           paints before the worker's shell details land, and every generic
-           file then shows the full set, not only name and size */
-        FormatDateW(&g_meta.created, crS, _countof(crS));
-        FormatDateW(&g_meta.modified, dtS, _countof(dtS));
-        FormatDateW(&g_meta.accessed, acS, _countof(acS));
-        static const struct { DWORD bit; const WCHAR* key; } at[] = {
-            { FILE_ATTRIBUTE_READONLY,   L"AttrReadOnly" },
-            { FILE_ATTRIBUTE_HIDDEN,     L"AttrHidden" },
-            { FILE_ATTRIBUTE_SYSTEM,     L"AttrSystem" },
-            { FILE_ATTRIBUTE_COMPRESSED, L"AttrCompressed" },
-            { FILE_ATTRIBUTE_ENCRYPTED,  L"AttrEncrypted" },
-        };
-        for (const auto& a : at) {
-            if (!(g_meta.attributes & a.bit)) continue;
-            if (atS[0]) wcscat_s(atS, _countof(atS), L", ");
-            wcscat_s(atS, _countof(atS), Tr(a.key));
+    /* six locale/format calls ran on every repaint (resize steps, wheel ticks);
+       the values only change per load, so key the cache on generation + meta */
+    static LONG s_gen = -1;
+    static ULONGLONG s_key = 0;
+    const ULONGLONG key = g_meta.valid
+        ? (ULONGLONG)g_meta.size
+        ^ ((ULONGLONG)g_meta.attributes << 44)
+        ^ ((ULONGLONG)g_meta.created.dwLowDateTime << 8)
+        ^ ((ULONGLONG)g_meta.modified.dwLowDateTime << 20)
+        ^ ((ULONGLONG)g_meta.modified.dwHighDateTime << 32)
+        ^ ((ULONGLONG)g_meta.accessed.dwLowDateTime << 4)
+        : 0;
+    if (s_gen != LoadGeneration() || s_key != key) {
+        s_gen = LoadGeneration();
+        s_key = key;
+        szS[0] = dtS[0] = crS[0] = acS[0] = atS[0] = 0;
+        if (g_meta.valid) {
+            WCHAR hs[32];
+            FormatSizeW(g_meta.size, hs, 32);
+            swprintf_s(szS, L"%s (%llu bytes)", hs, (unsigned long long)g_meta.size);
+            /* dates and attributes straight from the cached metadata: the card
+               paints before the worker's shell details land, and every generic
+               file then shows the full set, not only name and size */
+            FormatDateW(&g_meta.created, crS, _countof(crS));
+            FormatDateW(&g_meta.modified, dtS, _countof(dtS));
+            FormatDateW(&g_meta.accessed, acS, _countof(acS));
+            static const struct { DWORD bit; const WCHAR* key; } at[] = {
+                { FILE_ATTRIBUTE_READONLY,   L"AttrReadOnly" },
+                { FILE_ATTRIBUTE_HIDDEN,     L"AttrHidden" },
+                { FILE_ATTRIBUTE_SYSTEM,     L"AttrSystem" },
+                { FILE_ATTRIBUTE_COMPRESSED, L"AttrCompressed" },
+                { FILE_ATTRIBUTE_ENCRYPTED,  L"AttrEncrypted" },
+            };
+            for (const auto& a : at) {
+                if (!(g_meta.attributes & a.bit)) continue;
+                if (atS[0]) wcscat_s(atS, _countof(atS), L", ");
+                wcscat_s(atS, _countof(atS), Tr(a.key));
+            }
         }
+        wcsncpy_s(dir, g_path, _TRUNCATE);
+        PathRemoveFileSpecW(dir);
     }
-    wcsncpy_s(dir, g_path, _TRUNCATE);
-    PathRemoveFileSpecW(dir);
 
     add(L"Name", PathFindFileNameW(g_path));
     add(L"Type", g_det.type);
@@ -2815,10 +2900,58 @@ static void DrawFindBar(HDC dc, const RECT& cr)
 
 /* ---------- Excel-look sheet painter (frozen headers, gridlines, tabs) ---------- */
 
+/* A cell that is nothing but a web address or an e-mail address: the prefix
+   to add before opening it, else nullptr. Only http, https, ftp and mailto
+   can result, whatever the file says. */
+static const WCHAR* CellLink(const WCHAR* s, int len)
+{
+    if (len < 5 || len > 2000) return nullptr;
+    int at = -1, dot = -1, colon = -1;
+    for (int i = 0; i < len; ++i) {
+        const WCHAR c = s[i];
+        if (c <= L' ' || c == L'"' || c == L'<' || c == L'>') return nullptr;
+        if (c == L'@') { if (at >= 0) at = len; else at = i; }
+        else if (c == L'.') dot = i;
+        else if (c == L':' && colon < 0) colon = i;
+    }
+    if (colon > 0) {
+        if ((len > 8 && !_wcsnicmp(s, L"https://", 8)) || (len > 7 && !_wcsnicmp(s, L"http://", 7)) ||
+            (len > 6 && !_wcsnicmp(s, L"ftp://", 6))) return L"";
+        return len > 7 && at > 7 && at < len && dot > at + 1 && dot < len - 1 &&
+               !_wcsnicmp(s, L"mailto:", 7) ? L"" : nullptr;
+    }
+    if (len > 6 && !_wcsnicmp(s, L"www.", 4) && dot > 4 && dot < len - 1) return L"https://";
+    return at > 0 && at < len && dot > at + 1 && dot < len - 1 ? L"mailto:" : nullptr;
+}
+
 /* grid mode: a parsed spreadsheet drives the painter instead of the text rows */
 static BOOL SheetMode()
 {
     return g_sheet && g_sheet->names.size() && IsSheetPath(g_path);
+}
+
+/* the link text under a client point, or nullptr */
+static const WCHAR* SheetLinkAt(HWND hwnd, POINT pt, const WCHAR** prefix)
+{
+    if (!SheetMode() || g_loading) return nullptr;
+    const RECT cr = ContentRect(hwnd);
+    const int si = MinVal(g_sheetIdx, 15);
+    const int tabs = g_sheet->names.size() > 1 ? g_shTabH : 0;
+    const int y = pt.y - cr.top, x = pt.x - cr.left;
+    if (y <= g_shHeadH || x <= g_shGutW || y >= cr.bottom - cr.top - tabs || g_shRowH <= 0) return nullptr;
+    const int r = (y - g_shHeadH + g_scrollY) / g_shRowH;
+    const int sx = x - g_shGutW + g_scrollX;
+    const int c = SheetColAt(sx);
+    if (r < (g_sheet->firstRowNames ? 1 : 0) || r >= g_sheet->Rows(si) || c < 0 || c >= g_colN[si]
+        || c >= g_sheet->Cols(si, r)) return nullptr;
+    const WCHAR* s = g_sheet->Cell(si, r, c);
+    const int len = g_sheet->Len(si, r, c);
+    *prefix = CellLink(s, len);
+    if (!*prefix) return nullptr;
+    /* only the text itself is the link: the rest of the cell still selects it.
+       WM_SETCURSOR fires per mouse move over the grid — use the cached
+       measuring DC instead of a fresh GetDC per move. */
+    return sx - g_colX[c] <= MeasureStr(s, g_fontCellLink) + MulDiv(8, g_dpi, 96) ? s : nullptr;
 }
 
 /* "A".."Z","AA".. */
@@ -3076,8 +3209,17 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
             RECT rc = { cx + pad, y, cx + cw - 2, y + g_shRowH };
             if (rc.right <= rc.left) continue;
             if (a != align) { align = a; SetTextAlign(mem, TA_TOP | align); }
+            const BOOL link = CellLink(s, len) != nullptr;
+            if (link) {
+                SelectObject(mem, g_fontCellLink);
+                SetTextColor(mem, ThemeDark() ? RGB(0x6C, 0xB6, 0xFF) : RGB(0x05, 0x63, 0xC1));
+            }
             ExtTextOutW(mem, align == TA_RIGHT ? rc.right : rc.left, ty, ETO_CLIPPED, &rc,
                         s, (UINT)MinVal(len, 1024), nullptr);
+            if (link) {
+                SelectObject(mem, g_fontCell);
+                SetTextColor(mem, ThemeFg());
+            }
         }
     }
     SetTextAlign(mem, oAlign);
@@ -3207,61 +3349,16 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
 static void PaintContent(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps)
 {
     if (g_loading && !g_cardNow) {
-        if (g_bmp && g_bmp->GetWidth() && g_bmp->GetHeight()) { /* interim picture */
-            const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
-            const double sc = MinVal((double)cw / g_bmp->GetWidth(), (double)ch / g_bmp->GetHeight());
-            const int w = MaxVal(1, (int)(g_bmp->GetWidth() * sc));
-            const int h = MaxVal(1, (int)(g_bmp->GetHeight() * sc));
-            DrawImageFast(mem, cr, cr.left + (cw - w) / 2, cr.top + (ch - h) / 2, w, h);
-            return;
-        }
-        /* own decoders answer in tens of ms: blank beats a flash of dots */
-        if (OoxKindForPath(g_path) != OOX_NONE || !_wcsicmp(PathFindExtensionW(g_path), L".pdf")) return;
-        RECT r = cr; /* DrawTextW takes a mutable LPRECT */
-        HFONT of = (HFONT)SelectObject(mem, g_fontUi);
-        DrawTextW(mem, L"\x2026", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        SelectObject(mem, of);
-    }
-    else if (g_kind == K_HANDLER && PreviewActive()) {
-        /* child host paints */
+        /* blank until the preview is ready: placeholders only flickered */
     }
     else if (g_kind == K_HANDLER) {
-        if (g_bmp && g_bmp->GetWidth() && g_bmp->GetHeight()) {
-            const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
-            const double sc = MinVal((double)cw / g_bmp->GetWidth(), (double)ch / g_bmp->GetHeight());
-            const int w = (int)(g_bmp->GetWidth() * sc), h = (int)(g_bmp->GetHeight() * sc);
-            DrawImageFast(mem, cr, cr.left + (cw - w) / 2, cr.top + (ch - h) / 2, w, h);
-            if (!PreviewActive()) {
-                /* quiet hint (JingPeek): the real preview is being built —
-                   the icon stays up and a dim dot line sits by the edge */
-                RECT hr = { cr.left, cr.bottom - MulDiv(30, g_dpi, 96),
-                            cr.right, cr.bottom - MulDiv(6, g_dpi, 96) };
-                HFONT of = (HFONT)SelectObject(mem, g_fontUi);
-                SetTextColor(mem, ThemeDim());
-                DrawTextW(mem, L"\x2026", -1, &hr, DT_CENTER | DT_BOTTOM | DT_SINGLELINE);
-                SelectObject(mem, of);
-            }
-        } else {
-            RECT r = cr; /* DrawTextW takes a mutable LPRECT */
-            HFONT of = (HFONT)SelectObject(mem, g_fontUi);
-            DrawTextW(mem, L"\x2026", -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(mem, of);
-        }
+        /* blank until the child host paints over it */
     }
     else if (g_kind == K_PDF && g_pdf) {
         PdfPaint(g_pdf, mem, cr, g_dpi, &g_scrollX, &g_scrollY, hwnd);
     }
-    else if (g_kind == K_PDF && g_bmp && g_bmp->GetWidth() && g_bmp->GetHeight()) {
-        /* the worker's Explorer-cache page thumbnail, before the render lands */
-        const int cw = cr.right - cr.left, ch = cr.bottom - cr.top;
-        const double sc = MinVal((double)cw / g_bmp->GetWidth(),
-                                 (double)ch / g_bmp->GetHeight());
-        const int w = MaxVal(1, (int)(g_bmp->GetWidth() * sc));
-        const int h = MaxVal(1, (int)(g_bmp->GetHeight() * sc));
-        DrawImageFast(mem, cr, cr.left + (cw - w) / 2, cr.top + (ch - h) / 2, w, h);
-    }
     else if (g_kind == K_FOLDER) {
-        DrawList(mem, cr);
+        DrawList(mem, cr, ps.rcPaint);
     }
     else if (g_kind == K_DOC) { /* the desk behind the RichEdit page */
         SetDCBrushColor(mem, ThemeDark() ? RGB(40, 40, 40) : RGB(230, 230, 230));
@@ -3330,6 +3427,7 @@ static void PaintContent(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& 
             for (int r = row0; r < g_rowsTotal && r < row0 + rowsVis; ++r) {
                 const int ry = y0 + r * g_lineH;
                 if (ry >= ps.rcPaint.bottom) break;
+                if (ry + g_lineH < ps.rcPaint.top) continue; /* dirty region only */
                 while (li + 1 < g_lnN && g_lnRow[li + 1] <= r) ++li;
                 const int off = g_cpl ? (r - g_lnRow[li]) * g_cpl : 0;
                 int end = (li + 1 < g_lnN) ? g_lnOff[li + 1] - 1 : (int)g_txtN;
@@ -3495,7 +3593,6 @@ static void DeleteCurrent(HWND hwnd)
     WCHAR msg[512];
     swprintf_s(msg, Tr(L"DelMsg"), PathFindFileNameW(g_path));
     if (g_settings.ConfirmDelete) {
-        HRESULT hr = E_FAIL;
         INT btn = 0;
         BOOL chk = FALSE;
         TASKDIALOGCONFIG c = {};
@@ -3505,17 +3602,12 @@ static void DeleteCurrent(HWND hwnd)
         c.pszContent = msg;
         c.dwCommonButtons = TDCBF_YES_BUTTON | TDCBF_NO_BUTTON;
         c.pszVerificationText = Tr(L"DontWarn");
-        c.dwFlags = TDF_POSITION_RELATIVE_TO_WINDOW;
+        c.pszMainIcon = TD_WARNING_ICON;
+        c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW; /* ESC = No */
         c.nDefaultButton = IDNO;
         g_uiHold = TRUE;
-        hr = TaskDialogIndirect(&c, &btn, nullptr, &chk);
+        TaskDialogIndirect(&c, &btn, nullptr, &chk); /* on failure btn stays 0: nothing is deleted */
         g_uiHold = FALSE;
-        if (FAILED(hr)) {
-            int r = MessageBoxW(hwnd, msg, Tr(L"DelTitle"),
-                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
-            btn = (r == IDYES) ? IDYES : IDNO;
-            chk = FALSE;
-        }
         if (btn != IDYES) return;
         if (chk) { g_settings.ConfirmDelete = 0; SaveSettings(); }
     }
@@ -3746,15 +3838,6 @@ static void ApplyLoadResult(LoadResult* r)
         FreeLoadResult(r); /* same teardown, including the worker's preDib */
         return;
     }
-    if (r->interim) {
-        if (g_loading) {
-            delete g_bmp; g_bmp = r->bmp; r->bmp = nullptr;
-            ImageCacheDrop();
-            if (g_hwndViewer) InvalidateRect(g_hwndViewer, nullptr, FALSE);
-        }
-        FreeLoadResult(r);
-        return;
-    }
     g_loading = FALSE;
     g_kind = r->kind;
     if (r->fontAdded) {
@@ -3763,12 +3846,8 @@ static void ApplyLoadResult(LoadResult* r)
         wcsncpy_s(g_privateFontFamily, r->fontFamily, _TRUNCATE);
         r->fontAdded = FALSE; /* ownership transferred to the viewer */
     }
-    /* Release the placeholder of an earlier phase (it used to leak on every
-       PDF). The handler host keeps showing it until its window is ready. */
-    if (r->bmp || r->kind != K_HANDLER) {
-        if (g_bmp != r->bmp) delete g_bmp;
-        g_bmp = r->bmp;
-    }
+    if (g_bmp != r->bmp) delete g_bmp;
+    g_bmp = r->bmp;
     if (g_preDib) { DeleteObject(g_preDib); g_preDib = nullptr; }
     g_preDib = r->preDib; r->preDib = nullptr;
     g_preW = r->preW; g_preH = r->preH; g_preSrc = g_bmp;
@@ -3786,6 +3865,8 @@ static void ApplyLoadResult(LoadResult* r)
     g_det = r->det;
     g_meta = r->meta;
     g_pe = r->pe;
+    BuildTitleExtra();
+    if (g_hwndViewer) InvalidateTitleBand(g_hwndViewer);
     /* adopt precomputed text layout from the worker */
     if (r->lnOff && r->lnN > 0) {
         TextFreeLayoutPool();
@@ -3934,6 +4015,11 @@ static void LoadFolderCard(const WCHAR* path)
         swprintf_s(tt, Tr(L"ListTrunc"), cap);
         wcsncat_s(g_fldHdr, tt, _TRUNCATE);
     }
+    if (bytes)
+        swprintf_s(g_fmtInfo, L"%s", szS);
+    else
+        g_fmtInfo[0] = 0;
+    BuildTitleExtra();
     ListPrepare();
     ContentLoaded(g_hwndViewer);
 }
@@ -3979,7 +4065,10 @@ static void LoadZipCard(const WCHAR* path)
     g_list = (ListEntry*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY,
                                    MinVal(v.size(), (size_t)cap) * sizeof(ListEntry));
     if (!g_list) { ContentLoaded(g_hwndViewer); return; }
-    ULONGLONG bytes = 0;
+    ULONGLONG bytes = 0;          /* listed children (header) */
+    ULONGLONG archBytes = 0;      /* whole archive uncompressed (title bar) */
+    for (size_t i = 0; i < v.size(); ++i)
+        if (!v[i].isDir) archBytes += v[i].size;
     g_fldFiles = 0; g_fldDirs = 0;
     /* only the direct children of g_zipDir; folders may have no entry of their own */
     const size_t pl = wcslen(g_zipDir);
@@ -4009,6 +4098,21 @@ static void LoadZipCard(const WCHAR* path)
         swprintf_s(tt, Tr(L"ListTrunc"), cap);
         wcsncat_s(g_fldHdr, tt, _TRUNCATE);
     }
+    /* Archive: compressed (on-disk) + uncompressed total of listed members */
+    {
+        WCHAR comp[48] = {}, uncomp[48] = {};
+        if (g_meta.valid && g_meta.size) FormatSizeW(g_meta.size, comp, _countof(comp));
+        if (archBytes) FormatSizeW(archBytes, uncomp, _countof(uncomp));
+        if (comp[0] && uncomp[0])
+            swprintf_s(g_fmtInfo, L"%s \u2192 %s", comp, uncomp);
+        else if (uncomp[0])
+            swprintf_s(g_fmtInfo, L"%s", uncomp);
+        else if (comp[0])
+            wcsncpy_s(g_fmtInfo, comp, _TRUNCATE);
+        else
+            g_fmtInfo[0] = 0;
+    }
+    BuildTitleExtra();
     ListPrepare();
     ContentLoaded(g_hwndViewer);
 }
@@ -4088,7 +4192,7 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
     static ULONGLONG lastLoad = 0;
     const ULONGLONG now = GetTickCount64();
     if (g_wantHandler && hv)
-        SetTimer(hv, IDT_HANDLER, now - lastLoad < 250 ? 350 : 40, nullptr);
+        SetTimer(hv, IDT_HANDLER, now - lastLoad < 300 ? 450 : 35, nullptr);
     lastLoad = now;
 
     /* Peekie cache hit: the prefetched neighbor is already decoded */
@@ -4134,14 +4238,8 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
     }
     wcsncpy_s(r->path, path, _TRUNCATE);
 
-    /* Placeholder until the worker finishes — window already visible (Peekie).
-       Handler formats too: the details card (name/size/location) answers at
-       once and the worker's icon replaces it — never bare loading dots. */
+    /* the content area stays blank until the worker finishes */
     g_kind = K_FALLBACK;
-    if (kind != K_TEXT && kind != K_IMAGE && kind != K_PDF) {
-        g_meta = currentMeta;
-        g_cardNow = TRUE;
-    }
 
     /* Queue the decode first (restores the 1.17 order): a slow folder
        enumeration (network share, 20k-entry dir) no longer delays the worker
@@ -4353,6 +4451,14 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_SETCURSOR:
         if (LOWORD(lp) == HTCLIENT && g_kind == K_FOLDER && ListSetCursor(hwnd)) return TRUE;
+        if (LOWORD(lp) == HTCLIENT && SheetMode()) {
+            POINT pt;
+            const WCHAR* prefix = nullptr;
+            if (GetCursorPos(&pt) && ScreenToClient(hwnd, &pt) && SheetLinkAt(hwnd, pt, &prefix)) {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+        }
         break;
 
     case WM_MOUSEHWHEEL:
@@ -4367,8 +4473,12 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         LayoutTitle(hwnd);
         LayoutStrip(hwnd);
-        /* text height depends on content width — re-measure after a resize */
-        if (g_kind == K_TEXT) {
+        /* text height depends on content width — re-measure after a resize.
+           Sheets wrap nothing: their column layout never depends on width, so
+           a resize must not force the all-cells rescan. And the rich branch
+           now records g_layoutW too: until it did, every height-only resize
+           step re-wrapped the whole document on the UI thread. */
+        if (g_kind == K_TEXT && !SheetMode()) {
             RECT cr2 = ContentRect(hwnd);
             if ((cr2.right - cr2.left) != g_layoutW) TextInvalidateLayout();
         }
@@ -4413,8 +4523,10 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         else if (wp == IDT_HANDLER) {
             KillTimer(hwnd, IDT_HANDLER);
             UpdateWindow(hwnd); /* thumbnail on screen before the slow part */
-            StartHandlerIfNeeded(hwnd);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            /* only the real start invalidates: deferred ticks painted a full
+               window 150 times for a screen that never changed */
+            if (StartHandlerIfNeeded(hwnd))
+                InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
 
@@ -4606,16 +4718,41 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         POINT pt = { GET_X_LPARAM(lp), GET_Y_LPARAM(lp) };
         ScreenToClient(hwnd, &pt);
         int d = GET_WHEEL_DELTA_WPARAM(wp);
+        /* Coalesce queued wheel messages so a fast spin is one ScrollPaintBy
+           instead of N full scrolls (PDF/text stay responsive). */
+        {
+            MSG m;
+            while (PeekMessageW(&m, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_NOREMOVE)) {
+                /* LOWORD carries key flags; HIWORD is the delta we accumulate */
+                if (LOWORD(m.wParam) != LOWORD(wp)) break;
+                PeekMessageW(&m, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE);
+                d += GET_WHEEL_DELTA_WPARAM(m.wParam);
+            }
+        }
         if (InStrip(pt)) {
             g_stripScroll += (d > 0 ? -2 : 2);
             int m = g_nFiles - 1 - g_idx;
             g_stripScroll = MaxVal(-g_idx, MinVal(m, g_stripScroll));
-            InvalidateRect(hwnd, nullptr, FALSE);
+            /* the strip is a bottom band: repainting the whole client also
+               re-blended the image or re-tokenized the visible text per tick */
+            InvalidateRect(hwnd, &g_rcBar, FALSE);
             return 0;
         }
         if (g_kind == K_DOC && g_hDoc) {
-            if (GetKeyState(VK_CONTROL) < 0) ZoomCenter(hwnd, d > 0 ? 1.1 : 1.0 / 1.1);
-            else SendMessageW(g_hDoc, EM_LINESCROLL, 0, d > 0 ? -3 : 3);
+            if (GetKeyState(VK_CONTROL) < 0) {
+                ZoomCenter(hwnd, d > 0 ? 1.1 : 1.0 / 1.1);
+                return 0;
+            }
+            /* RichEdit repaints every embedded picture on each scroll: fold
+               the queued wheel ticks into ONE EM_LINESCROLL per frame — a
+               fast spin on an image-heavy PPTX used to pay N full repaints */
+            int lines = d > 0 ? -3 : 3;
+            MSG wm;
+            while (PeekMessageW(&wm, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE)) {
+                const int dd = GET_WHEEL_DELTA_WPARAM(wm.wParam);
+                lines += dd > 0 ? -3 : 3;
+            }
+            SendMessageW(g_hDoc, EM_LINESCROLL, 0, lines);
             return 0;
         }
         if (GetKeyState(VK_CONTROL) < 0 && g_kind == K_PDF) {
@@ -4739,6 +4876,12 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 const int r = (y - g_shHeadH + g_scrollY) / g_shRowH;
                 const int c = SheetColAt(x - g_shGutW + g_scrollX);
                 const BOOL names2 = g_sheet->firstRowNames;
+                const WCHAR* prefix = nullptr;
+                if (const WCHAR* link = SheetLinkAt(hwnd, pt, &prefix)) {
+                    WCHAR url[2048];
+                    _snwprintf_s(url, _TRUNCATE, L"%ls%ls", prefix, link);
+                    ShellExecuteW(hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
+                }
                 if (r >= (names2 ? 1 : 0) && r < g_sheet->Rows(MinVal(g_sheetIdx, 15))
                     && c < g_colN[MinVal(g_sheetIdx, 15)]) {
                     g_selR = r;
@@ -4897,9 +5040,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_CLOSE:
-        ShowWindow(hwnd, SW_HIDE);
-        FreeContent(); FreeFiles(); FreeDib();
-        HookNotifyClosed();
+        ViewerHide(); /* also cancels pending loads and arms the idle trim */
         return 0;
 
     case WM_DESTROY:
@@ -5037,7 +5178,7 @@ void ViewerHide()
     g_hotBtn = -1; g_pressBtn = -1; g_hotChip = -1; g_hotZoom = -1;
     g_panning = FALSE;
     if (g_hwndViewer) ShowWindow(g_hwndViewer, SW_HIDE);
-    HookNotifyClosed(); /* before unloading a handler, which can take a while */
+    HookSetOpen(FALSE); /* before unloading a handler, which can take a while */
     FreeContent();
     FreeFiles();
     g_customList = FALSE;
@@ -5048,11 +5189,7 @@ void ViewerHide()
        taking the tray + hook with it so a new Space did nothing. */
     /* Drop the prefetch cache too — up to ~6 MB back immediately (idle trim
        destroys the rest of the window 10 min later). */
-    if (g_pfBmp) { delete g_pfBmp; g_pfBmp = nullptr; }
-    if (g_pfTxt) { HeapFree(GetProcessHeap(), 0, g_pfTxt); g_pfTxt = nullptr; }
-    PdfClose(g_pfPdf); g_pfPdf = nullptr;
-    g_pfTxtN = 0; g_pfKind = K_NONE;
-    g_pfPath[0] = 0;
+    PrefetchDrop();
     g_fullPath[0] = 0;
     g_fileIconSmall = nullptr;
     /* After 10 min idle (reopening stays warm until then), destroy the HWND and trim the working set (Peekie). */
@@ -5068,12 +5205,10 @@ void ViewerDestroy()
     FreeDib();
     FreePaintGdi();
     ShellThumbCacheClear();
+    DocCacheClear();
+    ZipTempPurge();
     g_pinned = FALSE;
-    if (g_pfBmp) { delete g_pfBmp; g_pfBmp = nullptr; }
-    if (g_pfTxt) { HeapFree(GetProcessHeap(), 0, g_pfTxt); g_pfTxt = nullptr; }
-    PdfClose(g_pfPdf); g_pfPdf = nullptr;
-    g_pfTxtN = 0; g_pfKind = K_NONE;
-    g_pfPath[0] = 0;
+    PrefetchDrop();
     if (g_hwndViewer) {
         DestroyWindow(g_hwndViewer);
         g_hwndViewer = nullptr;

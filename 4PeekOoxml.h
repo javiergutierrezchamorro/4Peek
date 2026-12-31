@@ -24,9 +24,8 @@ typedef bool (*OoxRead)(void* ctx, unsigned long long off, void* dst, size_t n);
 typedef std::vector<std::vector<std::wstring>> OoxGrid;
 
 /* shared sheet helpers (Excel-style grid used by XLSX, XLS, ODS and CSV) */
-void OoxGridEmit(std::wstring& o, const OoxGrid& g, size_t maxChars,
-                 bool gutter, bool rules);
-void OoxGridTrim(OoxGrid& g);
+/* number format code shows a date/time (XLS and XLSX) */
+bool IsDateFormat(const std::string& f);
 
 enum OoxKind {
     OOX_NONE = 0,
@@ -77,6 +76,10 @@ bool OoxZipEntries(OoxRead read, void* ctx, unsigned long long size,
                    std::vector<OoxZipEntry>& out);
 bool OoxZipMember(OoxRead read, void* ctx, unsigned long long size,
                   const std::wstring& name, std::string& data);
+/* one central-directory pass for both: entries + one member's bytes */
+bool OoxZipEntriesMember(OoxRead read, void* ctx, unsigned long long size,
+                         std::vector<OoxZipEntry>& out,
+                         const std::wstring& member, std::string& data);
 /* Word 97 (formatting, tables, pictures) or PowerPoint 97 (all slides) -> RTF */
 bool CfbToRtf(OoxRead read, void* ctx, unsigned long long size, bool presentation,
               std::string& rtf, int* pageTw, int* marTw, int* slides, int* pics = nullptr);

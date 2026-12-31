@@ -86,13 +86,20 @@ static void ListInvalidateRow(HWND hwnd, int i)
 static void ListMoveSel(HWND hwnd, int d)
 {
     if (!g_listN) return;
+    const int old = g_listSel;
     if (g_listSel < 0) g_listSel = d > 0 ? 0 : g_listN - 1;
     else g_listSel = MaxVal(0, MinVal(g_listN - 1, g_listSel + d));
     const int rows = ListRows(ListLayout(ContentRect(hwnd)));
+    const int oldScroll = g_fldScroll;
     if (g_listSel < g_fldScroll) g_fldScroll = g_listSel;
     if (g_listSel >= g_fldScroll + rows) g_fldScroll = g_listSel - rows + 1;
     ListClamp(hwnd);
-    InvalidateContent(hwnd);
+    if (g_fldScroll != oldScroll)
+        InvalidateContent(hwnd); /* scrolled: rows moved under the frozen bands */
+    else { /* keyboard walk: two row bands instead of the whole content */
+        ListInvalidateRow(hwnd, old);
+        ListInvalidateRow(hwnd, g_listSel);
+    }
 }
 
 static int __cdecl ListCmp(const void* a, const void* b)
@@ -216,6 +223,38 @@ static void ListPrepare()
     ListBuildCrumbs();
 }
 
+/* ZIP members are extracted to %TEMP%\4Peek\<pid>_<n>. Remove the ones older
+   than a day: a newer one may still be open in another program. */
+static void ZipTempPurge()
+{
+    WCHAR tmp[MAX_PATH], root[MAX_PATH], pat[MAX_PATH], dir[MAX_PATH], file[MAX_PATH];
+    if (!GetTempPathW(_countof(tmp), tmp) || !PathCombineW(root, tmp, L"4Peek") ||
+        !PathCombineW(pat, root, L"*")) return;
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    const ULONGLONG limit = (((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime) - 864000000000ull;
+    WIN32_FIND_DATAW d, f;
+    const HANDLE hd = FindFirstFileW(pat, &d);
+    if (hd == INVALID_HANDLE_VALUE) return;
+    do {
+        const ULONGLONG t = ((ULONGLONG)d.ftLastWriteTime.dwHighDateTime << 32) | d.ftLastWriteTime.dwLowDateTime;
+        /* plain directories only: never follow a junction out of the folder */
+        if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+            || d.cFileName[0] == L'.' || t > limit || !PathCombineW(dir, root, d.cFileName)
+            || !PathCombineW(pat, dir, L"*")) continue;
+        const HANDLE hf = FindFirstFileW(pat, &f);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && PathCombineW(file, dir, f.cFileName))
+                    DeleteFileW(file);
+            } while (FindNextFileW(hf, &f));
+            FindClose(hf);
+        }
+        RemoveDirectoryW(dir);
+    } while (FindNextFileW(hd, &d));
+    FindClose(hd);
+}
+
 /* Open a list row inside 4Peek. ZIP members are extracted to a private,
    uniquely named temporary directory so the normal preview pipeline can read
    the original extension without launching the associated application. */
@@ -274,20 +313,14 @@ static void OpenListItem(HWND hwnd, int i)
     while (stemLen && (name[stemLen - 1] == L'.' || name[stemLen - 1] == L' ')) --stemLen;
     WCHAR stem[16] = {};
     if (stemLen < _countof(stem)) memcpy(stem, name, stemLen * sizeof(WCHAR));
-    const BOOL numberedDevice = stemLen == 4 &&
-        (!_wcsicmp(stem, L"COM1") || !_wcsicmp(stem, L"COM2") || !_wcsicmp(stem, L"COM3") ||
-         !_wcsicmp(stem, L"COM4") || !_wcsicmp(stem, L"COM5") || !_wcsicmp(stem, L"COM6") ||
-         !_wcsicmp(stem, L"COM7") || !_wcsicmp(stem, L"COM8") || !_wcsicmp(stem, L"COM9") ||
-         !_wcsicmp(stem, L"LPT1") || !_wcsicmp(stem, L"LPT2") || !_wcsicmp(stem, L"LPT3") ||
-         !_wcsicmp(stem, L"LPT4") || !_wcsicmp(stem, L"LPT5") || !_wcsicmp(stem, L"LPT6") ||
-         !_wcsicmp(stem, L"LPT7") || !_wcsicmp(stem, L"LPT8") || !_wcsicmp(stem, L"LPT9"));
+    const BOOL numberedDevice = stemLen == 4 && stem[3] >= L'1' && stem[3] <= L'9' &&
+        (!_wcsnicmp(stem, L"COM", 3) || !_wcsnicmp(stem, L"LPT", 3));
     const BOOL reservedDevice = numberedDevice || !_wcsicmp(stem, L"CON") ||
         !_wcsicmp(stem, L"PRN") || !_wcsicmp(stem, L"AUX") || !_wcsicmp(stem, L"NUL");
     if (reservedDevice) {
         if (nameLen < _countof(name) - 1) {
             memmove(name + 1, name, (nameLen + 1) * sizeof(WCHAR));
             name[0] = L'_';
-            ++nameLen;
         } else {
             wcscpy_s(name, L"archive-item");
         }
@@ -342,7 +375,7 @@ static void Text(HDC dc, const WCHAR* s, int l, int t, int r, int b, COLORREF c,
     DrawTextW(dc, s, -1, &rc, fmt | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 }
 
-static void DrawList(HDC dc, const RECT& cr)
+static void DrawList(HDC dc, const RECT& cr, const RECT& dirty)
 {
     EnsurePaintGdi();
     ListClamp(g_hwndViewer);
@@ -365,12 +398,32 @@ static void DrawList(HDC dc, const RECT& cr)
     /* address bar: leading segments collapse into "…" when it does not fit */
     Fill(dc, cr.left, cr.top, cr.right, g.crumbB, bar);
     Fill(dc, cr.left, g.crumbB - 1, cr.right, g.crumbB, line);
+    /* crumb widths cached: hot-tracking a row repainted them per paint.
+       Labels rewrite in place on navigate, so the cached text is kept too. */
+    static int s_wd[40], s_n = -1, s_dpi = 0;
+    static WCHAR s_lbl[40][MAX_PATH];
+    if (s_n != g_crumbN || s_dpi != g_dpi) {
+        s_n = g_crumbN;
+        s_dpi = g_dpi;
+        for (int i = 0; i < g_crumbN; ++i) {
+            SIZE s;
+            GetTextExtentPoint32W(dc, g_crumb[i].label, (int)wcslen(g_crumb[i].label), &s);
+            s_wd[i] = MinVal((int)s.cx, Px(220)) + Px(12);
+            wcsncpy_s(s_lbl[i], MAX_PATH, g_crumb[i].label, _TRUNCATE);
+        }
+    } else {
+        for (int i = 0; i < g_crumbN; ++i)
+            if (wcscmp(s_lbl[i], g_crumb[i].label) != 0) {
+                SIZE s;
+                GetTextExtentPoint32W(dc, g_crumb[i].label, (int)wcslen(g_crumb[i].label), &s);
+                s_wd[i] = MinVal((int)s.cx, Px(220)) + Px(12);
+                wcsncpy_s(s_lbl[i], MAX_PATH, g_crumb[i].label, _TRUNCATE);
+            }
+    }
     int wd[40], total = 0, first = g_crumbN > 1 ? 1 : 0;
-    for (int i = first; i < g_crumbN; ++i) {
-        SIZE s;
-        GetTextExtentPoint32W(dc, g_crumb[i].label, (int)wcslen(g_crumb[i].label), &s);
-        wd[i] = MinVal((int)s.cx, Px(220)) + Px(12);
-        total += wd[i] + Px(18);
+    for (int i = 0; i < g_crumbN; ++i) {
+        wd[i] = s_wd[i];
+        if (i >= first) total += wd[i] + Px(18);
     }
     int x = cr.left + Px(12);
     const int cy = (cr.top + g.crumbB) / 2;
@@ -400,11 +453,13 @@ static void DrawList(HDC dc, const RECT& cr)
                  g.x[i + 1], g.crumbB + Px(10), dim, DT_CENTER);
     }
 
-    /* rows */
+    /* rows: bounded to the dirty band like PaintSheet — a hot-track change
+       used to issue image + 4 text draws per visible row for the clipper */
     IntersectClipRect(dc, cr.left, g.hdrB, cr.right, g.statusT);
     for (int i = g_fldScroll; g_list && i < g_listN; ++i) {
         const int y = g.hdrB + (i - g_fldScroll) * g.rowH, b = y + g.rowH;
         if (y >= g.statusT) break;
+        if (b < dirty.top || y > dirty.bottom) continue; /* outside the repaint */
         const ListEntry& e = g_list[i];
         if (i == g_listSel || i == g_listHot)
             Fill(dc, g.x[0], y + 1, g.x[LST_N], b, i == g_listSel ? sel : hot);
@@ -494,7 +549,12 @@ static void ListMouseDown(HWND hwnd, const POINT& pt)
         return;
     }
     const int r = ListRowAt(pt, cr);
-    if (r >= 0) { g_listSel = r; InvalidateContent(hwnd); }
+    if (r >= 0 && r != g_listSel) { /* two row bands, not the whole content */
+        const int old = g_listSel;
+        g_listSel = r;
+        ListInvalidateRow(hwnd, old);
+        ListInvalidateRow(hwnd, r);
+    }
 }
 
 static void ListMouseMove(HWND hwnd, const POINT& pt)

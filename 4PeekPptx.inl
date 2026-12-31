@@ -197,11 +197,34 @@ static std::string RelPartPath(const std::string& tgt, const std::string& slideD
     return np;
 }
 
-/* placeholder defaults inherited from the slide's layout and master: decks
-   leave sizes, colours and alignment to the layout far more often than not,
-   and the old fixed title/body defaults missed them */
+/* Text defaults inherited from the slide's layout and master: decks leave
+   sizes, colours, alignment and bullets to them far more often than not. */
+struct PptLvl {
+    long sz = 0;                    /* 1/100 pt */
+    signed char b = -1, i = -1;     /* -1 = not said */
+    signed char bu = -1;            /* -1 = not said, 0 none, 1 character, 2 number */
+    char algn = 0;
+    wchar_t ch = 0;                 /* bullet character */
+    int color = 0;                  /* BGR, 0 = not said */
+    void Fill(const PptLvl& o)      /* the nearer definition wins */
+    {
+        if (!sz) sz = o.sz;
+        if (b < 0) b = o.b;
+        if (i < 0) i = o.i;
+        if (bu < 0) { bu = o.bu; ch = o.ch; }
+        if (!algn) algn = o.algn;
+        if (!color) color = o.color;
+    }
+};
+
 struct PhInh {
-    long sz = 0; bool b = false, i = false; int color = 0; char algn = 0;
+    PptLvl lv[9];
+    long x = -1, y = -1;            /* position in EMU, for the reading order */
+    void Fill(const PhInh& o)
+    {
+        for (int k = 0; k < 9; ++k) lv[k].Fill(o.lv[k]);
+        if (y < 0) { x = o.x; y = o.y; }
+    }
 };
 
 /* inherited size in hundredths of a point -> RTF half-points */
@@ -210,36 +233,71 @@ static long MaxInhFs(long inhSz)
     return std::max(16L, std::min(inhSz / 50, 96L));
 }
 
-static void PptxCapturePh(const std::string& xml, std::map<std::string, PhInh>& out)
+static char PptAlign(const std::string& a)
+{
+    return a == "ctr" ? 'c' : a == "r" ? 'r' : a == "just" ? 'j' : a == "l" ? 'l' : 0;
+}
+
+/* placeholders of a layout or master, plus the master's title and body styles
+   ("*title", "*body"). Call with the layout first: it takes precedence. */
+static void PptxCapturePh(const std::string& xml, const PptTheme& th, std::map<std::string, PhInh>& out)
 {
     Xml x(xml); Tok t;
     std::string key;
     PhInh cur;
-    bool have = false; /* inside a placeholder shape's txBody */
+    bool inRun = false;
+    int lvl = 0;
+    auto store = [&]() {
+        if (!key.empty()) out[key].Fill(cur);
+        key.clear(); cur = PhInh(); lvl = 0;
+    };
     while (x.Next(t)) {
         if (!t.tag) continue;
         const std::string& n = t.name;
-        if (n == "sp") {
-            if (have && !key.empty()) out[key] = cur;
-            key.clear(); have = false; cur = PhInh();
-        } else if (n == "ph" && !t.close) {
+        if (t.close) {
+            if (n == "rPr" || n == "defRPr") inRun = false;
+            else if (n == "sp" || n == "titleStyle" || n == "bodyStyle") store();
+            continue;
+        }
+        PptLvl& L = cur.lv[lvl];
+        if (n == "sp") store();
+        else if (n == "titleStyle") { store(); key = "*title"; }
+        else if (n == "bodyStyle") { store(); key = "*body"; }
+        else if (n == "ph") {
             key = Attr(t, "type");
             if (key.empty()) key = "idx" + Attr(t, "idx");
-            have = true; cur = PhInh();
-        } else if (have && n == "rPr" && !t.close) {
-            if (!cur.sz) cur.sz = atol(Attr(t, "sz").c_str());
-            if (!cur.b) cur.b = Attr(t, "b") == "1";
-            if (!cur.i) cur.i = Attr(t, "i") == "1";
-        } else if (have && n == "pPr" && !t.close && !cur.algn) {
-            const std::string a = Attr(t, "algn");
-            cur.algn = a == "ctr" ? 'c' : a == "r" ? 'r' : a == "just" ? 'j' : 0;
-        } else if (have && n == "srgbClr" && !t.close && !cur.color) {
-            const unsigned v = (unsigned)strtoul(Attr(t, "val").c_str(), nullptr, 16);
-            if ((v & 0xFFFFFF) != 0xFFFFFF)
-                cur.color = (int)((v >> 16 & 255) | (v & 0xFF00) | (v & 255) << 16);
+        } else if (n == "off" && cur.y < 0) {
+            cur.x = atol(Attr(t, "x").c_str());
+            cur.y = atol(Attr(t, "y").c_str());
+        } else if (n.size() == 7 && !n.compare(0, 3, "lvl") && !n.compare(4, 3, "pPr")) {
+            lvl = std::max(0, std::min(8, n[3] - '1'));
+            if (!cur.lv[lvl].algn) cur.lv[lvl].algn = PptAlign(Attr(t, "algn"));
+        } else if (n == "pPr") {
+            lvl = std::max(0, std::min(8, atoi(Attr(t, "lvl").c_str())));
+            if (!cur.lv[lvl].algn) cur.lv[lvl].algn = PptAlign(Attr(t, "algn"));
+        } else if (n == "rPr" || n == "defRPr") {
+            inRun = !t.empty;
+            const std::string bold = Attr(t, "b"), ital = Attr(t, "i");
+            if (!L.sz) L.sz = atol(Attr(t, "sz").c_str());
+            if (L.b < 0 && !bold.empty()) L.b = bold == "1";
+            if (L.i < 0 && !ital.empty()) L.i = ital == "1";
+        } else if (n == "buNone" && L.bu < 0) L.bu = 0;
+        else if (n == "buAutoNum" && L.bu < 0) L.bu = 2;
+        else if (n == "buChar" && L.bu < 0) {
+            std::wstring w;
+            const std::string v = Attr(t, "char");
+            Decode(w, v.data(), v.size());
+            L.bu = 1;
+            L.ch = w.empty() ? 0 : w[0];
+        } else if (inRun && !L.color && (n == "srgbClr" || n == "schemeClr")) {
+            unsigned v = 0;
+            if (n == "srgbClr") v = (unsigned)strtoul(Attr(t, "val").c_str(), nullptr, 16);
+            else if (!ThemeColor(th, Attr(t, "val"), v)) continue;
+            if ((v & 0xFFFFFF) != 0xFFFFFF) /* the page is white */
+                L.color = (int)((v >> 16 & 255) | (v & 0xFF00) | (v & 255) << 16);
         }
     }
-    if (have && !key.empty()) out[key] = cur;
+    store();
 }
 
 static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* count, int* pics = nullptr)
@@ -247,12 +305,16 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
     const std::string pres = z.Part("ppt/presentation.xml", 2u << 20);
     const std::string prel = z.Part("ppt/_rels/presentation.xml.rels", 2u << 20);
     if (pres.empty()) return false;
+    /* presentation rels parsed once: one RelsTarget per sldId re-tokenized
+       the same XML up to 500 times */
+    const std::unordered_map<std::string, std::string> prelMap = RelsMap(prel);
     std::vector<std::string> parts;
     {
         Xml w(pres); Tok t;
         while (parts.size() < 500 && w.Next(t)) {
             if (!t.tag || t.close || t.name != "sldId") continue;
-            std::string p = RelsTarget(prel, Attr(t, "r:id"));
+            const auto hit = prelMap.find(Attr(t, "r:id"));
+            std::string p = hit != prelMap.end() ? hit->second : std::string();
             if (p.empty()) continue;
             if (p[0] == '/') p.erase(0, 1); else p = "ppt/" + p;
             parts.push_back(p);
@@ -261,6 +323,10 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
     if (parts.empty()) return false;
 
     OfficeRtf r;
+    /* per-call layout/master cache: decks reuse one layout for every slide,
+       so each slide paid a re-inflate + re-parse of the same parts. Local by
+       design: PptxCapturePh bakes theme colors in and workers run concurrently. */
+    std::map<std::string, std::map<std::string, PhInh>> inhCache;
     long slideCx = 12192000; /* EMU; pictures keep their share of the slide width */
     {
         Xml w(pres); Tok t;
@@ -279,34 +345,49 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
     LoadTheme(th, z);
 
     for (size_t s = 0; s < parts.size() && !r.Full(); ++s) {
-        r.Cmd("\\pard\\sb240\\sa120\\brdrb\\brdrs\\brdrw10\\fs18 ");
+        /* Canvas-style slide frame: page break between slides so each one
+           starts on a clean "lienzo" matching the deck aspect (pageTw).
+           Border + light fill approximate the PowerPoint stage without a
+           full shape painter (shapes still flow as RTF in reading order). */
+        if (s) r.Cmd("\\page ");
+        r.Cmd("\\pard\\sa80\\brdrt\\brdrs\\brdrw15\\brdrl\\brdrs\\brdrw15\\brdrr\\brdrs\\brdrw15\\brdrb\\brdrs\\brdrw15\\fs16\\cf1 ");
         r.Num("", (long)(s + 1));
-        r.Cmd("/ ");
+        r.Cmd(" / ");
         r.Num("", (long)parts.size());
-        r.Cmd("\\par\n");
+        r.Cmd("\\par\\pard\\sa120\n");
         const std::string xml = z.Part(parts[s].c_str(), 4u << 20);
         const size_t slash = parts[s].rfind('/');
         if (xml.empty() || slash == std::string::npos) continue;
         const std::string rels = z.Part((parts[s].substr(0, slash) + "/_rels" + parts[s].substr(slash) + ".rels").c_str(), 1u << 20);
+        const std::unordered_map<std::string, std::string> relsMap = RelsMap(rels);
         const std::string slideDir = parts[s].substr(0, slash + 1); /* ppt/slides/ */
 
-        /* inherited placeholder defaults: the slide's layout, then its master */
+        /* inherited placeholder defaults: the slide's layout, then its master.
+           Layout/master pairs repeat across slides — inflate + parse them
+           once per layout (PptxCapturePh's Fill keeps the nearer definition,
+           so layout-then-master is deterministic and cacheable). */
         std::map<std::string, PhInh> inh;
         {
             size_t rp = 0;
             std::string tgt;
             if (RelTarget(rels, rp, "slideLayouts", tgt)) {
                 const std::string layPart = RelPartPath(tgt, slideDir);
-                PptxCapturePh(z.Part(layPart.c_str(), 4u << 20), inh);
-                const size_t ls = layPart.rfind('/');
-                if (ls != std::string::npos) {
-                    const std::string lrels = z.Part(
-                        (layPart.substr(0, ls) + "/_rels" + layPart.substr(ls) + ".rels").c_str(), 1u << 20);
-                    size_t rp2 = 0;
-                    std::string tgt2;
-                    if (RelTarget(lrels, rp2, "slideMasters", tgt2))
-                        PptxCapturePh(z.Part(RelPartPath(tgt2, layPart.substr(0, ls + 1)).c_str(),
-                                             4u << 20), inh);
+                const auto ic = inhCache.find(layPart);
+                if (ic != inhCache.end())
+                    inh = ic->second;
+                else {
+                    PptxCapturePh(z.Part(layPart.c_str(), 4u << 20), th, inh);
+                    const size_t ls = layPart.rfind('/');
+                    if (ls != std::string::npos) {
+                        const std::string lrels = z.Part(
+                            (layPart.substr(0, ls) + "/_rels" + layPart.substr(ls) + ".rels").c_str(), 1u << 20);
+                        size_t rp2 = 0;
+                        std::string tgt2;
+                        if (RelTarget(lrels, rp2, "slideMasters", tgt2))
+                            PptxCapturePh(z.Part(RelPartPath(tgt2, layPart.substr(0, ls + 1)).c_str(),
+                                                 4u << 20), th, inh);
+                    }
+                    inhCache[layPart] = inh;
                 }
             }
         }
@@ -315,7 +396,8 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
         /* Resolve a relationship Target to ZIP member bytes. Generators
            disagree on relative paths (../media/, media/, /ppt/media/). */
         auto loadMedia = [&](const std::string& id) -> std::string {
-            std::string p = RelsTarget(rels, id);
+            const auto hit = relsMap.find(id);
+            std::string p = hit != relsMap.end() ? hit->second : std::string();
             if (p.empty()) return {};
             while (!p.empty() && (p[0] == '/' || p[0] == '\\')) p.erase(0, 1);
             for (char& c : p) if (c == '\\') c = '/';
@@ -377,19 +459,24 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
             if (!img.empty()
                 && r.Picture((const unsigned char*)img.data(), img.size(), w, h, maxW)) {
                 if (pics) ++*pics;
-                r.Cmd("\\par\n");
+                r.Cmd("\\par\\n");
             } else {
                 /* Do not drop the image silently: mark the gap so the slide
                    still shows that a picture was present (EMF/WMF/decoder miss). */
-                r.Cmd("\\i\\fs16 [image]\\i0\\par\n");
+                r.Cmd("\\i\\fs16 [image]\\i0\\par\\n");
             }
         };
         bool inBullet = false;
         Xml x(xml); Tok t;
         bool title = false, subShape = false, inText = false, inPara = false, inRpr = false,
              inPic = false, inCell = false;
-        long inhSz = 0; bool inhB = false, inhI = false;
-        int inhColor = 0; char inhAlgn = 0;
+        PhInh eff;                    /* inherited by the current shape */
+        int bSet = 0, iSet = 0;       /* the run says bold / italic itself */
+        /* shapes are re-ordered top-down, left-right: the XML order is the
+           z-order, which often puts the title last */
+        struct Seg { size_t at; long x, y, phX, phY; bool title; };
+        std::vector<Seg> segs;
+        int group = 0;
         int lvl = 0; char algn = 'l';
         /* 0 = plain, 1 = bullet, 2 = numbered */
         int listKind = 0;
@@ -417,14 +504,15 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
         while (!r.Full() && x.Next(t)) {
             if (!t.tag) {
                 if (inText) {
+                    const PptLvl& L = eff.lv[lvl];
                     std::wstring w;
                     Decode(w, t.s, t.n);
-                    const long defSz = inhSz ? MaxInhFs(inhSz) : title ? 36L : 24L;
+                    const long defSz = L.sz ? MaxInhFs(L.sz) : title ? 88L : 36L;
                     run += '{';
                     run += "\\fs" + std::to_string(sz ? std::max(16L, std::min(sz / 50, 96L)) : defSz);
-                    if (b || cellBold || ((title || inhB) && !sz)) run += "\\b";
-                    if (it || (subShape && !sz) || (inhI && !sz)) run += "\\i";
-                    if (!color && inhColor) run += "\\cf" + std::to_string(inhColor);
+                    if (bSet ? b : cellBold || L.b == 1 || (title && !L.sz)) run += "\\b";
+                    if (iSet ? it : L.i == 1 || (subShape && !L.sz)) run += "\\i";
+                    if (!color && L.color) run += "\\cf" + std::to_string(r.Color((unsigned)L.color));
                     if (color) run += "\\cf" + std::to_string(color);
                     if (font) run += "\\f" + std::to_string(font);
                     if (u || strike || caps) {
@@ -443,36 +531,57 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                 continue;
             }
             const std::string& n = t.name;
+            /* paragraph defaults of the current level */
+            auto levelDefaults = [&]() {
+                const PptLvl& L = eff.lv[lvl];
+                algn = L.algn ? L.algn : 'l';
+                listKind = L.bu > 0 ? L.bu : 0;
+                buCh.assign(L.ch ? 1 : 0, L.ch);
+            };
             if (!t.close) {
-                if (n == "sp") { title = false; subShape = false; }
+                if (!group && (n == "sp" || n == "pic" || n == "graphicFrame" || n == "grpSp" || n == "cxnSp"))
+                    segs.push_back({ r.body.size(), 0, -1, 0, -1, false });
+                if (n == "grpSp" && !t.empty) ++group;
+                if (n == "off" && !segs.empty() && segs.back().y < 0) {
+                    segs.back().x = atol(Attr(t, "x").c_str());
+                    segs.back().y = atol(Attr(t, "y").c_str());
+                }
+                if (n == "sp" || n == "graphicFrame" || n == "pic") {
+                    /* tables and text boxes inherit nothing from the shape before */
+                    title = false; subShape = false; eff = PhInh();
+                    memset(numAtLvl, 0, sizeof(numAtLvl));
+                }
                 else if (n == "ph") {
                     const std::string ty = Attr(t, "type");
                     title = ty == "title" || ty == "ctrTitle";
                     subShape = ty == "subTitle";
-                    /* inherited defaults; a ctrTitle slide placeholder inherits
-                       the layout's plain "title" entry */
-                    std::string k = ty.empty() ? "idx" + Attr(t, "idx") : ty;
-                    auto it = inh.find(k);
-                    if (it == inh.end() && ty == "ctrTitle") it = inh.find("title");
-                    if (it == inh.end()) it = inh.find("body");
-                    inhSz = it != inh.end() ? it->second.sz : 0;
-                    inhB = it != inh.end() && it->second.b;
-                    inhI = it != inh.end() && it->second.i;
-                    inhColor = it != inh.end() && it->second.color
-                        ? r.Color((unsigned)it->second.color) : 0;
-                    inhAlgn = it != inh.end() ? it->second.algn : 0;
+                    /* own placeholder first, then what it derives from */
+                    auto take = [&](const std::string& k) {
+                        const auto f = inh.find(k);
+                        if (f != inh.end()) eff.Fill(f->second);
+                    };
+                    const bool body = ty.empty() || ty == "body" || ty == "obj" || subShape;
+                    eff = PhInh();
+                    take(ty.empty() ? "idx" + Attr(t, "idx") : ty);
+                    if (ty == "ctrTitle") take("title");
+                    if (subShape) for (PptLvl& L : eff.lv) if (L.bu < 0) L.bu = 0;
+                    if (body) { take("body"); take("*body"); }
+                    if (title) { take("title"); take("*title"); }
+                    if (!segs.empty()) {
+                        segs.back().title = title;
+                        segs.back().phX = eff.x; segs.back().phY = eff.y;
+                    }
                 }
                 else if (n == "p") {
-                    inPara = !t.empty; lvl = 0; algn = inhAlgn ? inhAlgn : 'l'; listKind = 0; run.clear();
+                    inPara = !t.empty; lvl = 0; levelDefaults(); run.clear();
                     slPct = slPts = spBef = spAft = 0;
-                    buCh.clear(); buColor = 0; buSz = 0; buNumKind = 0;
+                    buColor = 0; buSz = 0; buNumKind = 0;
                     buPre = 0; buSuf = L'.';
                 }
                 else if (n == "pPr" && inPara) {
                     lvl = std::max(0, std::min(8, atoi(Attr(t, "lvl").c_str())));
-                    const std::string a = Attr(t, "algn");
-                    algn = a.empty() && inhAlgn ? inhAlgn
-                         : a == "ctr" ? 'c' : a == "r" ? 'r' : a == "just" ? 'j' : 'l';
+                    levelDefaults();
+                    if (const char a = PptAlign(Attr(t, "algn"))) algn = a;
                     inPP = 1;
                 }
                 else if (inPP == 1 && n == "lnSpc") inPP = 4;
@@ -510,11 +619,13 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                 else if (n == "buSzPts") buSz = std::max(0, std::min(4000, atoi(Attr(t, "val").c_str()) / 100 * 2));
                 else if (n == "r" || n == "fld") {
                     sz = 0; b = it = u = strike = caps = false; color = 0; font = 0; link.clear();
+                    bSet = iSet = 0;
                 }
                 else if (n == "rPr") {
                     inRpr = !t.empty;
                     sz = atol(Attr(t, "sz").c_str());
                     b = Attr(t, "b") == "1"; it = Attr(t, "i") == "1";
+                    bSet = !Attr(t, "b").empty(); iSet = !Attr(t, "i").empty();
                     const std::string uv = Attr(t, "u");
                     u = uv == "sng" || uv == "dbl" || uv == "heavy";
                     strike = Attr(t, "strike") == "sng" || Attr(t, "strike") == "dbl";
@@ -532,7 +643,8 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                 else if (inScheme && n == "tint") tint = atol(Attr(t, "val").c_str()) / 100000.0;
                 else if (n == "latin" && inRpr) font = RegFont(r, th, Attr(t, "typeface"));
                 else if (n == "hlinkClick" && inRpr) {
-                    link = RelsTarget(rels, Attr(t, "r:id")); /* style only */
+                    const auto hHit = relsMap.find(Attr(t, "r:id"));
+                    link = hHit != relsMap.end() ? hHit->second : std::string(); /* style only */
                 }
                 else if (n == "srgbClr" && inRpr) {
                     const unsigned v = (unsigned)strtoul(Attr(t, "val").c_str(), nullptr, 16);
@@ -560,12 +672,14 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                     }
                 }
                 else if (n == "tbl") { grid.clear(); tblRow = 0; tblHdr = false; }
+                else if (n == "gridCol") grid.push_back(atol(Attr(t, "w").c_str()));
                 else if (n == "tblPr") tblHdr = Attr(t, "firstRow") == "1";
                 else if (n == "tr") { row.clear(); cells = 0; ++tblRow; cellBold = tblHdr && tblRow == 1; }
                 else if (n == "tc") inCell = true;
                 continue;
             }
             if (n == "t") inText = false;
+            else if (n == "grpSp") { if (group) --group; }
             else if (n == "rPr") { inRpr = false; inScheme = false; }
             else if (n == "tbl") { cellBold = false; tblHdr = false; }
             else if (n == "schemeClr" && inScheme) {
@@ -599,9 +713,9 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                     }
                     if (spBef > 0) r.Num("\\sb", std::max(1L, spBef / 5L));
                     if (spAft > 0) r.Num("\\sa", std::max(1L, spAft / 5L));
-                    else if (listKind == 1 || listKind == 2) {
+                    if (listKind == 1 || listKind == 2) {
                         r.Num("\\li", 360 + lvl * 360); r.Num("\\fi", -240);
-                        const long base = title ? 36L : 24L;
+                        const long base = eff.lv[lvl].sz ? MaxInhFs(eff.lv[lvl].sz) : title ? 88L : 36L;
                         const long bfs = std::max(8L, buSz ? base * buSz / 100 : base);
                         r.Cmd("{");
                         if (buColor) r.Num("\\cf", buColor);
@@ -621,7 +735,7 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                         r.Cmd("\\tab }");
                     }
                     r.body += run;
-                    r.Cmd("\\par\n");
+                    r.Cmd("\\par\\n");
                 }
                 run.clear();
             }
@@ -646,6 +760,27 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
             else if (n == "buBlip") inBullet = false;
         }
 
+        if (segs.size() > 1) {
+            long prevX = 0, prevY = 0;
+            for (Seg& g : segs) {
+                if (g.y < 0) { g.x = g.phX; g.y = g.phY; }
+                if (g.title) g.y = -1;
+                else if (g.y < 0) { g.x = prevX; g.y = prevY; } /* unknown: stays put */
+                if (g.y >= 0) { prevX = g.x; prevY = g.y; }
+            }
+            std::vector<size_t> order(segs.size());
+            for (size_t k = 0; k < order.size(); ++k) order[k] = k;
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return segs[a].y != segs[b].y ? segs[a].y < segs[b].y : segs[a].x < segs[b].x;
+            });
+            std::string sorted;
+            sorted.reserve(r.body.size() - segs[0].at);
+            for (size_t k : order)
+                sorted.append(r.body, segs[k].at,
+                              (k + 1 < segs.size() ? segs[k + 1].at : r.body.size()) - segs[k].at);
+            r.body.replace(segs[0].at, std::string::npos, sorted);
+        }
+
         /* SmartArt: the diagram data part holds the shape texts. */
         if (!r.Full()) {
             size_t rp = 0;
@@ -666,7 +801,7 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                             if (!cur.empty()) {
                                 r.Cmd("\\pard\\li360\\fi-240\\sa40\\fs22 ");
                                 for (wchar_t ch : cur) OfficeRtf::Esc(r.body, ch);
-                                r.Cmd("\\par\n");
+                                r.Cmd("\\par\\n");
                             }
                             cur.clear();
                             inP = false;
@@ -733,7 +868,7 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                 if (!cTitle.empty()) {
                     r.Cmd("\\pard\\sa60\\b\\fs22 ");
                     for (wchar_t ch : cTitle) OfficeRtf::Esc(r.body, ch);
-                    r.Cmd("\\b0\\par\n");
+                    r.Cmd("\\b0\\par\\n");
                 }
                 /* drop series without a name and without values */
                 while (!names.empty() && names.back().empty()
@@ -810,7 +945,7 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                                     for (wchar_t ch : w) OfficeRtf::Esc(r.body, ch);
                                 } else if (nt.tag && nt.name == "t") inT = !nt.close && !nt.empty;
                             }
-                            r.Cmd("\\i0\\par\n");
+                            r.Cmd("\\i0\\par\\n");
                         }
                         break;
                     }

@@ -290,7 +290,10 @@ static bool WordRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw)
     if (pos + 2 > word.size()) return false;
     const size_t cslw = R16(word.data() + pos); pos += 2;
     if (pos + cslw * 4 + 2 > word.size()) return false;
+    /* FibRgLw97: [3]=ccpText [4]=ccpFtn [5]=ccpHdd (headers/footers story) */
     const u32 ccpText = cslw > 3 ? R32(word.data() + pos + 12) : 0;
+    const u32 ccpFtn  = cslw > 4 ? R32(word.data() + pos + 16) : 0;
+    const u32 ccpHdd  = cslw > 5 ? R32(word.data() + pos + 20) : 0;
     pos += cslw * 4;
     const size_t pairs = R16(word.data() + pos); pos += 2;
     if (pairs <= 33 || pos + pairs * 8 > word.size()) return false;
@@ -326,13 +329,19 @@ static bool WordRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw)
     std::vector<std::pair<std::string, bool>> row; /* cell RTF */
     std::string cell;
     int field = 0; u32 codeMask = 0;               /* bit per field level: in its instructions */
+    int listNum[9] = {};                           /* 1-based counter per list level */
 
     auto Runs = [&](const DocChp& base) {
-        const DocRun* last = nullptr;
+        const DocRun* last = nullptr;   /* run currently emitted */
+        const DocRun* cached = nullptr; /* FindRun memo: fcs ascend within a
+           piece and long stretches share one run, so re-query only when the
+           fc leaves the cached run's range */
         DocChp chp;
         bool open = false, have = false;
         for (const Ch& ch : para) {
-            const DocRun* run = FindRun(chpx, ch.fc);
+            if (!cached || ch.fc < cached->fc0 || ch.fc >= cached->fc1)
+                cached = FindRun(chpx, ch.fc);
+            const DocRun* run = cached;
             if (!have || run != last) {
                 have = true; last = run;
                 chp = base;
@@ -375,6 +384,18 @@ static bool WordRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw)
 
         if (pap.inTable && pap.rowEnd) { /* the row's properties arrive last */
             const size_t cols = row.size();
+            /* Nested tables (itap > 1): keep cells as indented paragraphs —
+               RichEdit handles one nesting level; deeper stays readable text. */
+            if (cols && pap.itap > 1) {
+                for (auto& s : row) {
+                    r.Cmd("\\pard\\li360 ");
+                    r.body += s.first;
+                    r.Cmd("\\par\n");
+                }
+                row.clear();
+                cell.clear();
+                return;
+            }
             if (cols) {
                 r.Cmd("\\trowd\\trgaph108 ");
                 for (size_t k = 0; k < cols; ++k) {
@@ -388,58 +409,111 @@ static bool WordRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw)
             cell.clear();
             return;
         }
+
         std::string saved;
         saved.swap(r.body);
         r.Cmd("\\pard ");
         if (pap.inTable) r.Cmd("\\intbl ");
         r.Cmd(pap.jc == 1 ? "\\qc " : pap.jc == 2 ? "\\qr " : pap.jc == 3 ? "\\qj " : "\\ql ");
         if (pap.ilfo > 0) {
-            r.Num("\\li", pap.left > 0 ? pap.left : 720 * (pap.ilvl + 1));
+            const int lvl = std::max(0, std::min(pap.ilvl, 8));
+            r.Num("\\li", pap.left > 0 ? pap.left : 720 * (lvl + 1));
             r.Num("\\fi", -360);
         } else {
             if (pap.left) r.Num("\\li", pap.left);
             if (pap.first) r.Num("\\fi", pap.first);
+            memset(listNum, 0, sizeof(listNum)); /* leaving a list resets counters */
         }
         if (pap.before > 0) r.Num("\\sb", pap.before);
         if (pap.after > 0) r.Num("\\sa", pap.after);
-        if (pap.ilfo > 0) r.Cmd("{\\fs20 \\u8226?\\tab }");
+        if (pap.ilfo > 0) {
+            const int lvl = std::max(0, std::min(pap.ilvl, 8));
+            for (int i = lvl + 1; i < 9; ++i) listNum[i] = 0;
+            ++listNum[lvl];
+            /* Without a full PlfLst parse: even levels numbered, odd bulleted.
+               Matches typical Word outline (1 / • / a / •). */
+            if ((lvl % 2) == 0) {
+                char mark[24];
+                if (lvl == 2) {
+                    const int n = (listNum[lvl] - 1) % 26;
+                    snprintf(mark, sizeof(mark), "%c.", 'a' + n);
+                } else {
+                    snprintf(mark, sizeof(mark), "%d.", listNum[lvl]);
+                }
+                r.Cmd("{\\fs20 ");
+                for (const char* q = mark; *q; ++q) OfficeRtf::Esc(r.body, (wchar_t)(unsigned char)*q);
+                r.Cmd("\\tab }");
+            } else {
+                r.Cmd("{\\fs20 \\u8226?\\tab }");
+            }
+        }
         Runs(base);
         std::string mine;
         mine.swap(r.body);
         r.body.swap(saved);
         if (pap.inTable && mark == 0x07) { row.emplace_back(cell + mine, true); cell.clear(); }
         else if (pap.inTable) cell += mine + "\\par ";
-        else { r.body += mine; r.Cmd("\\par\n"); }
+        else { r.body += mine; r.Cmd("\\par\\n"); }
     };
 
-    const u32 limit = ccpText ? ccpText : 0xFFFFFFFFu; /* main text, not footnotes/headers */
-    u32 lastFc = 0;
-    for (size_t i = 0; i < pieces && !r.Full(); ++i) {
-        const u32 cp0 = R32(plc + i * 4), cp1 = std::min(R32(plc + i * 4 + 4), limit);
-        if (cp1 <= cp0) continue;
-        const u32 raw = R32(plc + (pieces + 1) * 4 + i * 8 + 2);
-        const bool one = (raw & 0x40000000u) != 0;
-        const u32 fc = one ? (raw & 0x3FFFFFFFu) / 2 : raw & 0x3FFFFFFFu;
-        const size_t step = one ? 1 : 2, count = cp1 - cp0;
-        if (fc > word.size() || count > (word.size() - fc) / step) return false;
-        for (size_t k = 0; k < count && !r.Full(); ++k) {
-            const u32 at = fc + (u32)(k * step);
-            wchar_t ch;
-            if (one) {
-                const u8 b = word[at];
-                if (b >= 0x80 && b < 0xA0) { std::wstring w; Cp1252(w, &b, 1); ch = w.empty() ? L'?' : w[0]; }
-                else ch = b;
-            } else ch = R16(word.data() + at);
-            lastFc = at;
-            if (ch == 0x13) { if (field < 31) codeMask |= 1u << field; ++field; continue; }
-            if (ch == 0x14) { if (field > 0 && field <= 31) codeMask &= ~(1u << (field - 1)); continue; }
-            if (ch == 0x15) { if (field > 0) { --field; if (field < 31) codeMask &= ~(1u << field); } continue; }
-            if (codeMask) continue;
-            if (ch == 0x0D || ch == 0x07 || ch == 0x0C) { EndPara(ch, at); para.clear(); }
-            else if (para.size() < 200000) para.push_back({ ch, at });
+    /* Emit a CP range [cpLo, cpHi) through the piece table. Field codes stay
+       suppressed so only result text is shown (PAGE, DATE, REF, …). */
+    auto EmitRange = [&](u32 cpLo, u32 cpHi) {
+        if (cpHi <= cpLo) return;
+        u32 lastFc = 0;
+        for (size_t i = 0; i < pieces && !r.Full(); ++i) {
+            const u32 p0 = R32(plc + i * 4), p1 = R32(plc + i * 4 + 4);
+            const u32 a0 = std::max(p0, cpLo), a1 = std::min(p1, cpHi);
+            if (a1 <= a0) continue;
+            const u32 raw = R32(plc + (pieces + 1) * 4 + i * 8 + 2);
+            const bool one = (raw & 0x40000000u) != 0;
+            const u32 fcBase = one ? (raw & 0x3FFFFFFFu) / 2 : raw & 0x3FFFFFFFu;
+            const size_t step = one ? 1 : 2;
+            const u32 skip = a0 - p0;
+            const u32 count = a1 - a0;
+            const u32 fc = fcBase + skip * (u32)step;
+            if ((unsigned long long)fc + (unsigned long long)count * step > word.size()) return;
+            for (u32 k = 0; k < count && !r.Full(); ++k) {
+                const u32 at = fc + k * (u32)step;
+                wchar_t ch;
+                if (one) {
+                    const u8 b = word[at];
+                    if (b >= 0x80 && b < 0xA0) { std::wstring w; Cp1252(w, &b, 1); ch = w.empty() ? L'?' : w[0]; }
+                    else ch = b;
+                } else ch = R16(word.data() + at);
+                lastFc = at;
+                /* 0x13 field begin / 0x14 separator / 0x15 end — keep result only */
+                if (ch == 0x13) { if (field < 31) codeMask |= 1u << field; ++field; continue; }
+                if (ch == 0x14) { if (field > 0 && field <= 31) codeMask &= ~(1u << (field - 1)); continue; }
+                if (ch == 0x15) { if (field > 0) { --field; if (field < 31) codeMask &= ~(1u << field); } continue; }
+                if (codeMask) continue;
+                if (ch == 0x0D || ch == 0x07 || ch == 0x0C) { EndPara(ch, at); para.clear(); }
+                else if (para.size() < 200000) para.push_back({ ch, at });
+            }
+        }
+        if (!para.empty()) { EndPara(0x0D, lastFc); para.clear(); }
+        field = 0; codeMask = 0;
+        memset(listNum, 0, sizeof(listNum));
+    };
+
+    /* Main document story */
+    EmitRange(0, ccpText ? ccpText : 0xFFFFFFFFu);
+
+    /* Headers and footers live in the Hdd story (after footnotes). Emit them
+       under a light separator so PAGE/DATE fields and running heads are visible
+       without interleaving into the body. Cap to keep previews snappy. */
+    if (ccpHdd && !r.Full()) {
+        const u32 h0 = ccpText + ccpFtn;
+        const u32 h1 = h0 + std::min(ccpHdd, 8000u);
+        if (h1 > h0) {
+            r.Cmd("\\pard\\sa120\\sb240\\b\\fs20 ");
+            for (wchar_t ch : std::wstring(L"—— Headers / Footers ——"))
+                OfficeRtf::Esc(r.body, ch);
+            r.Cmd("\\b0\\par\\n");
+            EmitRange(h0, h1);
         }
     }
-    if (!para.empty()) EndPara(0x0D, lastFc);
+
     if (r.body.empty()) return false;
     out = r.Finish();
     return true;
@@ -481,7 +555,7 @@ static void PptPara(OfficeRtf& r, const std::wstring& text, bool title)
         if (b > a) {
             r.Cmd(title ? "\\pard\\sa120\\b\\fs88 " : "\\pard\\li360\\fi-240\\sa60\\fs56 \\u8226?\\tab ");
             for (size_t k = a; k < b; ++k) r.Text(text[k]);
-            r.Cmd("\\b0\\par\n");
+            r.Cmd("\\b0\\par\\n");
         }
         a = b + 1;
     }
@@ -554,11 +628,13 @@ static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int*
     *marTw = 720;
     const long maxW = *pageTw - 1440;
     for (size_t s = 0; s < ids.size() && !r.Full(); ++s) {
-        r.Cmd("\\pard\\sb240\\sa120\\brdrb\\brdrs\\brdrw10\\fs18 ");
+        /* Canvas-style slide frame (matches PPTX): page break + stage border. */
+        if (s) r.Cmd("\\page ");
+        r.Cmd("\\pard\\sa80\\brdrt\\brdrs\\brdrw15\\brdrl\\brdrs\\brdrw15\\brdrr\\brdrs\\brdrw15\\brdrb\\brdrs\\brdrw15\\fs16 ");
         r.Num("", (long)(s + 1));
-        r.Cmd("/ ");
+        r.Cmd(" / ");
         r.Num("", (long)ids.size());
-        r.Cmd("\\par\n");
+        r.Cmd("\\par\\pard\\sa120\n");
         for (const auto& t : outline[s]) PptPara(r, t.second, t.first);
 
         PptRec slide;
@@ -610,7 +686,7 @@ static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int*
                             if (wU > 0 && hU > 0) { wTw = wU * 20 / 8; hTw = hU * 20 / 8; }
                         }
                         r.Cmd("\\pard\\qc ");
-                        if (r.Picture(img, len, wTw, hTw, maxW)) { if (picsOut) ++*picsOut; r.Cmd("\\par\n"); }
+                        if (r.Picture(img, len, wTw, hTw, maxW)) { if (picsOut) ++*picsOut; r.Cmd("\\par\\n"); }
                     }
                 }
             }
