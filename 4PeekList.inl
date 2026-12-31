@@ -337,7 +337,7 @@ static void OpenListItem(HWND hwnd, int i)
     LARGE_INTEGER sz;
     BOOL ok = FALSE;
     if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0)
-        ok = OoxZipMember(ReadAtFile, h, (unsigned long long)sz.QuadPart, member, data) ? TRUE : FALSE;
+        ok = OoxZipMemberPath(g_path, ReadAtFile, h, (unsigned long long)sz.QuadPart, member, data) ? TRUE : FALSE;
     CloseHandle(h);
     if (!ok || data.size() > MAXDWORD) {
         RemoveDirectoryW(dir);
@@ -618,12 +618,33 @@ static void ListDblClk(HWND hwnd, const POINT& pt)
     if (r >= 0) OpenListItem(hwnd, r);
 }
 
+/* scroll only the rows band (crumbs/header/status stay put): the back buffer
+   and the window pixels shift in place, the revealed band repaints — same
+   mechanism as ScrollPaintBy, which the text/PDF/sheet views already use */
+static void ListScrollPaint(HWND hwnd, const ListGeo& g, int dx, int dy)
+{
+    if (!dx && !dy) return;
+    RECT cr = ContentRect(hwnd);
+    RECT rows = { cr.left, g.hdrB, cr.right, g.statusT };
+    if (g_memDc && ScrollDC(g_memDc, dx, dy, &rows, &rows, nullptr, nullptr)) {
+        ScrollWindowEx(hwnd, dx, dy, &rows, &rows, nullptr, nullptr, SW_INVALIDATE);
+        /* the scroll indicator is position-dependent: repaint its column */
+        RECT ind = { rows.right - Px(6), rows.top, rows.right, rows.bottom };
+        InvalidateRect(hwnd, &ind, FALSE);
+        return;
+    }
+    InvalidateContent(hwnd);
+}
+
 static void ListWheel(HWND hwnd, int delta, BOOL sideways)
 {
+    const RECT cr = ContentRect(hwnd);
+    const ListGeo g = ListLayout(cr);
+    const int oldSX = g_listSX, oldScroll = g_fldScroll;
     if (sideways) g_listSX += delta > 0 ? -Px(60) : Px(60);
     else g_fldScroll += delta > 0 ? -3 : 3;
     ListClamp(hwnd);
-    InvalidateContent(hwnd);
+    ListScrollPaint(hwnd, g, oldSX - g_listSX, (oldScroll - g_fldScroll) * g.rowH);
 }
 
 static void ListGoUp(HWND hwnd)

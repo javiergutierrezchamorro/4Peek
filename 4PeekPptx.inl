@@ -323,6 +323,7 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
     if (parts.empty()) return false;
 
     OfficeRtf r;
+    r.picCount = pics;
     /* per-call layout/master cache: decks reuse one layout for every slide,
        so each slide paid a re-inflate + re-parse of the same parts. Local by
        design: PptxCapturePh bakes theme colors in and workers run concurrently. */

@@ -225,6 +225,7 @@ struct Zip {
     };
     std::vector<Ent> idx; /* central-directory records; name storage lives in dir */
     std::unordered_map<std::string, int> byName; /* O(1) average part lookup */
+    bool withName = true; /* listings never Find: skip the string map entirely */
 
     bool Open() {
         const size_t n = (size_t)std::min<unsigned long long>(size, 65557);
@@ -248,7 +249,7 @@ struct Zip {
         idx.clear();
         byName.clear();
         idx.reserve(dir.size() / 64);
-        byName.reserve(dir.size() / 64);
+        if (withName) byName.reserve(dir.size() / 64);
         for (size_t i = 0; i + 46 <= dir.size();) {
             if (R32(&dir[i]) != 0x02014b50) break;
             const u8* h = &dir[i];
@@ -265,10 +266,10 @@ struct Zip {
                 e.utf8 = (R16(h + 8) & 0x800) != 0;
                 e.dosTime = (unsigned short)R16(h + 12);
                 e.dosDate = (unsigned short)R16(h + 14);
-                const int index = (int)idx.size();
+                const int ei = (int)idx.size();
                 idx.push_back(e);
                 /* Keep the first duplicate, matching the previous linear Find. */
-                byName.emplace(std::string(e.name, e.nl), index);
+                if (withName) byName.emplace(std::string(e.name, e.nl), ei);
             }
             i += 46 + nl + R16(h + 30) + R16(h + 32);
         }
@@ -2336,9 +2337,62 @@ bool OoxZipEntries(OoxRead read, void* ctx, unsigned long long size,
     try {
         Zip z;
         z.read = read; z.ctx = ctx; z.size = size;
+        z.withName = false; /* listings never look members up by name */
         if (!z.Open()) return false;
         out.reserve(z.idx.size());
         for (const auto& e : z.idx) {
+            OoxZipEntry x{}; /* isDir must start false */
+            if (e.utf8) Decode(x.name, e.name, e.nl);
+            else for (u32 k = 0; k < e.nl; ++k) x.name += (wchar_t)(u8)e.name[k];
+            while (!x.name.empty() && (x.name.back() == L'/' || x.name.back() == L'\\')) {
+                x.isDir = true;
+                x.name.pop_back();
+            }
+            x.size = e.usize;
+            x.dosTime = e.dosTime;
+            x.dosDate = e.dosDate;
+            out.push_back(std::move(x));
+        }
+        return true;
+    } catch (...) { return false; }
+}
+
+/* One open archive kept for the Explorer-like lister (UI thread): the listing
+   and every member extraction used to re-read the central directory per call.
+   Keyed by path + size; the reader is re-bound per call, so callers may open
+   and close their own handles freely. Worker threads keep using the plain
+   functions above. */
+static Zip g_uiZip;
+static std::wstring g_uiZipPath;
+static unsigned long long g_uiZipSize = 0;
+static bool g_uiZipOk = false;
+
+static Zip* ZipForUi(const WCHAR* path, OoxRead read, void* ctx, unsigned long long size)
+{
+    if (g_uiZipOk && g_uiZipPath == path && g_uiZipSize == size) {
+        g_uiZip.read = read;
+        g_uiZip.ctx = ctx;
+        return &g_uiZip;
+    }
+    g_uiZipOk = false;
+    g_uiZip = Zip();
+    g_uiZip.read = read; g_uiZip.ctx = ctx; g_uiZip.size = size;
+    if (!g_uiZip.Open()) return nullptr;
+    g_uiZipPath = path;
+    g_uiZipSize = size;
+    g_uiZipOk = true;
+    return &g_uiZip;
+}
+
+bool OoxZipEntriesPath(const WCHAR* path, OoxRead read, void* ctx, unsigned long long size,
+                       std::vector<OoxZipEntry>& out)
+{
+    out.clear();
+    try {
+        Zip* z = ZipForUi(path, read, ctx, size);
+        if (!z) return false;
+        out.reserve(z->idx.size());
+        for (const auto& e : z->idx) {
             OoxZipEntry x{}; /* isDir must start false */
             if (e.utf8) Decode(x.name, e.name, e.nl);
             else for (u32 k = 0; k < e.nl; ++k) x.name += (wchar_t)(u8)e.name[k];
@@ -2409,6 +2463,25 @@ bool OoxZipMember(OoxRead read, void* ctx, unsigned long long size,
         /* Empty members need no inflate/read call (some ReadAt callbacks reject n=0). */
         if (entry.usize == 0) { data.clear(); return true; }
         data = z.PartAt(ei, (size_t)entry.usize); /* cap on uncompressed bytes */
+        return data.size() == (size_t)entry.usize;
+    } catch (...) { return false; }
+}
+
+/* member bytes through the shared UI-thread archive (see ZipForUi) */
+bool OoxZipMemberPath(const WCHAR* path, OoxRead read, void* ctx, unsigned long long size,
+                      const std::wstring& name, std::string& data)
+{
+    data.clear();
+    try {
+        Zip* z = ZipForUi(path, read, ctx, size);
+        if (!z) return false;
+        const std::string utf = Utf8Of(name);
+        const int ei = z->Find(utf.c_str(), utf.size());
+        if (ei < 0) return false;
+        const Zip::Ent& entry = z->idx[ei];
+        if (entry.usize > (256ull << 20)) return false;
+        if (entry.usize == 0) { data.clear(); return true; }
+        data = z->PartAt(ei, (size_t)entry.usize);
         return data.size() == (size_t)entry.usize;
     } catch (...) { return false; }
 }

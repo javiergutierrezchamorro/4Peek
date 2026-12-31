@@ -183,9 +183,10 @@ static int   g_catN = 0;
    of wide-char compares per painted row, hover tooltip and title relayout.
    A sorted pointer index turns each lookup into ~9 compares. Both buffers are
    swapped by one pointer store, so workers that translate mid-scan never see
-   a half-built table (the strings themselves live in g_cat / g_en as before). */
+   a half-built table (the strings themselves live in g_cat / g_en as before).
+   g_en carries ~125 entries: CAT_MAX + 200 covers both with headroom. */
 struct TrEntry { const WCHAR* k; const WCHAR* v; int rank; };
-struct TrTable { int n; TrEntry e[CAT_MAX + 400]; };
+struct TrTable { int n; TrEntry e[CAT_MAX + 200]; };
 static TrTable g_trBuf[2];
 static TrTable* volatile g_trIdx = nullptr;
 
@@ -378,7 +379,6 @@ static void ApplyBuiltinSpanish()
         wcsncpy_s(g_cat[g_catN][1], CAT_LEN, s->v, _TRUNCATE);
         ++g_catN;
     }
-    TrRebuildIndex();
 }
 
 /* Language setting: 0 = automatic, 1 = English, then this table. */
@@ -484,7 +484,6 @@ void ApplyLanguage()
         ++g_catN;
     }
     HeapFree(GetProcessHeap(), 0, wbuf);
-    TrRebuildIndex();
 }
 
 static void IniPath(WCHAR* out)
@@ -941,6 +940,7 @@ static INT_PTR CALLBACK OptionsProc(HWND h, UINT msg, WPARAM wp, LPARAM)
             HoverSetEnabled(FALSE); /* stop the hover thread while the catalog is rebuilt */
             ApplyLanguage();
             ApplyBuiltinSpanish();
+            TrRebuildIndex(); /* every ApplyLanguage exit path, incl. early returns */
             ViewerOnLanguageChanged(); /* remeasure the title-bar buttons in the new language */
             ThemeRefresh();
             if (g_hwndViewer) {
@@ -1397,6 +1397,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
     LoadSettings();
     ApplyLanguage();
     ApplyBuiltinSpanish();
+    TrRebuildIndex(); /* after both: ApplyLanguage early-returns for English */
     ThemeRefresh();
 
     WNDCLASSEXW wc = { sizeof(wc) };

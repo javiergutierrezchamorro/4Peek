@@ -99,6 +99,16 @@ struct ScaledBitmap {
         return !(f & (PixelFormatIndexed | PixelFormatAlpha | PixelFormatPAlpha));
     }
 
+    /* decoded pictures are all PARGB; photos have alpha 255 everywhere */
+    static bool DibOpaque(HBITMAP d)
+    {
+        DIBSECTION ds;
+        if (!GetObjectW(d, sizeof(ds), &ds) || !ds.dsBm.bmBits) return false;
+        const DWORD* px = (const DWORD*)ds.dsBm.bmBits;
+        for (size_t n = (size_t)ds.dsBm.bmWidth * (size_t)abs(ds.dsBm.bmHeight); n; --n, ++px)
+            if (*px < 0xFF000000u) return false;
+        return true;
+    }
     void Drop()
     {
         if (dib) DeleteObject(dib);
@@ -114,14 +124,14 @@ struct ScaledBitmap {
     void Adopt(HBITMAP d, int cx, int cy, const Gdiplus::Bitmap* b)
     {
         Drop();
-        dib = d; w = cx; h = cy; src = b; opaque = SourceOpaque(b);
+        dib = d; w = cx; h = cy; src = b; opaque = SourceOpaque(b) || DibOpaque(d);
     }
     bool Build(Gdiplus::Bitmap* b, int cx, int cy)
     {
         Drop();
         HBITMAP d = nullptr;
         if (!BuildScaledDib(&d, b, cx, cy)) return false;
-        dib = d; w = cx; h = cy; src = b; opaque = SourceOpaque(b);
+        dib = d; w = cx; h = cy; src = b; opaque = SourceOpaque(b) || DibOpaque(d);
         return true;
     }
     /* cache=false: nearest-neighbour straight from the source, for transient frames */

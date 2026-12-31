@@ -275,6 +275,30 @@ static Gdiplus::Bitmap* NewLockedPargb(int w, int h, Gdiplus::BitmapData* bd)
     return nullptr;
 }
 
+/* The whole file in one sequential read, decoded from memory: the codecs'
+   many small reads and seeks no longer reach the disk or the network. */
+static IStream* FileToStream(const WCHAR* lp)
+{
+    HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return nullptr;
+    IStream* s = nullptr;
+    LARGE_INTEGER sz = {};
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (64 << 20)) {
+        if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)sz.QuadPart)) {
+            DWORD got = 0;
+            BOOL ok = FALSE;
+            if (void* p = GlobalLock(g)) {
+                ok = ReadFile(h, p, sz.LowPart, &got, nullptr) && got == sz.LowPart;
+                GlobalUnlock(g);
+            }
+            if (!ok || FAILED(CreateStreamOnHGlobal(g, TRUE, &s))) { GlobalFree(g); s = nullptr; }
+        }
+    }
+    CloseHandle(h);
+    return s;
+}
+
 /* orientOut: EXIF orientation taken from the already-open frame, so the old
    second decoder + CoCreateInstance per image disappear. */
 static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, int* orientOut)
@@ -291,8 +315,14 @@ static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
     WCHAR lp[LONG_PATH];
     if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
     IWICBitmapDecoder* dec = nullptr;
-    HRESULT hr = fac->CreateDecoderFromFilename(lp, nullptr, GENERIC_READ,
-        WICDecodeMetadataCacheOnDemand, &dec);
+    HRESULT hr = E_FAIL;
+    if (IStream* mem = FileToStream(lp)) {
+        hr = fac->CreateDecoderFromStream(mem, nullptr, WICDecodeMetadataCacheOnDemand, &dec);
+        mem->Release(); /* the decoder keeps its own reference */
+    }
+    if (FAILED(hr) || !dec) /* huge file, or a codec that wants the name */
+        hr = fac->CreateDecoderFromFilename(lp, nullptr, GENERIC_READ,
+            WICDecodeMetadataCacheOnDemand, &dec);
     if (FAILED(hr) || !dec) return FALSE;
 
     IWICBitmapFrameDecode* frame = nullptr;
@@ -351,6 +381,19 @@ static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
        give hover cards and prefetch the same rotation for free). Rotations
        swap the output dimensions, so dw/dh follow the transform. */
     const int rot = orientOut ? *orientOut : 0;
+    IWICBitmap* whole = nullptr;
+    if (rot >= 3 && rot <= 8 && (ULONGLONG)dw * dh <= (64u << 20)) {
+        /* A rotator reads its source in small column or reverse-row pieces,
+           and a JPEG decoder restarts for each: decode once into memory. */
+        IWICFormatConverter* pre = nullptr;
+        if (SUCCEEDED(fac->CreateFormatConverter(&pre)) && pre &&
+            SUCCEEDED(pre->Initialize(src, GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom)) &&
+            SUCCEEDED(fac->CreateBitmapFromSource(pre, WICBitmapCacheOnLoad, &whole)) && whole)
+            src = whole;
+        if (pre) pre->Release();
+    }
+    IWICBitmapSource* const upright = src;
     if (rot >= 2 && rot <= 8) {
         auto chain = [&](WICBitmapTransformOptions t) -> BOOL {
             IWICBitmapFlipRotator* f = nullptr;
@@ -379,7 +422,7 @@ static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
             /* unusable transform: fall back to the caller's RotateFlip */
             if (rot1) { rot1->Release(); rot1 = nullptr; }
             if (rot2) { rot2->Release(); rot2 = nullptr; }
-            src = scaler ? (IWICBitmapSource*)scaler : (IWICBitmapSource*)frame;
+            src = upright;
         }
     }
 
@@ -405,6 +448,7 @@ static BOOL WicLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge,
     if (conv) conv->Release();
     if (rot2) rot2->Release();
     if (rot1) rot1->Release();
+    if (whole) whole->Release();
     if (scaler) scaler->Release();
     frame->Release();
     dec->Release();
@@ -1035,6 +1079,11 @@ BOOL LoadOoxPackageThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEd
    existing image viewer, zoom and film strip need no PSD-specific code. */
 static bool ShrinkForRtf(const unsigned char* data, size_t n, unsigned maxEdge, std::string& out)
 {
+    /* runs on PicJobs threads too; on an STA caller this just fails harmlessly */
+    struct Com {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        ~Com() { if (SUCCEEDED(hr)) CoUninitialize(); }
+    } com;
     Gdiplus::Bitmap* src = DecodeEmbeddedImage(data, n, (int)maxEdge);
     if (!src) return false;
     bool ok = false;
@@ -2077,7 +2126,7 @@ static DocCached g_docCache[3];
 static unsigned g_docCacheNext = 0;
 static SRWLOCK g_docCacheLock = SRWLOCK_INIT;
 
-/* idle trim: up to 12 MiB of converted documents go back to the system */
+/* idle trim: up to 24 MiB of converted documents go back to the system */
 void DocCacheClear()
 {
     AcquireSRWLockExclusive(&g_docCacheLock);
@@ -2126,7 +2175,7 @@ BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marT
     }
     const BOOL deck = doc == DOC_PPT || doc == DOC_PPTX;
     g_officeShrink = ShrinkForRtf;
-    const BOOL random = doc == DOC_DOCX || doc == DOC_ODT || doc == DOC_WORD97 || deck;
+    const BOOL random = doc == DOC_DOCX || doc == DOC_ODT || doc == DOC_ODP || doc == DOC_WORD97 || deck;
     const DWORD scanHint = random
         ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN;
     HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -2153,9 +2202,9 @@ BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marT
     if (!*out) return FALSE;
     memcpy(*out, rtf.c_str(), rtf.size() + 1);
     *n = rtf.size();
-    /* Cache only modest RTF (≤4 MiB): three slots of huge decks blow the
+    /* Cache only modest RTF (≤8 MiB): three slots of huge decks blow the
        working set; the file on disk is still a cold load away. */
-    if (stamped && rtf.size() <= (4u << 20)) {
+    if (stamped && rtf.size() <= (8u << 20)) {
         try {
             DocCached c;
             c.path = path; c.size = fileSize; c.stamp = fileStamp;

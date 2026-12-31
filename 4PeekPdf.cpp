@@ -463,7 +463,7 @@ PdfDoc* PdfOpen(const WCHAR* path, int width)
     HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     LARGE_INTEGER sz = {};
-    if (h != INVALID_HANDLE_VALUE && GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (32 << 20) &&
+    if (h != INVALID_HANDLE_VALUE && GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (8 << 20) &&
         SUCCEEDED(CreateStreamOnHGlobal(nullptr, TRUE, &d->file))) {
         ULARGE_INTEGER n; n.QuadPart = sz.QuadPart;
         HGLOBAL g = nullptr;
@@ -898,6 +898,62 @@ void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scr
     if (want >= 0) QueuePage(d, want, renderW, notify, pre);
 }
 
+/* One tiny render, so the graphics device and the font stack that the first
+   page would otherwise create are already there. */
+static void WarmRender(Pdf::IPdfDocumentStatics* st)
+{
+    static const char pdf[] =
+        "%PDF-1.4\n"
+        "1 0 obj\n"
+        "<</Type/Catalog/Pages 2 0 R>>\n"
+        "endobj\n"
+        "2 0 obj\n"
+        "<</Type/Pages/Kids[3 0 R]/Count 1>>\n"
+        "endobj\n"
+        "3 0 obj\n"
+        "<</Type/Page/Parent 2 0 R/MediaBox[0 0 72 72]/Resources<</Font<</F 4 0 R>>>>/Contents 5 0 R>>\n"
+        "endobj\n"
+        "4 0 obj\n"
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>\n"
+        "endobj\n"
+        "5 0 obj\n"
+        "<</Length 30>>\n"
+        "stream\n"
+        "BT /F 12 Tf 8 30 Td (a) Tj ET\n"
+        "endstream\n"
+        "endobj\n"
+        "xref\n"
+        "0 6\n"
+        "0000000000 65535 f \n"
+        "0000000009 00000 n \n"
+        "0000000054 00000 n \n"
+        "0000000105 00000 n \n"
+        "0000000214 00000 n \n"
+        "0000000277 00000 n \n"
+        "trailer\n"
+        "<</Size 6/Root 1 0 R>>\n"
+        "startxref\n"
+        "354\n"
+        "%%EOF\n";
+    PdfDoc d = {};
+    IStream* file = SHCreateMemStream((const BYTE*)pdf, (UINT)(sizeof(pdf) - 1));
+    IRandomAccessStream* ras = nullptr;
+    Wf::IAsyncOperation<Pdf::PdfDocument*>* op = nullptr;
+    if (file && g_rt.CreateRandomAccessStreamOverStream &&
+        SUCCEEDED(g_rt.CreateRandomAccessStreamOverStream(file, BSOS_DEFAULT, __uuidof(IRandomAccessStream), (void**)&ras)) &&
+        SUCCEEDED(st->LoadFromStreamAsync(ras, &op)) &&
+        Await<Wf::IAsyncOperationCompletedHandler<Pdf::PdfDocument*>>(op, 10000))
+        op->GetResults(&d.doc);
+    if (d.doc) {
+        float ratio = 0;
+        FreePage(RenderPage(&d, 0, 64, &ratio));
+        d.doc->Release();
+    }
+    if (op) op->Release();
+    if (ras) ras->Release();
+    if (file) file->Release();
+}
+
 /* loads Windows.Data.Pdf.dll ahead of the first Space */
 static DWORD WINAPI WarmPdf(LPVOID)
 {
@@ -905,8 +961,11 @@ static DWORD WINAPI WarmPdf(LPVOID)
     const HRESULT ro = g_rt.RoInitialize ? g_rt.RoInitialize(RO_INIT_MULTITHREADED) : E_FAIL;
     Pdf::IPdfDocumentStatics* st = nullptr;
     if (SUCCEEDED(Activate(RuntimeClass_Windows_Data_Pdf_PdfDocument,
-                           __uuidof(Pdf::IPdfDocumentStatics), (void**)&st, TRUE)) && st)
+                           __uuidof(Pdf::IPdfDocumentStatics), (void**)&st, TRUE)) && st) {
+        GdiplusEnsure();
+        WarmRender(st);
         st->Release();
+    }
     GdiplusEnsure();
     if (SUCCEEDED(ro) && g_rt.RoUninitialize) g_rt.RoUninitialize();
     return 0;

@@ -80,6 +80,12 @@ bool OoxZipMember(OoxRead read, void* ctx, unsigned long long size,
 bool OoxZipEntriesMember(OoxRead read, void* ctx, unsigned long long size,
                          std::vector<OoxZipEntry>& out,
                          const std::wstring& member, std::string& data);
+/* UI-thread lister variants: one open archive shared across the listing and
+   every member extraction (path + size keyed; readers re-bound per call) */
+bool OoxZipEntriesPath(const WCHAR* path, OoxRead read, void* ctx, unsigned long long size,
+                       std::vector<OoxZipEntry>& out);
+bool OoxZipMemberPath(const WCHAR* path, OoxRead read, void* ctx, unsigned long long size,
+                      const std::wstring& name, std::string& data);
 /* Word 97 (formatting, tables, pictures) or PowerPoint 97 (all slides) -> RTF */
 bool CfbToRtf(OoxRead read, void* ctx, unsigned long long size, bool presentation,
               std::string& rtf, int* pageTw, int* marTw, int* slides, int* pics = nullptr);

@@ -29,6 +29,7 @@
 #define IDT_ANIM 2
 #define IDT_HANDLER 3 /* start the preview handler once input is idle */
 #define IDT_FIND 4 /* debounce full-buffer find scans while typing */
+#define IDT_REVEAL 5 /* deadline for a window kept cloaked while an image decodes */
 
 /* ---------- chrome ids ---------- */
 enum { TB_PREV = 1, TB_NEXT, TB_OPEN, TB_PIN, TB_DEL, TB_MIN, TB_MAX, TB_CLOSE };
@@ -174,6 +175,8 @@ struct PfJob {
     Kind kind;
     Gdiplus::Bitmap* bmp;
     int exifOrient;
+    HBITMAP dib;                /* bmp at its on-screen size */
+    int dibW, dibH, fitW, fitH;
     PdfDoc* pdf;
     int pdfW;
     WCHAR* txt;
@@ -181,6 +184,8 @@ struct PfJob {
     WCHAR path[LONG_PATH];
 };
 static volatile LONG g_pfBusy = 0;
+static HBITMAP g_pfDib = nullptr; /* goes with g_pfBmp */
+static int g_pfDibW = 0, g_pfDibH = 0;
 static int g_navDir = 1; /* last arrow direction: prefetch that neighbour */
 static Gdiplus::Bitmap* g_pfBmp = nullptr;
 static WCHAR* g_pfTxt = nullptr;
@@ -235,6 +240,7 @@ static BOOL  g_wantHandler = FALSE; /* Load(): the file being loaded wants the I
 
 static BOOL  g_uiHold = FALSE;  /* menu/taskdialog open — suppress auto-close */
 static BOOL  g_inShow = FALSE;
+static BOOL  g_cloaked = FALSE; /* shown and focused, but not composed yet */
 static BOOL  g_layoutReady = FALSE; /* line offsets precomputed on worker */
 
 /* cached GDI — avoid CreateFont/Brush every WM_PAINT */
@@ -245,6 +251,7 @@ static HFONT  g_fontDoc = nullptr;   /* rich document body (Calibri 12 pt) */
 static HFONT  g_fontH1 = nullptr;    /* rich heading 1 */
 static HFONT  g_fontH2 = nullptr;    /* rich heading 2 */
 static HFONT  g_fontUi = nullptr;
+static HFONT  g_fontTip = nullptr; /* title info line: smaller than the name */
 static HFONT  g_fontTitle = nullptr;
 static HFONT  g_fontStrip = nullptr;
 static HFONT  g_fontStripB = nullptr;   /* active sheet tab (bold) */
@@ -373,9 +380,11 @@ static HWND   g_tip = nullptr;
 
 /* Reused paint DIB so we do not allocate a full-window bitmap every WM_PAINT. */
 static BackBuffer g_back;
+static BOOL g_fsBar = FALSE; /* fullscreen: metadata line at the bottom edge */
 
 static BOOL StartHandlerIfNeeded(HWND hwnd); /* TRUE = the handler start was kicked now */
 static void QueueCard(const WCHAR* path);
+static void RichCacheClear(); /* rich-row segment widths died with the fonts */
 static BOOL SheetMode();          /* spreadsheet grid mode (Excel-look painter) */
 static BOOL WordLike(const WCHAR* path); /* Word/ODF/RTF: rich document painter */
 static void SheetBuildPrefix();   /* prefix x of the active sheet (SheetColAt) */
@@ -598,6 +607,10 @@ static void EnsurePaintGdi()
     if (!g_fontStrip)
         g_fontStrip = CreateFontW(-MulDiv(12, g_dpi, 96), 0, 0, 0, FW_NORMAL, 0, 0, 0,
             DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    /* the title info line must read as secondary: 12 px under the 14 px name */
+    if (!g_fontTip)
+        g_fontTip = CreateFontW(-MulDiv(12, g_dpi, 96), 0, 0, 0, FW_NORMAL, 0, 0, 0,
+            DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
     if (!g_fontStripB)
         g_fontStripB = CreateFontW(-MulDiv(12, g_dpi, 96), 0, 0, 0, FW_BOLD, 0, 0, 0,
             DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
@@ -613,10 +626,11 @@ static void FreePaintGdi()
 {
     const auto drop = [](auto&... h) { ((DeleteObject(h), h = nullptr), ...); };
     drop(g_fontText, g_fontCell, g_fontCellLink, g_fontDoc, g_fontH1, g_fontH2, g_fontUi, g_fontTitle,
-         g_fontStrip, g_fontStripB, g_fontGlyph, g_fontCap);
+         g_fontStrip, g_fontTip, g_fontStripB, g_fontGlyph, g_fontCap);
     for (auto& row : g_fontRichCache)
         for (auto& f : row)
             drop(f);
+    RichCacheClear(); /* segment widths were measured with the old fonts */
     /* specimen fonts are DPI-scaled too; rebuild them after a monitor change. */
     FontPreviewFontsReset();
     FreeThemeGdi();
@@ -624,6 +638,11 @@ static void FreePaintGdi()
 }
 
 static void InvalidateContent(HWND hwnd);
+/* RTF handed over by the load result; the RichEdit stream-in runs on the next
+   message pass (see WM_DOC_CREATE) instead of inside WM_CONTENT_READY. Lives
+   before 4PeekDocView.inl so DocDestroy can free it on every teardown. */
+static char* g_docRtf = nullptr;
+static size_t g_docRtfN = 0;
 #include "4PeekDocView.inl"
 
 static FileDetails g_det = {};
@@ -631,6 +650,7 @@ static FileDetails g_det = {};
 /* One cache for whatever single picture is on screen (image, handler
    placeholder or card thumbnail). */
 #define IDT_SHARP 0x5348
+#define IDT_FSBAR 0x4653 /* fullscreen info bar auto-hide */
 static ScaledBitmap g_scaled;
 /* first-paint DIB handed over by the load worker (DrawImageFast adopts it) */
 static HBITMAP g_preDib = nullptr;
@@ -669,15 +689,49 @@ static int ImageDecodeEdge()
     return edge;
 }
 
+/* The box AutoFitWindow() will fit the next picture into (0 = it will not). */
+static void ImageFitBox(int* w, int* h)
+{
+    *w = *h = 0;
+    HWND hv = g_hwndViewer;
+    if (!hv || !g_settings.AutoFitImage || g_pinned || g_fs || IsZoomed(hv) || IsIconic(hv)) return;
+    MONITORINFO mi = { sizeof(mi) };
+    if (!GetMonitorInfoW(MonitorFromWindow(hv, MONITOR_DEFAULTTONEAREST), &mi)) return;
+    *w = (mi.rcWork.right - mi.rcWork.left) * 85 / 100;
+    *h = (mi.rcWork.bottom - mi.rcWork.top) * 85 / 100;
+}
+
+/* any thread: the picture scaled to its on-screen size */
+static void PreScale(Gdiplus::Bitmap* b, int fitW, int fitH, double zoom, HBITMAP* dib, int* w, int* h)
+{
+    if (!b) return;
+    const UINT iw = b->GetWidth(), ih = b->GetHeight();
+    if (!iw || !ih) return;
+    /* enlargements are stretched at paint time from a 1:1 DIB */
+    const double s = fitW > 0 && fitH > 0
+        ? MinVal(1.0, MinVal((double)fitW / iw, (double)fitH / ih)) : MinVal(1.0, zoom);
+    const int pw = (int)(iw * s), ph = (int)(ih * s);
+    if (pw > 0 && ph > 0 && (long long)pw * ph <= 16000000LL && BuildScaledDib(dib, b, pw, ph)) {
+        *w = pw; *h = ph;
+    }
+}
+
 static void DrawImageFast(HDC dc, const RECT& cr, int x, int y, int w, int h)
 {
     /* animations change every frame: no cache */
     bool cache = g_animN <= 1;
     /* the worker already built this exact DIB: claim it, no UI resample */
-    if (cache && g_preDib && g_preSrc == g_bmp && g_preW == ScaledBitmap::DibEdge(w, g_bmp->GetWidth())
-        && g_preH == ScaledBitmap::DibEdge(h, g_bmp->GetHeight())) {
+    if (cache && g_preDib && g_preSrc == g_bmp && abs(g_preW - ScaledBitmap::DibEdge(w, g_bmp->GetWidth())) <= 2
+        && abs(g_preH - ScaledBitmap::DibEdge(h, g_bmp->GetHeight())) <= 2) {
         g_scaled.Adopt(g_preDib, g_preW, g_preH, g_bmp);
         g_preDib = nullptr;
+    }
+    /* predicted and painted sizes can differ by a rounding pixel: paint the
+       DIB at its own size instead of resampling the picture again */
+    if (cache && g_scaled.dib && g_scaled.src == g_bmp
+        && abs(g_scaled.w - w) <= 2 && abs(g_scaled.h - h) <= 2) {
+        x += (w - g_scaled.w) / 2; y += (h - g_scaled.h) / 2;
+        w = g_scaled.w; h = g_scaled.h;
     }
     if (cache && !g_scaled.Matches(g_bmp, w, h)) {
         /* zooming or resizing in quick steps: draw rough now, sharpen when it settles */
@@ -748,6 +802,7 @@ static void FreeDib()
 
 static void PrefetchDrop()
 {
+    if (g_pfDib) { DeleteObject(g_pfDib); g_pfDib = nullptr; }
     if (g_pfBmp) { delete g_pfBmp; g_pfBmp = nullptr; }
     if (g_pfTxt) { HeapFree(GetProcessHeap(), 0, g_pfTxt); g_pfTxt = nullptr; }
     PdfClose(g_pfPdf); g_pfPdf = nullptr;
@@ -864,6 +919,7 @@ static void CollectDir(const WCHAR* path)
 /* ---------- async load (window first, decode on worker — Peekie) ---------- */
 
 struct LoadResult {
+    int fitW, fitH; /* ImageFitBox() at queue time */
     LONG gen;
     Kind kind;
     Gdiplus::Bitmap* bmp;
@@ -1222,17 +1278,9 @@ static DWORD WINAPI LoadWorker(LPVOID param)
                becomes one AlphaBlend instead of a UI-thread resample. The
                paint's own formula is mirrored (size * zoom); a resize or zoom
                meanwhile simply mismatches and falls back to the old path. */
-            if (r->bmp && g_hwndViewer) {
-                const double z = MaxVal(0.4, MinVal(4.0, g_zoom));
-                /* enlargements are stretched at paint time from a 1:1 DIB */
-                const int pw = (int)(r->bmp->GetWidth() * MinVal(1.0, z));
-                const int ph = (int)(r->bmp->GetHeight() * MinVal(1.0, z));
-                if (pw > 0 && ph > 0 && (long long)pw * ph <= 16000000LL &&
-                    BuildScaledDib(&r->preDib, r->bmp, pw, ph)) {
-                    r->preW = pw;
-                    r->preH = ph;
-                }
-            }
+            if (r->bmp && g_hwndViewer)
+                PreScale(r->bmp, r->fitW, r->fitH, MaxVal(0.4, MinVal(4.0, g_zoom)),
+                         &r->preDib, &r->preW, &r->preH);
         } else if (plain && LoadTextFile(r->path, &r->txt, &r->txtN, r->fmt, _countof(r->fmt))) {
             r->kind = K_TEXT;
             TextPrecomputeLines(r->txt, r->txtN, r->path,
@@ -1329,6 +1377,7 @@ static DWORD WINAPI PrefetchWorker(LPVOID param)
                 ApplyExifOrientation(j->exifOrient, j->bmp);
                 ToPargb(&j->bmp);
                 j->kind = K_IMAGE;
+                PreScale(j->bmp, j->fitW, j->fitH, 1.0, &j->dib, &j->dibW, &j->dibH);
             } else {
                 j->kind = K_NONE;
             }
@@ -1359,7 +1408,7 @@ static DWORD WINAPI PrefetchWorker(LPVOID param)
             }
             /* Even when the full image/text/pdf was prefetched, still warm the
                quick thumbnail so hover and the first placeholder stay free. */
-            warm = _wcsdup(j->path);
+            if (!j->bmp) warm = _wcsdup(j->path);
         }
     }
 
@@ -1367,6 +1416,7 @@ static DWORD WINAPI PrefetchWorker(LPVOID param)
     if (!(viewer && (j->bmp || j->txt || j->pdf) &&
           PostMessageW(viewer, WM_PREFETCH_READY, 0, (LPARAM)j))) {
         PdfClose(j->pdf);
+        if (j->dib) DeleteObject(j->dib);
         delete j->bmp;
         if (j->txt) HeapFree(GetProcessHeap(), 0, j->txt);
         HeapFree(GetProcessHeap(), 0, j);
@@ -1411,6 +1461,7 @@ static void KickPrefetch()
     PfJob* j = (PfJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(PfJob));
     if (!j) { InterlockedExchange(&g_pfBusy, 0); return; }
     j->gen = LoadGeneration();
+    ImageFitBox(&j->fitW, &j->fitH);
     {
         RECT cr = ContentRect(g_hwndViewer);
         j->pdfW = PdfPageWidth(cr, g_dpi);
@@ -1475,6 +1526,7 @@ static void TextInvalidateLayout()
        Full rebuild is reserved for TextFreeLayoutPool / new content. */
     g_rowsTotal = 0;
     g_layoutDirty = TRUE;
+    RichCacheClear(); /* rows moved: cached widths belong to the old layout */
 }
 
 static void TextFreeLayoutPool()
@@ -2008,9 +2060,11 @@ static void AutoFitWindow(HWND hwnd)
 
     int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - w) / 2;
     int y = mi.rcWork.top  + ((mi.rcWork.bottom - mi.rcWork.top) - h) / 2;
-    SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
     g_imageRect = { x, y, x + w, y + h };
     FitToWindow(hwnd);
+    if (!g_cloaked && IsWindowVisible(hwnd))
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
 }
 
 /* ---------- tooltip (Peek hover metadata) ---------- */
@@ -2029,8 +2083,9 @@ static void TipsEnsure(HWND hwnd)
     TOOLINFO ti = { sizeof(ti) };
     ti.hwnd = hwnd;
     ti.uFlags = TTF_SUBCLASS;
+    /* 20 was the content tooltip, now drawn in the title bar */
     static const int ids[] = { TB_PREV, TB_NEXT, TB_OPEN, TB_PIN, TB_DEL,
-                               TB_MIN, TB_MAX, TB_CLOSE, 20, 21, 22 };
+                               TB_MIN, TB_MAX, TB_CLOSE, 21, 22 };
     for (int id : ids) {
         ti.uId = id;
         ti.rect = { 0, 0, 0, 0 };
@@ -2080,28 +2135,32 @@ static void TipsUpdate(HWND hwnd)
                     wcsncpy_s(s_tyPath, g_path, _TRUNCATE);
                 }
                 wcsncpy_s(tyS, s_ty, _TRUNCATE);
+                /* facts first, then the path appended bounded: swprintf_s
+                   treats an over-long output as an error (very long paths
+                   would empty the whole line) */
                 if (g_kind == K_FOLDER)
-                    swprintf_s(g_tipMeta, L"%llu %s \x2022 %s",
-                               (unsigned long long)(g_fldFiles + g_fldDirs), Tr(L"Items"), g_path);
+                    swprintf_s(g_tipMeta, L"%llu %s \x2022 ",
+                               (unsigned long long)(g_fldFiles + g_fldDirs), Tr(L"Items"));
                 else if (g_vinfo.desc[0])
-                    swprintf_s(g_tipMeta, L"%s \x2022 %s: %s \x2022 %s: %s \x2022 %s: %s \x2022 %s",
+                    swprintf_s(g_tipMeta, L"%s \x2022 %s: %s \x2022 %s: %s \x2022 %s: %s \x2022 ",
                                g_vinfo.desc, Tr(L"Type"), tyS, Tr(L"Size"), szS,
-                               Tr(L"Modified"), dtS, g_path);
+                               Tr(L"Modified"), dtS);
                 else
-                    swprintf_s(g_tipMeta, L"%s: %s \x2022 %s: %s \x2022 %s: %s \x2022 %s",
+                    swprintf_s(g_tipMeta, L"%s: %s \x2022 %s: %s \x2022 %s: %s \x2022 ",
                                Tr(L"Type"), tyS, Tr(L"Size"), szS,
-                               Tr(L"Modified"), dtS, g_path);
+                               Tr(L"Modified"), dtS);
+                wcsncat_s(g_tipMeta, g_path, _TRUNCATE);
                 if (g_fmtInfo[0]) {
                     wcsncat_s(g_tipMeta, L" \x2022 ", _TRUNCATE);
                     wcsncat_s(g_tipMeta, g_fmtInfo, _TRUNCATE);
                 } else if (g_sheet) {
                     const int si = MinVal(g_sheetIdx, 15);
                     WCHAR shS[160];
-                    swprintf_s(shS, L"%s: %d \u00B7 %d \u00D7 %d \x2022 ", Tr(L"Sheets"),
+                    swprintf_s(shS, L"%s: %d \u00B7 %d \u00D7 %d", Tr(L"Sheets"),
                                (int)g_sheet->names.size(), g_sheet->Rows(si),
                                g_sheet->Rows(si) ? g_sheet->Cols(si, 0) : 0);
+                    wcsncat_s(g_tipMeta, L" \x2022 ", _TRUNCATE);
                     wcsncat_s(g_tipMeta, shS, _TRUNCATE);
-                    wcsncat_s(g_tipMeta, g_path, _TRUNCATE);
                 }
             } else g_tipMeta[0] = 0;
         }
@@ -2373,7 +2432,7 @@ static void DrawTitleBar(HDC dc, HWND hwnd)
 
     /* line 2 — the old content tooltip (type · size · modified · path) */
     if (!g_fs && g_tipMeta[0]) {
-        HFONT of2 = (HFONT)SelectObject(dc, g_fontUi);
+        HFONT of2 = (HFONT)SelectObject(dc, g_fontTip);
         COLORREF oc2 = SetTextColor(dc, ThemeDim());
         RECT ir = { g_rcTitle.left, g_tbH / 2, g_rcTitle.right, g_tbH };
         DrawTextW(dc, g_tipMeta, -1, &ir,
@@ -2832,6 +2891,84 @@ static inline void StyledApply(WCHAR c, UINT& f, int& color)
 
 /* one styled segment at exact column x; *cols advances by painted chars */
 
+/* Segment cache for the rich painter: RichPaintRow measured every segment
+   after drawing it, and DrawFindRectsRich re-measured whole prefixes twice
+   per find hit — scrolling a Word/ODT/RTF re-measured every visible segment
+   every frame. Widths are captured on the first paint of a row; cleared by
+   TextInvalidateLayout (re-layout) and FreePaintGdi (fonts, DPI, theme). */
+struct RichSeg { int start, len, w; unsigned char fi, col; };
+static struct {
+    int off = -1, len = -1, kind = -1, c0 = -1, nSeg = 0;
+    UINT f0 = 0;
+    RichSeg s[24];
+} g_richCache[96];
+static void RichCacheClear()
+{
+    for (auto& e : g_richCache) { e.off = -1; e.nSeg = 0; }
+}
+
+/* split one styled row into segments (no DC, no measurement) — 0 when the
+   row has more runs than the cache holds (caller falls back) */
+static int RichSegments(const WCHAR* line, int rowLen, UINT f0, int c0,
+                        RichSeg* out, int maxSegs)
+{
+    UINT f = f0;
+    int color = c0;
+    int n = 0, seg = -1, segLen = 0;
+    unsigned char sf = 0, sc = 0;
+    bool over = false;
+    const auto flush = [&]() {
+        if (!segLen) return;
+        if (n >= maxSegs) { segLen = 0; over = true; return; }
+        out[n].start = seg;
+        out[n].len = segLen;
+        out[n].w = 0;
+        out[n].fi = sf;
+        out[n].col = sc;
+        ++n;
+        segLen = 0;
+    };
+    for (int i = 0; i < rowLen; ++i) {
+        const WCHAR c = line[i];
+        if (StyledMark(c)) { flush(); StyledApply(c, f, color); continue; }
+        if (segLen && (f != (UINT)sf || color != sc)) flush();
+        if (!segLen) { seg = i; sf = (unsigned char)f; sc = (unsigned char)color; }
+        ++segLen;
+    }
+    flush();
+    return over ? 0 : n;
+}
+
+static BOOL RichCacheHit(int rowOff, int rowLen, int kind, UINT f0, int c0)
+{
+    const auto& ce = g_richCache[(size_t)rowOff % 96];
+    return ce.off == rowOff && ce.len == rowLen && ce.kind == kind
+        && ce.f0 == f0 && ce.c0 == c0 && ce.nSeg > 0;
+}
+
+/* pixel width of a rich-row prefix: cached full segments plus one partial
+   measurement at the boundary, instead of the whole prefix */
+static int RichWidthTo(HDC dc, const WCHAR* line, int rowOff, int rowLen,
+                       int kind, UINT f0, int c0, int upto)
+{
+    if (!RichCacheHit(rowOff, rowLen, kind, f0, c0))
+        return RichMeasure(dc, line, kind, f0, c0, rowOff, upto);
+    const auto& ce = g_richCache[(size_t)rowOff % 96];
+    int w = 0;
+    for (int k = 0; k < ce.nSeg; ++k) {
+        const RichSeg& s = ce.s[k];
+        if (s.start + s.len <= upto) { w += s.w; continue; }
+        if (s.start >= upto) break;
+        HFONT of = (HFONT)SelectObject(dc, RichFont(kind, s.fi));
+        SIZE sz;
+        GetTextExtentPoint32W(dc, line + s.start, upto - s.start, &sz);
+        SelectObject(dc, of);
+        w += sz.cx;
+        break;
+    }
+    return w;
+}
+
 /* Ctrl+F rects over a rich row: prefixes measured in pixels; matches are
    bounded by two binary searches over their sorted offsets */
 static void DrawFindRectsRich(HDC dc, const RECT& cr, const WCHAR* line, int rowOff,
@@ -2845,8 +2982,8 @@ static void DrawFindRectsRich(HDC dc, const RECT& cr, const WCHAR* line, int row
         const int a = g_findOff[k] - rowOff;
         const int b = MinVal(rowLen, g_findOff[k] + g_findN - rowOff);
         if (b <= a) continue;
-        RECT rr = { x0 + RichMeasure(dc, line, kind, f0, c0, rowOff, a),
-                    y, x0 + RichMeasure(dc, line, kind, f0, c0, rowOff, b),
+        RECT rr = { x0 + RichWidthTo(dc, line, rowOff, rowLen, kind, f0, c0, a),
+                    y, x0 + RichWidthTo(dc, line, rowOff, rowLen, kind, f0, c0, b),
                     y + h };
         FillRect(dc, &rr, (k == g_findCur) ? g_brFindCur : g_brFindBg);
     }
@@ -3063,37 +3200,41 @@ static int RichMeasure(HDC dc, const WCHAR* line, int kind, UINT f0, int color0,
     return w;
 }
 
-/* paint one visual row at pixel y */
-static void RichPaintRow(HDC dc, const RECT& cr, int y, const WCHAR* line,
+/* paint one visual row at pixel y; widths come from the segment cache after
+   the first paint of the row */
+static void RichPaintRow(HDC dc, const RECT& cr, int y, const WCHAR* line, int rowOff,
                          int rowLen, int kind, UINT f0, int c0)
 {
-    UINT f = f0;
-    int color = c0;
     int x = cr.left + MulDiv(12, g_dpi, 96);
-    int seg = -1, segLen = 0, sf = 0, sc = 0;
-    const auto flush = [&]() {
-        if (!segLen) return;
-        HFONT of = (HFONT)SelectObject(dc, RichFont(kind, (UINT)sf));
-        SetTextColor(dc, sc == 1 ? ThemeAccent() : sc == 2 ? ThemeDim() : ThemeFg());
-        TextOutW(dc, x, y, line + seg, segLen);
+    auto& ce = g_richCache[(size_t)rowOff % 96];
+    if (RichCacheHit(rowOff, rowLen, kind, f0, c0)) {
+        for (int k = 0; k < ce.nSeg; ++k) {
+            const RichSeg& s = ce.s[k];
+            HFONT of = (HFONT)SelectObject(dc, RichFont(kind, s.fi));
+            SetTextColor(dc, s.col == 1 ? ThemeAccent() : s.col == 2 ? ThemeDim() : ThemeFg());
+            TextOutW(dc, x, y, line + s.start, s.len);
+            x += s.w;
+            SelectObject(dc, of);
+        }
+        return;
+    }
+    RichSeg segs[32];
+    const int nSeg = RichSegments(line, rowLen, f0, c0, segs, 32);
+    if (nSeg <= 0) return;
+    for (int k = 0; k < nSeg; ++k) {
+        HFONT of = (HFONT)SelectObject(dc, RichFont(kind, segs[k].fi));
+        SetTextColor(dc, segs[k].col == 1 ? ThemeAccent() : segs[k].col == 2 ? ThemeDim() : ThemeFg());
+        TextOutW(dc, x, y, line + segs[k].start, segs[k].len);
         SIZE sz;
-        GetTextExtentPoint32W(dc, line + seg, segLen, &sz);
+        GetTextExtentPoint32W(dc, line + segs[k].start, segs[k].len, &sz);
+        segs[k].w = sz.cx;
         x += sz.cx;
         SelectObject(dc, of);
-        segLen = 0;
-    };
-    for (int i = 0; i < rowLen; ++i) {
-        const WCHAR c = line[i];
-        if (StyledMark(c)) {
-            flush();
-            StyledApply(c, f, color);
-            continue;
-        }
-        if (segLen && (f != (UINT)sf || color != sc)) flush();
-        if (!segLen) { seg = i; sf = (int)f; sc = color; }
-        ++segLen;
     }
-    flush();
+    if (nSeg <= 24) { /* remember the widths for the next paint of this row */
+        ce.off = rowOff; ce.len = rowLen; ce.kind = kind; ce.f0 = f0; ce.c0 = c0; ce.nSeg = nSeg;
+        for (int k = 0; k < nSeg; ++k) ce.s[k] = segs[k];
+    }
 }
 
 /* Excel tints the header cell of the active row/column with the green */
@@ -3397,7 +3538,7 @@ static void PaintContent(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& 
                 if (y >= cr.bottom) break;
                 if (y + rw.h < cr.top) continue;
                 DrawFindRectsRich(mem, cr, g_txt, rw.off, rw.len, rw.kind, rw.f0, rw.c0, y, rw.h);
-                RichPaintRow(mem, cr, y, g_txt + rw.off, rw.len, rw.kind, rw.f0, rw.c0);
+                RichPaintRow(mem, cr, y, g_txt + rw.off, rw.off, rw.len, rw.kind, rw.f0, rw.c0);
             }
             if (g_findOn) DrawFindBar(mem, cr);
         } else { /* layout failed: plain blob */
@@ -3515,6 +3656,28 @@ static void Paint(HWND hwnd)
     RECT hit; /* out-param required by the API — only the boolean is used */
     if (IntersectRect(&hit, &cr, &ps.rcPaint))
         PaintContent(mem, hwnd, cr, ps);
+
+    /* fullscreen: the metadata (old tooltip) rides at the bottom edge while
+       the cursor moves — re-applied on every dirty band so scrolls never
+       erase it */
+    if (g_fs && g_fsBar) {
+        TipsUpdate(hwnd);
+        if (g_tipMeta[0]) {
+            const int bh = MulDiv(28, g_dpi, 96);
+            RECT bar = { cr.left, cr.bottom - bh, cr.right, cr.bottom };
+            RECT vis;
+            if (IntersectRect(&vis, &bar, &ps.rcPaint)) {
+                FillRect(mem, &bar, g_brBg);
+                RECT line = { bar.left, bar.top, bar.right, bar.top + 1 };
+                FillRect(mem, &line, g_brBorder);
+                SetTextColor(mem, ThemeDim());
+                HFONT ofb = (HFONT)SelectObject(mem, g_fontTip);
+                DrawTextW(mem, g_tipMeta, -1, &bar,
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                SelectObject(mem, ofb);
+            }
+        }
+    }
 
     /* bars only repaint when the dirty region actually covers them */
     if (!g_fs && ps.rcPaint.top < g_tbH + 1)
@@ -3753,6 +3916,7 @@ static void ToggleFullscreen(HWND hwnd)
             st | WS_THICKFRAME | WS_CAPTION | WS_SYSMENU
               | WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
         g_fs = FALSE;
+        if (g_fsBar) { g_fsBar = FALSE; KillTimer(hwnd, IDT_FSBAR); }
         SetWindowPlacement(hwnd, &g_fsPrev);
         SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED
@@ -3883,8 +4047,13 @@ static void ApplyLoadResult(LoadResult* r)
     }
     if (r->rtf) {
         g_docPageTw = r->pageTw; g_docMarTw = r->marTw;
-        if (!DocCreate(g_hwndViewer, r->rtf, r->rtfN)) g_kind = K_FALLBACK;
-        HeapFree(GetProcessHeap(), 0, r->rtf);
+        /* hand the RTF to the next message pass: the placeholder paints now
+           (ContentLoaded below), and the stream-in — which decodes every
+           picture — stops blocking the UI thread on image-heavy documents */
+        g_docRtf = (char*)r->rtf;
+        g_docRtfN = r->rtfN;
+        r->rtf = nullptr; /* ownership moved; FreeLoadResult's rtf is gone */
+        PostMessageW(g_hwndViewer, WM_DOC_CREATE, 0, 0);
     }
     HeapFree(GetProcessHeap(), 0, r);
     /* native view failed: hand over to the system handler */
@@ -3941,10 +4110,24 @@ static void SetViewerFileIcon(HWND hwnd, const WCHAR* path, BOOL lister)
     }
 }
 
+/* Paint the final frame while still cloaked, then let DWM compose it: the
+   window appears once, already at its size and with its picture. */
+static void Reveal(HWND hwnd)
+{
+    if (!g_cloaked || !hwnd) return;
+    g_cloaked = FALSE;
+    KillTimer(hwnd, IDT_REVEAL);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    const BOOL off = FALSE;
+    DwmSetWindowAttribute(hwnd, 13 /* DWMWA_CLOAK */, &off, sizeof(off));
+}
+
 /* One place for everything that happens once content is on screen. */
 static void ContentLoaded(HWND hwnd)
 {
-    ImageCacheDrop(); /* a new bitmap may reuse the old address */
+    /* a new bitmap may reuse the old address. Only the painted cache: the
+       worker's pre-scaled DIB belongs to this content (FreeContent drops it) */
+    g_scaled.Drop();
     if (!hwnd) return;
     g_loading = FALSE;
     SetViewerFileIcon(hwnd, g_path, g_kind == K_FOLDER);
@@ -3960,6 +4143,7 @@ static void ContentLoaded(HWND hwnd)
     /* one paint now — avoids a blank frame then a late layout hitch */
     if (g_kind == K_TEXT && (g_txt || g_sheet))
         UpdateWindow(hwnd);
+    Reveal(hwnd);
 }
 
 static void FreeList()
@@ -4043,11 +4227,11 @@ static void LoadZipCard(const WCHAR* path)
         if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
             FileReadCache cache = {};
             if (FileReadCacheInit(&cache, h, (unsigned long long)sz.QuadPart)) {
-                OoxZipEntries(ReadAtFile, &cache, (unsigned long long)sz.QuadPart, v);
+                OoxZipEntriesPath(path, ReadAtFile, &cache, (unsigned long long)sz.QuadPart, v);
                 FileReadCacheDestroy(&cache);
             } else {
                 /* Allocation failure: retain correct behaviour without caching. */
-                OoxZipEntries([](void* c, unsigned long long off, void* dst, size_t n) -> bool {
+                OoxZipEntriesPath(path, [](void* c, unsigned long long off, void* dst, size_t n) -> bool {
                     LARGE_INTEGER p; p.QuadPart = (LONGLONG)off;
                     if (!SetFilePointerEx((HANDLE)c, p, nullptr, FILE_BEGIN)) return false;
                     BYTE* b = (BYTE*)dst; size_t done = 0;
@@ -4210,6 +4394,10 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
             g_scrollY = PdfStartScrollY(g_pdf, PdfPageWidth(cr, g_dpi));
         }
         g_bmp = preBmp;
+        if (preBmp && g_pfDib) { /* FreeContent() above emptied g_preDib */
+            g_preDib = g_pfDib; g_preW = g_pfDibW; g_preH = g_pfDibH; g_preSrc = preBmp;
+        } else if (g_pfDib) DeleteObject(g_pfDib);
+        g_pfDib = nullptr;
         g_txt = preTxt;
         g_txtN = preTxtN;
         g_pfBmp = nullptr;
@@ -4231,6 +4419,7 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
     r->gen = LoadGeneration();
     r->kind = kind;
     r->meta = currentMeta;
+    ImageFitBox(&r->fitW, &r->fitH);
     if (kind == K_PDF) {
         RECT cr = { 0, 0, 900, 700 };
         if (hv) { MetricsUpdate(hv); cr = ContentRect(hv); }
@@ -4508,7 +4697,13 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_TIMER:
+        if (wp == IDT_REVEAL) { Reveal(hwnd); return 0; }
         if (wp == IDT_SHARP) { KillTimer(hwnd, IDT_SHARP); InvalidateContent(hwnd); return 0; }
+        if (wp == IDT_FSBAR) {
+            KillTimer(hwnd, IDT_FSBAR);
+            if (g_fsBar) { g_fsBar = FALSE; InvalidateContent(hwnd); }
+            return 0;
+        }
         if (wp == IDT_ANIM && g_animN > 1 && g_bmp && g_animDelays) {
             g_animI = (g_animI + 1) % g_animN;
             GUID dim = Gdiplus::FrameDimensionTime;
@@ -4807,6 +5002,13 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             return 0;
         }
+        if (g_fs) { /* the info bar shows while the cursor moves, hides idle */
+            const RECT cr = ContentRect(hwnd);
+            if (pt.x >= cr.left && pt.x < cr.right && pt.y >= cr.top && pt.y < cr.bottom) {
+                if (!g_fsBar) { g_fsBar = TRUE; InvalidateContent(hwnd); }
+                SetTimer(hwnd, IDT_FSBAR, 1500, nullptr);
+            }
+        }
         int hb = (pt.y < g_tbH && !g_fs) ? TitleButtonAt(hwnd, pt) : -1;
         int hc = -1, hz = -1;
         if (InStrip(pt)) {
@@ -4833,6 +5035,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (g_hdrHot >= 0 || g_crumbHot >= 0) { g_hdrHot = g_crumbHot = -1; InvalidateContent(hwnd); }
         InvalidateTitleBand(hwnd);
         InvalidateBarIfAny(hwnd);
+        if (g_fsBar) { g_fsBar = FALSE; KillTimer(hwnd, IDT_FSBAR); InvalidateContent(hwnd); }
         return 0;
     }
 
@@ -4954,6 +5157,19 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         ApplyLoadResult((LoadResult*)lp);
         return 0;
 
+    case WM_DOC_CREATE: {
+        /* deferred RTF stream-in (EM_STREAMIN decodes every picture): the
+           viewer showed the placeholder frame first, input stayed live */
+        char* rtf = g_docRtf;
+        g_docRtf = nullptr;
+        if (rtf) {
+            if (!DocCreate(hwnd, rtf, g_docRtfN)) g_kind = K_FALLBACK;
+            HeapFree(GetProcessHeap(), 0, rtf);
+            if (g_kind == K_FALLBACK) InvalidateContent(hwnd);
+        }
+        return 0;
+    }
+
     case WM_THUMB_READY: {
         ThumbUp* u = (ThumbUp*)lp;
         if (u->gen == LoadGeneration() && !g_loading) {
@@ -5026,12 +5242,15 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             if (g_pfBmp) { delete g_pfBmp; g_pfBmp = nullptr; }
             if (g_pfTxt) { HeapFree(GetProcessHeap(), 0, g_pfTxt); g_pfTxt = nullptr; }
             g_pfBmp = r->bmp;
+            if (g_pfDib) DeleteObject(g_pfDib);
+            g_pfDib = r->dib; g_pfDibW = r->dibW; g_pfDibH = r->dibH;
             g_pfTxt = r->txt;
             g_pfTxtN = r->txtN;
             g_pfKind = r->kind;
             wcsncpy_s(g_pfPath, r->path, _TRUNCATE);
         } else {
             PdfClose(r->pdf);
+            if (r->dib) DeleteObject(r->dib);
             delete r->bmp;
             if (r->txt) HeapFree(GetProcessHeap(), 0, r->txt);
         }
@@ -5138,6 +5357,13 @@ void ViewerShow(const WCHAR* path)
         DwmSetWindowAttribute(hwnd, 13 /* DWMWA_CLOAK */, &cloak, sizeof(cloak));
     SetWindowPos(hwnd, after, x, y, w, h, SWP_SHOWWINDOW | SWP_NOCOPYBITS);
     ShowWindow(hwnd, SW_SHOW);
+    /* An image that will resize the window stays cloaked until it is decoded
+       (or 350 ms, so a slow file still gets a window quickly). */
+    if (cloak && g_settings.AutoFitImage && !g_pinned && IsCoreImageExt(path)) {
+        g_cloaked = TRUE;
+        SetTimer(hwnd, IDT_REVEAL, 350, nullptr);
+        cloak = FALSE; /* Reveal() removes it */
+    }
     if (cloak) {
         SetViewerFileIcon(hwnd, path, FALSE);
         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW);
@@ -5178,6 +5404,12 @@ void ViewerHide()
     g_hotBtn = -1; g_pressBtn = -1; g_hotChip = -1; g_hotZoom = -1;
     g_panning = FALSE;
     if (g_hwndViewer) ShowWindow(g_hwndViewer, SW_HIDE);
+    if (g_cloaked) { /* closed before the picture arrived */
+        g_cloaked = FALSE;
+        KillTimer(g_hwndViewer, IDT_REVEAL);
+        const BOOL off = FALSE;
+        DwmSetWindowAttribute(g_hwndViewer, 13 /* DWMWA_CLOAK */, &off, sizeof(off));
+    }
     HookSetOpen(FALSE); /* before unloading a handler, which can take a while */
     FreeContent();
     FreeFiles();

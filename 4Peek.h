@@ -67,7 +67,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-#define APP_VERSION     L"1.55"
+#define APP_VERSION     L"1.60"
 #define APP_NAME        L"4Peek"
 #define APP_AUTHOR      L"Javier Guti\u00E9rrez Chamorro"
 #define APP_YEAR        L"2026"
@@ -98,6 +98,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 #define WM_PDF_PAGE     (WM_APP + 12)  /* 4PeekPdf.cpp: a page finished rendering */
 #define WM_THUMB_READY  (WM_APP + 13)  /* slow Shell thumbnail, after the quick result */
 #define WM_APP_SET_NOTE (WM_APP + 14)  /* hover thread: tray tooltip note (lp = heap string) */
+#define WM_DOC_CREATE   (WM_APP + 15)  /* stream the pending RTF into the RichEdit (g_docRtf) */
 
 #define ID_TRAY_QUIT    1001
 #define ID_TRAY_ABOUT   1003

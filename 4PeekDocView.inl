@@ -90,6 +90,9 @@ static LRESULT CALLBACK DocSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT
 
 static void DocDestroy()
 {
+    /* a pending deferred stream-in belongs to a document that is going away */
+    if (g_docRtf) { HeapFree(GetProcessHeap(), 0, g_docRtf); g_docRtf = nullptr; }
+    g_docRtfN = 0;
     if (g_hDoc) { DestroyWindow(g_hDoc); g_hDoc = nullptr; }
 }
 

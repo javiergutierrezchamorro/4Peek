@@ -52,6 +52,9 @@ static int    g_hvTicks = 0;
 static HANDLE  g_hvThread = nullptr;
 static HANDLE  g_hvRetired = nullptr; /* thread still draining its last COM call */
 static DWORD   g_hvTid = 0;
+static HANDLE  g_hvWork = nullptr;    /* thumbnail STA thread, COM up once */
+static HANDLE  g_hvWorkRetired = nullptr;
+static DWORD   g_hvWorkTid = 0;
 static UINT_PTR g_hvTimer = 0;
 static UINT    g_hvPeriod = 100; /* adaptive: 100 ms busy, 250 ms idle */
 static IUIAutomation* g_hvUia = nullptr;      /* cached for the thread's life */
@@ -61,7 +64,10 @@ static IShellWindows* g_hvShell = nullptr;
 static SRWLOCK g_hvLock = SRWLOCK_INIT;
 static WCHAR   g_hvShared[LONG_PATH] = {};
 
-#define HVM_HIDE (WM_APP + 100)
+#define HVM_HIDE  (WM_APP + 100)
+#define HVM_WORK  (WM_APP + 101) /* hover thumbnail job (lp = HoverResult*) */
+
+static void HvQueueWork(HoverResult* r); /* persistent thumbnail STA (below) */
 
 static void HvPublish(const WCHAR* path)
 {
@@ -424,13 +430,15 @@ static IUIAutomationCacheRequest* g_hvCacheReq = nullptr;
 static IUIAutomationCondition* g_hvCondName = nullptr; /* AutomationId = System.ItemNameDisplay */
 static IUIAutomationCondition* g_hvCondText = nullptr; /* ControlType = Text */
 static IUIAutomationCondition* g_hvCondRow = nullptr;  /* ListItem | DataItem | Custom */
+static IUIAutomationTreeWalker* g_hvWalker = nullptr;  /* raw walker, thread lifetime */
 
 static void HvUiaFreeShared()
 {
-    if (g_hvCondRow)  { g_hvCondRow->Release();  g_hvCondRow = nullptr; }
-    if (g_hvCondText) { g_hvCondText->Release(); g_hvCondText = nullptr; }
-    if (g_hvCondName) { g_hvCondName->Release(); g_hvCondName = nullptr; }
-    if (g_hvCacheReq) { g_hvCacheReq->Release(); g_hvCacheReq = nullptr; }
+    if (g_hvWalker)    { g_hvWalker->Release();    g_hvWalker = nullptr; }
+    if (g_hvCondRow)   { g_hvCondRow->Release();   g_hvCondRow = nullptr; }
+    if (g_hvCondText)  { g_hvCondText->Release();  g_hvCondText = nullptr; }
+    if (g_hvCondName)  { g_hvCondName->Release();  g_hvCondName = nullptr; }
+    if (g_hvCacheReq)  { g_hvCacheReq->Release();  g_hvCacheReq = nullptr; }
 }
 
 static BOOL HvUiaEnsureShared()
@@ -441,7 +449,8 @@ static BOOL HvUiaEnsureShared()
     if (FAILED(g_hvUia->CreateCacheRequest(&g_hvCacheReq)) || !g_hvCacheReq) return FALSE;
     static const PROPERTYID props[] = {
         UIA_NamePropertyId, UIA_ControlTypePropertyId, UIA_AutomationIdPropertyId,
-        UIA_BoundingRectanglePropertyId, UIA_ValueValuePropertyId
+        UIA_BoundingRectanglePropertyId, UIA_ValueValuePropertyId,
+        UIA_NativeWindowHandlePropertyId
     };
     for (const PROPERTYID p : props)
         if (FAILED(g_hvCacheReq->AddProperty(p))) { HvUiaFreeShared(); return FALSE; }
@@ -521,6 +530,16 @@ static BOOL HvElRect(IUIAutomationElement* el, RECT* rc)
         && rc->right > rc->left && rc->bottom > rc->top;
 }
 
+/* stable per-list key for the miss throttle, read from the cache when the
+   element came through the batched fetch */
+static DWORD_PTR HvElHwnd(IUIAutomationElement* el)
+{
+    UIA_HWND uh = {};
+    if (FAILED(el->get_CachedNativeWindowHandle(&uh)) || !uh)
+        el->get_CurrentNativeWindowHandle(&uh);
+    return (DWORD_PTR)uh;
+}
+
 /* Value pattern's value (the name cell text), cached first, then current.
    The generic property reads are methods (no get_ prefix): GetCachedPropertyValue. */
 static BOOL HvElValue(IUIAutomationElement* el, VARIANT* val)
@@ -543,7 +562,9 @@ static HRESULT HvElFindAll(IUIAutomationElement* el, TreeScope scope,
 static HRESULT HvElFindFirst(IUIAutomationElement* el, TreeScope scope,
                              IUIAutomationCondition* cond, IUIAutomationElement** out)
 {
-    if (g_hvCacheReq && SUCCEEDED(el->FindFirstBuildCache(scope, cond, g_hvCacheReq, out)) && *out) return S_OK;
+    /* one call: a cache miss (empty result) must not pay a second subtree
+       walk through the uncached FindFirst */
+    if (g_hvCacheReq) return el->FindFirstBuildCache(scope, cond, g_hvCacheReq, out);
     return el->FindFirst(scope, cond, out);
 }
 
@@ -704,9 +725,7 @@ static BOOL HvRowAt(IUIAutomationElement* list, POINT pt, WCHAR* item, size_t ic
        back the row itself through the climb), so the card path is unaffected. */
     static DWORD_PTR s_list = 0;
     static DWORD s_miss = 0;
-    UIA_HWND uh = {}; /* the API takes UIA_HWND*, not HWND* */
-    list->get_CurrentNativeWindowHandle(&uh);
-    const DWORD_PTR lh = (DWORD_PTR)uh;
+    const DWORD_PTR lh = HvElHwnd(list);
     if (lh && lh == s_list && GetTickCount() - s_miss < 1000) return FALSE;
     BOOL ok = FALSE;
     if (HvUiaEnsureShared()) {
@@ -748,10 +767,13 @@ static BOOL HvItemAtUia(POINT pt, WCHAR* item, size_t icch, int* index, WCHAR* h
         el = nullptr;
     if (!el && FAILED(g_hvUia->ElementFromPoint(pt, &el))) return FALSE;
 
-    IUIAutomationTreeWalker* walker = nullptr;
-    /* Raw walker sees more of the Details-view hierarchy than Control walker. */
-    if (FAILED(g_hvUia->get_RawViewWalker(&walker)) || !walker)
-        g_hvUia->get_ControlViewWalker(&walker);
+    IUIAutomationTreeWalker* walker = g_hvWalker;
+    if (!walker) {
+        /* Raw walker sees more of the Details-view hierarchy than Control walker. */
+        if (FAILED(g_hvUia->get_RawViewWalker(&walker)) || !walker)
+            g_hvUia->get_ControlViewWalker(&walker);
+        g_hvWalker = walker; /* thread lifetime: released with the shared UIA state */
+    }
 
     BOOL ok = FALSE;
     /* the hit is usually the text, icon or column cell inside the row.
@@ -788,7 +810,6 @@ static BOOL HvItemAtUia(POINT pt, WCHAR* item, size_t icch, int* index, WCHAR* h
         el = parent;
     }
     if (el) el->Release();
-    if (walker) walker->Release();
     return ok && item[0];
 }
 
@@ -860,13 +881,39 @@ static DWORD WINAPI HvWorker(LPVOID param)
             u->gen = gen0;
             u->stage = 1;
             wcscpy_s(u->path, nextPath);
-            if (!QueueUserWorkItem(HvWorker, u, WT_EXECUTEDEFAULT))
-                HvWorker(u); /* still on a worker thread, never the UI thread */
+            HvQueueWork(u); /* frees the job itself on failure */
         }
     }
 
     if (SUCCEEDED(co)) CoUninitialize();
     return 0;
+}
+
+/* One persistent STA thread for the thumbnail jobs: QueueUserWorkItem could
+   land on a different pool thread each time, so every card paid two apartment
+   bring-ups (stage 0 + stage 1). COM comes up once for the thread's life. */
+static DWORD WINAPI HvWorkThread(LPVOID ready)
+{
+    HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    MSG msg;
+    PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE); /* create the queue */
+    SetEvent((HANDLE)ready);
+    if (SUCCEEDED(co)) {
+        while (GetMessageW(&msg, nullptr, 0, 0) > 0)
+            if (!msg.hwnd && msg.message == HVM_WORK && msg.lParam)
+                HvWorker((HoverResult*)msg.lParam);
+        CoUninitialize();
+    }
+    return 0;
+}
+
+/* queue a job; on any failure the job is freed here (never leaked, never
+   touched again — ownership rules of HoverResult stay unchanged) */
+static void HvQueueWork(HoverResult* r)
+{
+    if (!r) return;
+    if (!g_hvWork || !PostThreadMessageW(g_hvWorkTid, HVM_WORK, 0, (LPARAM)r))
+        HeapFree(GetProcessHeap(), 0, r);
 }
 
 /* ---------- card window ---------- */
@@ -1024,10 +1071,7 @@ static void HvShow(int x, int y, const WCHAR* path)
     if (!j) return;
     j->gen = HvGeneration();
     wcsncpy_s(j->path, path, _TRUNCATE);
-    if (!QueueUserWorkItem(HvWorker, j, WT_EXECUTEDEFAULT)) {
-        /* Keep the Explorer poll responsive under thread-pool pressure. */
-        HeapFree(GetProcessHeap(), 0, j);
-    }
+    HvQueueWork(j); /* frees the job itself when the queue is not up */
 }
 
 /* ---------- hover thread ---------- */
@@ -1210,12 +1254,35 @@ static DWORD WINAPI HvThread(LPVOID ready)
 
 /* ---------- public API (UI thread) ---------- */
 
-/* a retired hover thread is reaped on the next toggle or destroy */
+/* retired hover threads (poll + thumbnail STA) are reaped on the next toggle */
 static void HvReapRetired()
 {
     if (g_hvRetired && WaitForSingleObject(g_hvRetired, 0) == WAIT_OBJECT_0) {
         CloseHandle(g_hvRetired);
         g_hvRetired = nullptr;
+    }
+    if (g_hvWorkRetired && WaitForSingleObject(g_hvWorkRetired, 0) == WAIT_OBJECT_0) {
+        CloseHandle(g_hvWorkRetired);
+        g_hvWorkRetired = nullptr;
+    }
+}
+
+static void HoverWorkStart()
+{
+    if (g_hvWork) return;
+    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!ready) return;
+    g_hvWork = CreateThread(nullptr, 0, HvWorkThread, ready, 0, &g_hvWorkTid);
+    if (g_hvWork) {
+        WaitForSingleObject(ready, INFINITE);
+        CloseHandle(ready);
+        if (WaitForSingleObject(g_hvWork, 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_hvWork);
+            g_hvWork = nullptr;
+            g_hvWorkTid = 0;
+        }
+    } else {
+        CloseHandle(ready);
     }
 }
 
@@ -1246,6 +1313,17 @@ void HoverDestroy()
     g_hvRetired = g_hvThread;
     g_hvThread = nullptr;
     g_hvTid = 0;
+    /* the thumbnail STA thread gets the same treatment */
+    if (g_hvWork) {
+        PostThreadMessageW(g_hvWorkTid, WM_QUIT, 0, 0);
+        if (WaitForSingleObject(g_hvWork, 0) == WAIT_OBJECT_0) {
+            CloseHandle(g_hvWork);
+        } else {
+            g_hvWorkRetired = g_hvWork;
+        }
+        g_hvWork = nullptr;
+        g_hvWorkTid = 0;
+    }
 }
 
 /* Pure thread toggle — settings belong to the caller (Options dialog).
@@ -1255,6 +1333,13 @@ void HoverSetEnabled(BOOL on)
 {
     if (!on) { HoverDestroy(); return; }
     HvReapRetired();
+    if (g_hvRetired) {
+        /* the retired thread may still be inside its last poll (a blocking
+           UIA call): two HvPoll threads would race on the shared card state —
+           give it a bounded chance to exit before starting fresh */
+        WaitForSingleObject(g_hvRetired, 250);
+        HvReapRetired();
+    }
     if (g_hvThread) {
         if (WaitForSingleObject(g_hvThread, 0) == WAIT_TIMEOUT) return;
         CloseHandle(g_hvThread);
@@ -1275,6 +1360,7 @@ void HoverSetEnabled(BOOL on)
     } else {
         CloseHandle(ready);
     }
+    HoverWorkStart();
 }
 
 BOOL HoverGetPath(WCHAR* out, size_t cch)

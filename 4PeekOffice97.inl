@@ -623,6 +623,7 @@ static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int*
     if (ids.empty()) return false;
 
     OfficeRtf r;
+    r.picCount = picsOut;
     /* the page mirrors the slide size (20 twips per point), like PowerPoint */
     *pageTw = slidePtW ? (int)std::min(57600L, slidePtW * 20) : 12240;
     *marTw = 720;

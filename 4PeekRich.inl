@@ -91,6 +91,9 @@ struct RtfOut {
     }
     /* png / jpeg after re-encoding (EMF/WMF/TIFF arrive via g_officeShrink,
        the same path the DOC/PPT converters use); size in twips */
+    struct Ref { int job, w, h; };
+    PicJobs pj;
+    std::vector<Ref> refs;
     void Picture(std::string d, int w, int h) {
         bool png = d.size() > 24 && !memcmp(d.data(), "\x89PNG", 4);
         bool jpg = d.size() > 4 && (u8)d[0] == 0xFF && (u8)d[1] == 0xD8;
@@ -99,7 +102,14 @@ struct RtfOut {
         const bool big = (png || jpg) &&
             OfficeRtf::ImageSize((const unsigned char*)d.data(), d.size(), pw, ph, isPng) &&
             (pw > edge + edge / 4 || ph > edge + edge / 4);
-        if ((big || (!png && !jpg)) && g_officeShrink && d.size() <= (32u << 20)) {
+        const bool convert = (big || (!png && !jpg)) && g_officeShrink && d.size() <= (32u << 20);
+        if (convert) {
+            const int job = pj.Add((const unsigned char*)d.data(), d.size(), edge);
+            if (job >= 0) {
+                PicJobs::Mark(body, refs.size());
+                refs.push_back({ job, w, h });
+                return;
+            }
             std::string shrunk;
             if (g_officeShrink((const unsigned char*)d.data(), d.size(), edge, shrunk)) {
                 png = shrunk.size() > 24 && !memcmp(shrunk.data(), "\x89PNG", 4);
@@ -107,13 +117,18 @@ struct RtfOut {
                 if (png || jpg) d = std::move(shrunk); /* the old bytes were undecodable */
             }
         }
+        Emit(body, d, w, h);
+    }
+    void Emit(std::string& o, const std::string& d, int w, int h) {
+        const bool png = d.size() > 24 && !memcmp(d.data(), "\x89PNG", 4);
+        const bool jpg = d.size() > 4 && (u8)d[0] == 0xFF && (u8)d[1] == 0xD8;
         if ((!png && !jpg) || pictBytes + d.size() > (8u << 20)) return;
         pictBytes += d.size();
         if (w <= 0) w = 4320;
         if (h <= 0) h = w * 3 / 4;
         if (w > 9600) { h = (int)((long long)h * 9600 / w); w = 9600; }
-        body += png ? "{\\pict\\pngblip" : "{\\pict\\jpegblip";
-        Num("\\picwgoal", w); Num("\\pichgoal", h); body += ' ';
+        o += png ? "{\\pict\\pngblip" : "{\\pict\\jpegblip";
+        o += "\\picwgoal"; o += std::to_string(w); o += "\\pichgoal"; o += std::to_string(h); o += ' ';
         static char hx2[256][2];
         static bool hxInit = false;
         if (!hxInit) {
@@ -121,16 +136,17 @@ struct RtfOut {
             for (int v = 0; v < 256; ++v) { hx2[v][0] = dig[v >> 4]; hx2[v][1] = dig[v & 15]; }
             hxInit = true;
         }
-        const size_t at = body.size();
-        body.resize(at + d.size() * 2);
-        char* dst = &body[at];
+        const size_t at = o.size();
+        o.resize(at + d.size() * 2);
+        char* dst = &o[at];
         for (size_t i = 0; i < d.size(); ++i) {
             const char* h = hx2[(unsigned char)d[i]];
             dst[i * 2] = h[0]; dst[i * 2 + 1] = h[1];
         }
-        body += '}';
+        o += '}';
     }
     std::string Finish() {
+        pj.Run();
         std::string o = "{\\rtf1\\ansi\\uc1\\deff0{\\fonttbl";
         for (size_t k = 0; k < fonts.size(); ++k) {
             o += "{\\f" + std::to_string(k) + " ";
@@ -142,7 +158,11 @@ struct RtfOut {
             o += "\\red" + std::to_string((c >> 16) & 255) + "\\green" + std::to_string((c >> 8) & 255) +
                  "\\blue" + std::to_string(c & 255) + ";";
         o += "}";
-        o += body;
+        PicJobs::Splice(o, body, [&](size_t k) {
+            if (k >= refs.size()) return;
+            const PicJobs::Job& j = pj.jobs[(size_t)refs[k].job];
+            Emit(o, j.ok ? j.out : j.src, refs[k].w, refs[k].h);
+        });
         o += "}";
         return o;
     }

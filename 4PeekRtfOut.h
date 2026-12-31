@@ -3,6 +3,10 @@
 #include <string>
 #include <vector>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <atomic>
+#include <thread>
 
 /* set by the app (GDI+/WIC): re-encode any picture as a modest JPEG */
 /* re-encodes a picture so that its long edge is at most maxEdge pixels */
@@ -19,7 +23,75 @@ inline unsigned PictureEdge(long wTw, long hTw)
     return px <= 0 || px > 1280 ? 1280u : px < 480 ? 480u : (unsigned)px;
 }
 
+/* Pictures to re-encode are collected while the document is parsed and then
+   converted together on up to 4 threads; a picture repeated on many slides
+   (logo, background) is converted once. In the RTF body each one is a
+   \x01<n>\x01 mark until Finish() (Esc() never emits control characters). */
+struct PicJobs {
+    struct Job { std::string src, out; unsigned edge; bool ok; };
+    std::vector<Job> jobs;
+    size_t bytes = 0;
+    static constexpr size_t BYTES_CAP = 96u << 20; /* sources held at once */
+
+    /* job index, or -1 when the caller must convert it itself */
+    int Add(const unsigned char* p, size_t n, unsigned edge)
+    {
+        for (size_t i = 0; i < jobs.size(); ++i)
+            if (jobs[i].edge == edge && jobs[i].src.size() == n && !memcmp(jobs[i].src.data(), p, n))
+                return (int)i;
+        if (jobs.size() >= 2000 || bytes + n > BYTES_CAP) return -1;
+        jobs.push_back({ std::string((const char*)p, n), std::string(), edge, false });
+        bytes += n;
+        return (int)jobs.size() - 1;
+    }
+    void Run()
+    {
+        std::atomic<size_t> next{ 0 };
+        auto work = [&] {
+            for (size_t i; (i = next.fetch_add(1)) < jobs.size(); ) {
+                Job& j = jobs[i];
+                try {
+                    j.ok = g_officeShrink &&
+                        g_officeShrink((const unsigned char*)j.src.data(), j.src.size(), j.edge, j.out);
+                } catch (...) { j.ok = false; }
+            }
+        };
+        unsigned n = std::thread::hardware_concurrency();
+        if (n > 4) n = 4;
+        std::vector<std::thread> pool;
+        pool.reserve(4);
+        try {
+            for (unsigned i = 1; i < n && i < jobs.size(); ++i) pool.emplace_back(work);
+        } catch (...) { } /* fewer threads: this one takes the rest */
+        work();
+        for (auto& t : pool) t.join();
+    }
+    static void Mark(std::string& body, size_t ref)
+    {
+        body += '\x01';
+        body += std::to_string(ref);
+        body += '\x01';
+    }
+    /* append body to o, calling emit(ref) at each mark */
+    template <class F> static void Splice(std::string& o, const std::string& body, F emit)
+    {
+        size_t done = 0, at;
+        while ((at = body.find('\x01', done)) != std::string::npos) {
+            const size_t end = body.find('\x01', at + 1);
+            if (end == std::string::npos) break;
+            o.append(body, done, at - done);
+            emit((size_t)strtoul(body.c_str() + at + 1, nullptr, 10));
+            done = end + 1;
+        }
+        o.append(body, done, std::string::npos);
+    }
+};
+
 struct OfficeRtf {
+    struct Ref { int job; long w, h, maxW; };
+    PicJobs pj;
+    std::vector<Ref> refs;
+    int* picCount = nullptr; /* reduced for pictures that fail in Finish() */
     std::string body;
     std::vector<unsigned> colors;          /* 0x00BBGGRR */
     std::vector<std::wstring> fonts;
@@ -134,20 +206,31 @@ struct OfficeRtf {
         if (!Full() && g_officeShrink && n && n <= (32u << 20) &&
             (!IsPngOrJpeg(p, n) || n > (600u << 10) || !ImageSize(p, n, pw, ph, png)
              || pw > edge || ph > edge)) {
+            const int job = pj.Add(p, n, edge);
+            if (job >= 0) {
+                PicJobs::Mark(body, refs.size());
+                refs.push_back({ job, wTw, hTw, maxW });
+                return true;
+            }
             if (g_officeShrink(p, n, edge, shrunk)) {
                 p = (const unsigned char*)shrunk.data();
                 n = shrunk.size();
                 pw = ph = 0; png = false; /* force re-measure after shrink */
             }
         }
+        return Emit(body, p, n, wTw, hTw, maxW);
+    }
+    bool Emit(std::string& o, const unsigned char* p, size_t n, long wTw, long hTw, long maxW)
+    {
+        unsigned pw = 0, ph = 0; bool png = false;
         /* Soft caps: 6 MiB per image, 16 MiB total pictures in one RTF. */
-        if (Full() || n > (6u << 20) || imageBytes + n > (16u << 20) ||
+        if (n > (6u << 20) || imageBytes + n > (16u << 20) ||
             !ImageSize(p, n, pw, ph, png) || pw > 20000 || ph > 20000) return false;
         if (wTw <= 0 || hTw <= 0 || wTw > 100000 || hTw > 100000) { wTw = (long)pw * 15; hTw = (long)ph * 15; }
         if (wTw > maxW) { hTw = (long)((long long)hTw * maxW / wTw); wTw = maxW; }
         imageBytes += n;
-        body += png ? "{\\pict\\pngblip" : "{\\pict\\jpegblip";
-        Num("\\picw", pw); Num("\\pich", ph); Num("\\picwgoal", wTw); Num("\\pichgoal", hTw);
+        o += png ? "{\\pict\\pngblip" : "{\\pict\\jpegblip";
+        NumTo(o, "\\picw", pw); NumTo(o, "\\pich", ph); NumTo(o, "\\picwgoal", wTw); NumTo(o, "\\pichgoal", hTw);
         /* 256-entry nibble-pair table: two stores per byte, no shifts/masks in the hot loop. */
         static char hx2[256][2];
         static bool hxInit = false;
@@ -159,19 +242,21 @@ struct OfficeRtf {
             }
             hxInit = true;
         }
-        const size_t at = body.size();
-        body.resize(at + n * 2);
-        char* dst = &body[at];
+        const size_t at = o.size();
+        o.resize(at + n * 2);
+        char* dst = &o[at];
         for (size_t i = 0; i < n; ++i) {
             const char* h = hx2[p[i]];
             dst[i * 2]     = h[0];
             dst[i * 2 + 1] = h[1];
         }
-        body += '}';
+        o += '}';
         return true;
     }
-    std::string Finish() const
+    static void NumTo(std::string& o, const char* c, long v) { o += c; o += std::to_string(v); o += ' '; }
+    std::string Finish()
     {
+        pj.Run();
         std::string o = "{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1{\\fonttbl{\\f0 Calibri;}";
         for (size_t i = 0; i < fonts.size(); ++i) {
             o += "{\\f" + std::to_string(i + 1) + " ";
@@ -185,7 +270,16 @@ struct OfficeRtf {
         o += "}";
         /* one exact reservation: the body (hex pictures included) is the bulk */
         o.reserve(o.size() + body.size() + 8);
-        o += body;
+        PicJobs::Splice(o, body, [&](size_t k) {
+            if (k >= refs.size()) return;
+            const Ref& f = refs[k];
+            const PicJobs::Job& j = pj.jobs[(size_t)f.job];
+            const std::string& img = j.ok ? j.out : j.src;
+            if (!Emit(o, (const unsigned char*)img.data(), img.size(), f.w, f.h, f.maxW)) {
+                o += "\\i [image]\\i0 ";
+                if (picCount && *picCount > 0) --*picCount;
+            }
+        });
         o += "}";
         return o;
     }
