@@ -1,7 +1,7 @@
 # 4Peek — CI: three Windows targets (x86 / x64 / ARM64), all Profile-Guided.
 # Flow per target: Release + /GENPROFILE → bounded offline --pgo-train → /USEPROFILE.
-# Training intentionally avoids third-party Shell thumbnail providers because
-# extension code may block a hosted runner indefinitely.
+# Training runs the real viewer over pgo/ (one sample per format). Code that
+# training never runs is optimized for size, so keep the samples complete.
 name: build
 
 on:
@@ -45,7 +45,7 @@ jobs:
         shell: pwsh
         run: |
           $need = @('4Peek.cpp','4PeekHook.cpp','4PeekViewer.cpp','4PeekFormats.cpp','4PeekUpdate.cpp',
-                    '4PeekCode.cpp','4PeekOoxml.cpp','4PeekPdf.cpp','4PeekHover.cpp','4PeekPreview.cpp','4PeekTheme.cpp',
+                    '4PeekCode.cpp','4PeekOoxml.cpp','4PeekCfb.cpp','pgo','4PeekPdf.cpp','4PeekHover.cpp','4PeekPreview.cpp','4PeekTheme.cpp',
                     '4Peek.h','4PeekUpdate.h','4Peek.vcxproj','.github/workflows/build.yml')
           foreach ($f in $need) {
             if (-not (Test-Path $f)) { throw "missing source: $f" }
@@ -97,6 +97,9 @@ jobs:
           # The instrumented runtime creates the PGD during execution and writes
           # its per-run PGC beside the executable (pinned explicitly here).
           $env:VCPROFILE_PATH = $outDir
+          # One sample of every format for the viewer to open and scroll.
+          $env:PEEK_PGO_SAMPLES = (Resolve-Path -LiteralPath 'pgo').Path
+          $report = Join-Path $outDir '4Peek.pgo-report'
 
           # Start-Process -Wait had no upper bound: a Shell thumbnail provider
           # could keep GetImage blocked forever. The native training workload no
@@ -104,7 +107,7 @@ jobs:
           # hard timeout as a final safeguard.
           $proc = Start-Process -FilePath $exe -ArgumentList '--pgo-train' `
                                 -WorkingDirectory $outDir -PassThru
-          if (-not $proc.WaitForExit(180000)) {
+          if (-not $proc.WaitForExit(300000)) {
             if (Test-Path -LiteralPath $stage) {
               Write-Host "Last PGO training stage:"
               Get-Content -LiteralPath $stage -Raw | Write-Host
@@ -113,9 +116,14 @@ jobs:
             }
             try { $proc.Kill($true) } catch { try { $proc.Kill() } catch {} }
             $proc.WaitForExit()
-            throw 'PGO training timed out after 180 seconds; instrumented process was terminated.'
+            throw 'PGO training timed out after 300 seconds; instrumented process was terminated.'
           }
           $proc.Refresh()
+          if (Test-Path -LiteralPath $report) {
+            Get-Content -LiteralPath $report | ForEach-Object {
+              if ($_ -like 'FAIL*') { Write-Host "::warning::PGO sample not loaded: $_" } else { Write-Host $_ }
+            }
+          }
           if ($proc.ExitCode -ne 0) {
             if (Test-Path -LiteralPath $stage) {
               Write-Host "Last PGO training stage:"

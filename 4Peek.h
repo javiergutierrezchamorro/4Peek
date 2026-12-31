@@ -67,7 +67,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-#define APP_VERSION     L"1.60"
+#define APP_VERSION     L"1.61"
 #define APP_NAME        L"4Peek"
 #define APP_AUTHOR      L"Javier Guti\u00E9rrez Chamorro"
 #define APP_YEAR        L"2026"

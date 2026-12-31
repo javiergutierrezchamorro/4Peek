@@ -20,3 +20,4 @@ Debug/
 
 # PGO training diagnostics (kept on failure; removed after successful training)
 4Peek.pgo-stage
+4Peek.pgo-report

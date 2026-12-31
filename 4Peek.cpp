@@ -1160,11 +1160,111 @@ static void PgoCleanup(const WCHAR* dir)
     RemoveDirectoryW(dir);
 }
 
+static void PgoPump(DWORD ms)
+{
+    const ULONGLONG until = GetTickCount64() + ms;
+    for (;;) {
+        MSG m;
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+        const ULONGLONG now = GetTickCount64();
+        if (now >= until) break;
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, (DWORD)(until - now), QS_ALLINPUT);
+    }
+}
+
+/* one line per sample: did the native reader take it? CI prints the file */
+static void PgoReport(HANDLE report, const WCHAR* name, BOOL ok)
+{
+    if (report == INVALID_HANDLE_VALUE) return;
+    char line[MAX_PATH * 3 + 16], utf[MAX_PATH * 3] = {};
+    WideCharToMultiByte(CP_UTF8, 0, name, -1, utf, sizeof(utf) - 1, nullptr, nullptr);
+    const int n = sprintf_s(line, "%s %s\r\n", ok ? "ok  " : "FAIL", utf);
+    DWORD written = 0;
+    if (n > 0) WriteFile(report, line, (DWORD)n, &written, nullptr);
+}
+
+/* The real viewer over one sample of each format (folder pgo/): decoders,
+   ZIP/XML/CFB readers, layout, painting, scrolling and navigation. Code the
+   training never runs is built for SIZE by /USEPROFILE, so what is missing
+   here ends up slower than in a plain Release build. */
+static BOOL PgoViewer(const WCHAR* samples)
+{
+    WCHAR pat[MAX_PATH], first[MAX_PATH] = {};
+    if (swprintf_s(pat, L"%s\\*", samples) < 0) return FALSE;
+    HANDLE report = CreateFileW(L"4Peek.pgo-report", GENERIC_WRITE, FILE_SHARE_READ,
+                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    WIN32_FIND_DATAW fd;
+    HANDLE find = FindFirstFileW(pat, &fd);
+    int files = 0;
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            WCHAR p[MAX_PATH];
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.' ||
+                swprintf_s(p, L"%s\\%s", samples, fd.cFileName) < 0) continue;
+            if (!first[0] || _wcsicmp(p, first) < 0) wcscpy_s(first, p);
+            ++files;
+            BOOL ok = TRUE; /* PDF, GIF and the rest are only checked by eye */
+            if (DocKindForPath(p)) {
+                char* rtf = nullptr; size_t n = 0; int pageTw = 0, marTw = 0;
+                ok = LoadDocRtf(p, &rtf, &n, &pageTw, &marTw, nullptr, 0) && rtf;
+                if (rtf) HeapFree(GetProcessHeap(), 0, rtf);
+                DocCacheClear(); /* the viewer converts it again */
+            } else if (IsSheetPath(p)) {
+                OoxSheet sheet;
+                ok = LoadSheetFile(p, &sheet);
+            } else if (IsCoreImageExt(p)) {
+                Gdiplus::Bitmap* image = nullptr;
+                ok = LoadImageFileNoShell(p, &image, 1920) && image;
+                delete image;
+            }
+            PgoReport(report, fd.cFileName, ok);
+        } while (FindNextFileW(find, &fd));
+        FindClose(find);
+    }
+    if (report != INVALID_HANDLE_VALUE) CloseHandle(report);
+    if (!files) return FALSE;
+
+    g_hInst = GetModuleHandleW(nullptr); /* wWinMain has not set it yet */
+    LoadSettings();
+    g_settings.AutoClose = FALSE; /* a runner may never give us the focus */
+    ApplyLanguage();
+    ApplyBuiltinSpanish();
+    TrRebuildIndex();
+    ThemeRefresh();
+    INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES };
+    InitCommonControlsEx(&icc);
+    PgoStage("viewer: opening samples");
+    ViewerShow(first);
+    /* two laps: cold, then with prefetch and caches warm */
+    for (int i = 0; i < files * 2; ++i) {
+        PgoPump(900);
+        HWND v = FindWindowW(APP_CLASS_VIEW, nullptr);
+        if (!v) return FALSE;
+        static const WPARAM keys[] = { VK_DOWN, VK_DOWN, VK_NEXT, VK_NEXT, VK_END, VK_HOME,
+                                       VK_OEM_PLUS, VK_OEM_PLUS, VK_OEM_MINUS, L'1' };
+        for (WPARAM key : keys) {
+            SendMessageW(v, WM_KEYDOWN, key, 0);
+            UpdateWindow(v);
+            PgoPump(15);
+        }
+        ViewerNav(1);
+    }
+    PgoStage("viewer: closing");
+    ViewerHide();
+    ViewerDestroy();
+    PgoPump(1500); /* let the workers finish before the counters are written */
+    return TRUE;
+}
+
 static int PgoTrain()
 {
     const char* currentStage = "initializing COM";
     PgoStage(currentStage);
-    const HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    /* as wWinMain: the RichEdit pages need OLE for their pictures */
+    const HRESULT co = OleInitialize(nullptr);
     if (FAILED(co)) return 1;
 
     currentStage = "creating temporary sample directory";
@@ -1173,13 +1273,13 @@ static int PgoTrain()
     const DWORD tempLen = GetTempPathW(_countof(tmp), tmp);
     if (!tempLen || tempLen >= _countof(tmp) ||
         !GetTempFileNameW(tmp, L"4PK", 0, dir)) {
-        CoUninitialize();
+        OleUninitialize();
         return 1;
     }
     /* GetTempFileName creates a file; replace it with a private unique folder. */
     if (!DeleteFileW(dir) || !CreateDirectoryW(dir, nullptr)) {
         DeleteFileW(dir);
-        CoUninitialize();
+        OleUninitialize();
         return 1;
     }
 
@@ -1342,10 +1442,21 @@ static int PgoTrain()
         }
     }
 
+    if (ok) {
+        /* set by the workflow; a local run without it keeps the short set */
+        WCHAR samplesDir[MAX_PATH];
+        const DWORD len = GetEnvironmentVariableW(L"PEEK_PGO_SAMPLES", samplesDir, _countof(samplesDir));
+        if (len && len < _countof(samplesDir)) {
+            currentStage = "viewer over the format samples";
+            PgoStage(currentStage);
+            ok = PgoViewer(samplesDir);
+        }
+    }
+
     PgoStage("cleaning training samples");
     PgoCleanup(dir);
     PgoStage("uninitializing COM");
-    CoUninitialize();
+    OleUninitialize();
     /* Preserve the failing phase for CI diagnostics. A successful run removes
        the marker so stale state can never be mistaken for a future failure. */
     if (ok) DeleteFileW(L"4Peek.pgo-stage");
