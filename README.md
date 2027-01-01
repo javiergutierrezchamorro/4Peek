@@ -8,6 +8,9 @@
 
 Built in **C++23 with the Win32 API**, 4Peek is designed to stay lean: a compact native executable, no installer, no .NET or Java runtime, no browser engine and **no third-party runtime dependencies to install**. It uses Windows' own system components where they make sense, and its built-in readers handle many popular formats directly.
 
+<img width="612" height="890" alt="image" src="https://github.com/user-attachments/assets/d16aeb89-e7b3-436e-8cd1-15d9b484e221" />
+
+
 [4Peek is open source under the MIT License](LICENSE).
 
 ---
