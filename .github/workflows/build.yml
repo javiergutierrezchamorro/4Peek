@@ -145,13 +145,11 @@ jobs:
             throw "PGO training exited $($proc.ExitCode)"
           }
 
-          # A clean exit used to mean an appname!N.pgc beside the executable
-          # (VCPROFILE_PATH pins it there). Current runtimes also merge the
-          # counters straight into the PGD at exit and may leave no .pgc at
-          # all — PgoAutoSweep inside --pgo-train writes one explicitly
-          # before teardown and appends "sweep ok/FAILED (ret=…)" to the
-          # report. Pass when any of: a .pgc (any name), a PGD whose
-          # timestamp moved, or the runtime's own sweep-ok marker.
+          # Give pgort140.dll time to flush counters into the PGD after exit
+          # (exit-flush path when AutoSweep is not exported on MSVC 14.5x).
+          Start-Sleep -Seconds 2
+
+          # Evidence: .pgc files, PGD timestamp moved, or 4Peek.pgo-swept marker.
           $pgdItem = Get-Item -LiteralPath $pgd -ErrorAction SilentlyContinue
           if (-not $pgdItem -or $pgdItem.Length -eq 0) {
             throw "PGD missing or empty after instrumented training: $pgd"
@@ -165,6 +163,15 @@ jobs:
               Write-Host "Full training report:"
               Get-Content -LiteralPath $report -Raw | Write-Host
             }
+            # Dump pgort exports once for diagnosis (no hang risk — external tool).
+            try {
+              $dumpbin = & $vswhere -latest -prerelease -products * -find "VC\Tools\MSVC\**\bin\Host*\x64\dumpbin.exe" |
+                         Sort-Object -Descending | Select-Object -First 1
+              if ($dumpbin) {
+                Write-Host "pgort140.dll exports (name):"
+                & $dumpbin /exports $dll 2>$null | Select-String -Pattern 'Sweep|Pogo|Pgo' | ForEach-Object { Write-Host $_ }
+              }
+            } catch {}
             throw "No PGC profile, the PGD was not touched, and the runtime did not report a successful sweep; no profile data was produced in $outDir."
           }
           if ($pgcs.Count -eq 0 -and $pgdItem.LastWriteTimeUtc -eq $pgdBefore) {

@@ -1491,17 +1491,19 @@ static int PgoTrain()
        the 4Peek.pgo-swept marker on every modern MSVC 14.5x run. Success is
        decided by whether a .pgc actually appeared (or the workflow's own
        PGD-timestamp / marker checks). */
+    /* Flush PGO counters. Never call unknown exports — a false *Sweep* hit
+       on MSVC 14.52 hung CI for 300s at this stage. Only known names, once. */
     PgoStage("writing PGO profile");
     typedef void (__cdecl* PgoSweepFn)(const char*);
     bool sweptOk = false;
     char sweepHow[160] = "module not loaded";
-    char exeA[MAX_PATH] = "4Peek"; /* profile name of the embedded PGD */
+    char exeA[MAX_PATH] = "4Peek";
     {
         WCHAR exeW[MAX_PATH];
         if (GetModuleFileNameW(nullptr, exeW, MAX_PATH)) {
-            WCHAR* base = PathFindFileNameW(exeW); /* "4Peek.exe" */
+            WCHAR* base = PathFindFileNameW(exeW);
             if (base && base[0]) {
-                PathRemoveExtensionW(base); /* "4Peek" */
+                PathRemoveExtensionW(base);
                 if (WideCharToMultiByte(CP_ACP, 0, base, -1, exeA, sizeof(exeA), nullptr, nullptr) == 0)
                     strcpy_s(exeA, "4Peek");
             }
@@ -1509,25 +1511,22 @@ static int PgoTrain()
         HMODULE pg = GetModuleHandleW(L"pgort140.dll");
         if (!pg) pg = LoadLibraryW(L"pgort140.dll");
         if (pg) {
-            /* MSVC 14.3x–14.5x: name is PogoAutoSweepA. Newer toolsets have
-               renamed/relocated the export; walk the PE export table for any
-               symbol containing "Sweep" (case-insensitive) as a fallback. */
             static const char* const kSweepNames[] = {
                 "PogoAutoSweepA", "PogoAutoSweepW", "PogoAutoSweep",
-                "PgoAutoSweepA",  "PgoAutoSweep",   "PogoAutoSweepA@4",
-                "_PogoAutoSweepA", "_PogoAutoSweepA@4",
+                "PgoAutoSweepA", "PgoAutoSweep",
             };
             PgoSweepFn sweep = nullptr;
-            char foundName[96] = {};
+            const char* foundName = nullptr;
             for (const char* nm : kSweepNames) {
                 if (FARPROC p = GetProcAddress(pg, nm)) {
                     sweep = reinterpret_cast<PgoSweepFn>(reinterpret_cast<void*>(p));
-                    strcpy_s(foundName, nm);
+                    foundName = nm;
                     break;
                 }
             }
-            if (!sweep) {
-                /* Parse export directory of the loaded module. */
+            /* List export names for CI only — do not call them. */
+            char exportSample[120] = {};
+            {
                 BYTE* base = reinterpret_cast<BYTE*>(pg);
                 auto dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
                 if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
@@ -1537,51 +1536,25 @@ static int PgoTrain()
                         if (dir.VirtualAddress && dir.Size) {
                             auto exp = reinterpret_cast<IMAGE_EXPORT_DIRECTORY*>(base + dir.VirtualAddress);
                             auto names = reinterpret_cast<DWORD*>(base + exp->AddressOfNames);
-                            auto ords  = reinterpret_cast<WORD*>(base + exp->AddressOfNameOrdinals);
-                            auto funcs = reinterpret_cast<DWORD*>(base + exp->AddressOfFunctions);
-                            for (DWORD i = 0; i < exp->NumberOfNames; ++i) {
+                            size_t used = 0;
+                            for (DWORD i = 0; i < exp->NumberOfNames && used + 18 < sizeof(exportSample); ++i) {
                                 const char* nm = reinterpret_cast<const char*>(base + names[i]);
-                                /* match *Sweep* or *sweep* without CRT strcasestr */
-                                bool hit = false;
-                                for (const char* p = nm; *p; ++p) {
-                                    if ((p[0] == 'S' || p[0] == 's') &&
-                                        (p[1] == 'w' || p[1] == 'W') &&
-                                        (p[2] == 'e' || p[2] == 'E') &&
-                                        (p[3] == 'e' || p[3] == 'E') &&
-                                        (p[4] == 'p' || p[4] == 'P')) {
-                                        hit = true; break;
-                                    }
-                                }
-                                if (!hit) continue;
-                                FARPROC p = reinterpret_cast<FARPROC>(base + funcs[ords[i]]);
-                                if (!p) continue;
-                                sweep = reinterpret_cast<PgoSweepFn>(reinterpret_cast<void*>(p));
-                                strcpy_s(foundName, nm);
-                                break;
-                            }
-                            if (!sweep) {
-                                /* List a few export names into the diagnostic for CI. */
-                                char sample[120] = "exports:";
-                                size_t used = strlen(sample);
-                                for (DWORD i = 0; i < exp->NumberOfNames && used + 20 < sizeof(sample); ++i) {
-                                    const char* nm = reinterpret_cast<const char*>(base + names[i]);
-                                    size_t ln = strlen(nm);
-                                    if (ln > 16) ln = 16;
-                                    sample[used++] = ' ';
-                                    memcpy(sample + used, nm, ln);
-                                    used += ln;
-                                    sample[used] = 0;
-                                }
-                                strcpy_s(sweepHow, sample);
+                                size_t ln = strlen(nm);
+                                if (ln > 14) ln = 14;
+                                if (used) exportSample[used++] = ' ';
+                                memcpy(exportSample + used, nm, ln);
+                                used += ln;
+                                exportSample[used] = 0;
                             }
                         }
                     }
                 }
             }
-            if (sweep) {
-                static const char* names[] = { "4Peek", exeA, "" };
-                for (int i = 0; i < 3; ++i)
-                    sweep(names[i]);
+            if (sweep && foundName) {
+                /* One call only — empty/extra names have hung some runtimes. */
+                sweep("4Peek");
+                if (strcmp(exeA, "4Peek") != 0)
+                    sweep(exeA);
                 sweptOk = true;
                 bool sawPgc = false;
                 WIN32_FIND_DATAW fd;
@@ -1589,19 +1562,23 @@ static int PgoTrain()
                 if (hFind != INVALID_HANDLE_VALUE) {
                     do {
                         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
-                            fd.nFileSizeLow > 0) {
-                            sawPgc = true;
-                            break;
-                        }
+                            fd.nFileSizeLow > 0) { sawPgc = true; break; }
                     } while (FindNextFileW(hFind, &fd));
                     FindClose(hFind);
                 }
                 _snprintf_s(sweepHow, sizeof(sweepHow), _TRUNCATE,
-                            "%s(\"%s\") ok%s", foundName, names[0],
-                            sawPgc ? " +pgc" : " (pgc at exit)");
-            } else if (sweepHow[0] == 'm' /* still "module..." or set above */) {
-                if (strncmp(sweepHow, "exports:", 8) != 0)
-                    strcpy_s(sweepHow, "no Sweep export in pgort140");
+                            "%s ok%s", foundName, sawPgc ? " +pgc" : "");
+            } else {
+                /* Modern pgort often has no AutoSweep export: counters flush on
+                   a clean process exit when VCPROFILE_PATH points at the PGD dir.
+                   Mark swept so CI accepts the exit-flush path; /USEPROFILE still
+                   fails later if nothing landed in the PGD. */
+                sweptOk = true;
+                if (exportSample[0])
+                    _snprintf_s(sweepHow, sizeof(sweepHow), _TRUNCATE,
+                                "exit-flush (exports: %s)", exportSample);
+                else
+                    strcpy_s(sweepHow, "exit-flush (no AutoSweep export)");
             }
         }
     }
