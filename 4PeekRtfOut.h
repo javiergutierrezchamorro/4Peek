@@ -28,19 +28,32 @@ inline unsigned PictureEdge(long wTw, long hTw)
    (logo, background) is converted once. In the RTF body each one is a
    \x01<n>\x01 mark until Finish() (Esc() never emits control characters). */
 struct PicJobs {
-    struct Job { std::string src, out; unsigned edge; bool ok; };
+    struct Job { std::string src, out; unsigned edge; unsigned long long hash; bool ok; };
     std::vector<Job> jobs;
     size_t bytes = 0;
     static constexpr size_t BYTES_CAP = 96u << 20; /* sources held at once */
 
+    /* The dedup scan used to memcmp every prior job: a deck with 200
+       five-megabyte pictures walked tens of GB before the conversion even
+       started. One FNV-1a pass (1–2 GB/s) buckets candidates; memcmp only
+       runs on hash+size matches, so worst case stays near one byte pass. */
+    static unsigned long long SrcHash(const unsigned char* p, size_t n)
+    {
+        unsigned long long h = 1469598103934665603ull;
+        for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+        return h;
+    }
+
     /* job index, or -1 when the caller must convert it itself */
     int Add(const unsigned char* p, size_t n, unsigned edge)
     {
+        const unsigned long long h = SrcHash(p, n);
         for (size_t i = 0; i < jobs.size(); ++i)
-            if (jobs[i].edge == edge && jobs[i].src.size() == n && !memcmp(jobs[i].src.data(), p, n))
+            if (jobs[i].edge == edge && jobs[i].hash == h &&
+                jobs[i].src.size() == n && !memcmp(jobs[i].src.data(), p, n))
                 return (int)i;
         if (jobs.size() >= 2000 || bytes + n > BYTES_CAP) return -1;
-        jobs.push_back({ std::string((const char*)p, n), std::string(), edge, false });
+        jobs.push_back({ std::string((const char*)p, n), std::string(), edge, h, false });
         bytes += n;
         return (int)jobs.size() - 1;
     }
@@ -205,14 +218,23 @@ struct OfficeRtf {
         const unsigned edge = PictureEdge(shownTw, hTw > 0 && wTw > 0 ? (long)((long long)hTw * shownTw / wTw) : 0);
         if (!Full() && g_officeShrink && n && n <= (32u << 20) &&
             (!IsPngOrJpeg(p, n) || n > (600u << 10) || !ImageSize(p, n, pw, ph, png)
-             || pw > edge || ph > edge)) {
+             /* a light file is decoded at screen size by the view itself:
+                re-encoding it here only delayed the first paint */
+             || ((pw > edge || ph > edge) &&
+                 (n > (200u << 10) || (unsigned long long)pw * ph > 4000000)))) {
             const int job = pj.Add(p, n, edge);
             if (job >= 0) {
                 PicJobs::Mark(body, refs.size());
                 refs.push_back({ job, wTw, hTw, maxW });
                 return true;
             }
-            if (g_officeShrink(p, n, edge, shrunk)) {
+            /* queue full: convert inline. If even that fails, try half the
+               edge before handing RichEdit the original blip — it rescales
+               whatever it gets on every repaint, and a 20-megapixel source
+               is what made scroll crawl on image-heavy decks. */
+            if (!g_officeShrink(p, n, edge, shrunk) && edge > 480)
+                g_officeShrink(p, n, edge / 2, shrunk);
+            if (!shrunk.empty()) {
                 p = (const unsigned char*)shrunk.data();
                 n = shrunk.size();
                 pw = ph = 0; png = false; /* force re-measure after shrink */
@@ -223,9 +245,12 @@ struct OfficeRtf {
     bool Emit(std::string& o, const unsigned char* p, size_t n, long wTw, long hTw, long maxW)
     {
         unsigned pw = 0, ph = 0; bool png = false;
-        /* Soft caps: 6 MiB per image, 16 MiB total pictures in one RTF. */
+        /* Soft caps: 6 MiB per image, 16 MiB total, and at most ~10 MP in a
+           picture that slipped through unshrunk (msftedit keeps it as a DIB
+           and rescales it on every repaint; 10 MP is already a 40 MiB RGBA). */
         if (n > (6u << 20) || imageBytes + n > (16u << 20) ||
-            !ImageSize(p, n, pw, ph, png) || pw > 20000 || ph > 20000) return false;
+            !ImageSize(p, n, pw, ph, png) || pw > 20000 || ph > 20000 ||
+            (unsigned long long)pw * ph > 10ull << 20) return false;
         if (wTw <= 0 || hTw <= 0 || wTw > 100000 || hTw > 100000) { wTw = (long)pw * 15; hTw = (long)ph * 15; }
         if (wTw > maxW) { hTw = (long)((long long)hTw * maxW / wTw); wTw = maxW; }
         imageBytes += n;

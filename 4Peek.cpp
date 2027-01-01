@@ -831,16 +831,21 @@ static void OptionsUpdateStatus(HWND h)
         SetDlgItemTextW(h, IDC_OPT_UPDATE_STATUS, Tr(L"UpdateNever"));
         return;
     }
-    time_t when = (time_t)stamp;
-    struct tm local = {};
-    if (localtime_s(&local, &when) != 0) {
+    /* UpdNow stores UTC seconds; FormatDateW renders date + time in the
+       user's locale (DATE_SHORTDATE + GetTimeFormatW), same as everywhere
+       else — the old "%04d-%02d-%02d %02d:%02d" ignored the local format.
+       It returns void: an empty string is its failure sign. */
+    ULARGE_INTEGER ft64;
+    ft64.QuadPart = ((ULONGLONG)stamp + 11644473600ULL) * 10000000ULL;
+    const FILETIME ft = { ft64.LowPart, ft64.HighPart };
+    WCHAR when[128];
+    FormatDateW(&ft, when, _countof(when));
+    if (!when[0]) {
         SetDlgItemTextW(h, IDC_OPT_UPDATE_STATUS, Tr(L"UpdateNever"));
         return;
     }
-    WCHAR b[128];
-    swprintf_s(b, L"%s: %04d-%02d-%02d %02d:%02d",
-        Tr(L"LastCheck"), local.tm_year + 1900, local.tm_mon + 1,
-        local.tm_mday, local.tm_hour, local.tm_min);
+    WCHAR b[192];
+    swprintf_s(b, L"%s: %s", Tr(L"LastCheck"), when);
     SetDlgItemTextW(h, IDC_OPT_UPDATE_STATUS, b);
 }
 
@@ -1100,6 +1105,7 @@ static LRESULT CALLBACK TrayProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         return 0;
     case WM_SETTINGCHANGE:
+        LocaleCacheRefresh(); /* the user may have changed region formats */
         ThemeRefresh(); return 0;
     case WM_DESTROY:
         KillTimer(hwnd, IDT_IDLE_TRIM);
@@ -1215,6 +1221,11 @@ static BOOL PgoViewer(const WCHAR* samples)
             } else if (IsSheetPath(p)) {
                 OoxSheet sheet;
                 ok = LoadSheetFile(p, &sheet);
+            } else if (OoxKindForPath(p) != OOX_NONE) {
+                /* listings (ISO/CHM/…) load through the text path */
+                WCHAR* t = nullptr; size_t n = 0;
+                ok = LoadTextFile(p, &t, &n, nullptr, 0) && t;
+                if (t) HeapFree(GetProcessHeap(), 0, t);
             } else if (IsCoreImageExt(p)) {
                 Gdiplus::Bitmap* image = nullptr;
                 ok = LoadImageFileNoShell(p, &image, 1920) && image;
@@ -1453,6 +1464,20 @@ static int PgoTrain()
         }
     }
 
+    /* Write the profile NOW instead of trusting the exit path: modern pgort
+       merges the counters straight into the PGD at a clean exit and may leave
+       no per-run .pgc at all, and any teardown hiccup would lose the whole
+       run. The sweep lands in the working directory (beside the PGD) under
+       the "4Peek*" name /USEPROFILE merges. PgoAutoSweep lives in pgort140.dll,
+       which only loads in /GENPROFILE builds — resolve it at run time so the
+       plain and optimized builds link without the PGO runtime at all. */
+    PgoStage("writing PGO profile");
+    typedef unsigned int (__cdecl* PgoSweepFn)(const char*);
+    if (HMODULE pg = GetModuleHandleW(L"pgort140.dll")) {
+        const PgoSweepFn sweep = reinterpret_cast<PgoSweepFn>(reinterpret_cast<void*>(
+            GetProcAddress(pg, "PgoAutoSweep")));
+        if (sweep) sweep("4Peek");
+    }
     PgoStage("cleaning training samples");
     PgoCleanup(dir);
     PgoStage("uninitializing COM");

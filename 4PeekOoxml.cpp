@@ -32,6 +32,7 @@ namespace {
 typedef unsigned char u8;
 typedef unsigned short u16;
 typedef unsigned int  u32;
+typedef unsigned long long u64;
 
 /* ---------- style markers + run flags ---------- */
 
@@ -552,7 +553,6 @@ static void AddSheet(OoxSheet& s, const std::wstring& name, Grid& g, bool more)
 }
 
 
-
 /* ---------- Word ---------- */
 
 /* w:val of b/i/u/strike: attribute absent = on */
@@ -664,7 +664,6 @@ static void Date(double v, std::wstring& o)
     swprintf(b, 40, L"%02d:%02d", mins / 60 % 24, mins % 60);
     o += b;
 }
-
 
 /* relationship target for an r:id inside a package part */
 static std::string RelsTarget(const std::string& rl, const std::string& id)
@@ -1403,6 +1402,15 @@ static bool RtfText(OoxRead read, void* ctx, unsigned long long size,
         }
         if (c != '\\') {
             if (skipN || pend) { if (pend) --pend; ++i; continue; }
+            if (c >= 0x20 && c < 0x80) { /* plain ASCII run: one append */
+                size_t e = i + 1;
+                const size_t stop = i + std::min<size_t>((size_t)cap - i, maxChars - out.size());
+                while (e < stop && p[e] >= 0x20 && p[e] < 0x80 &&
+                       p[e] != '\\' && p[e] != '{' && p[e] != '}') ++e;
+                out.append(p + i, p + e);
+                i = e;
+                continue;
+            }
             if (c != '\r' && c != '\n') RtfByte(out, c);
             ++i;
             continue;
@@ -1504,18 +1512,32 @@ static bool RtfText(OoxRead read, void* ctx, unsigned long long size,
 
 /* ---------- EML / MHT (MIME) ---------- */
 
+/* byte -> sextet, -1 = not base64 (skipped) */
+struct B64Table {
+    signed char v[256];
+    constexpr B64Table() : v()
+    {
+        for (int c = 0; c < 256; ++c) v[c] = -1;
+        for (int c = 0; c < 26; ++c) { v['A' + c] = (signed char)c; v['a' + c] = (signed char)(26 + c); }
+        for (int c = 0; c < 10; ++c) v['0' + c] = (signed char)(52 + c);
+        v['+'] = 62; v['/'] = 63;
+    }
+};
+static constexpr B64Table kB64;
+
 static std::string B64(const u8* s, size_t n)
 {
-    static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     std::string o;
-    int val = 0, bits = 0;
+    o.reserve(n / 4 * 3 + 3);
+    u32 val = 0;
+    int bits = 0;
     for (size_t i = 0; i < n; ++i) {
-        const u8 c = s[i];
-        if (c == '=') break;
-        if (c == '\r' || c == '\n' || c == ' ' || c == '\t') continue;
-        const char* q = (const char*)memchr(T, c, 64);
-        if (!q) continue;
-        val = (val << 6) | (int)(q - T);
+        const int d = kB64.v[s[i]];
+        if (d < 0) {
+            if (s[i] == '=') break;
+            continue;
+        }
+        val = val << 6 | (u32)d;
         bits += 6;
         if (bits >= 8) { bits -= 8; o.push_back((char)((val >> bits) & 0xFF)); }
     }
@@ -2114,8 +2136,996 @@ static bool Epub(Zip& z, size_t maxChars, std::wstring& out)
     return docs > 0;
 }
 
+/* ---------- SQLite (own reader: no library, header + b-tree walk) ---------- */
+
+/* One sheet per table: row 1 carries the column names from CREATE TABLE,
+   then the first rows. The file format is stable and documented (header,
+   serial types, table/index b-trees, overflow pages), so a bounded walk
+   replaces the ~1 MiB library: random reads go through the shared cache and
+   every offset is checked, so a damaged file cannot walk off the buffer. */
+
+struct SqDb {
+    OoxRead read; void* ctx; unsigned long long size;
+    u32 page = 0;          /* page size in bytes */
+    u32 usable = 0;        /* page - reserved */
+    u8 enc = 1;            /* 1 UTF-8, 2 UTF-16le, 3 UTF-16be */
+    std::vector<std::vector<u8>> lvl; /* one page buffer per walk depth: a
+        parent keeps iterating its page while children read theirs */
+    std::vector<u8> ovf;   /* overflow hops (sequential, one payload at a time) */
+
+    bool Open()
+    {
+        u8 h[100];
+        if (size < 512 || !read(ctx, 0, h, 100)) { fprintf(stderr, "db: header read fail\n"); return false; }
+        if (memcmp(h, "SQLite format 3\0", 16)) { fprintf(stderr, "db: magic fail\n"); return false; }
+        u32 ps = (u32)h[16] << 8 | h[17];
+        if (ps == 1) ps = 65536;
+        if (ps < 512 || ps > 65536 || (ps & (ps - 1)) != 0) return false;
+        page = ps;
+        const u32 res = h[20];
+        usable = ps - (res <= 255 && ps - res >= 480 ? res : 0);
+        const u32 e = (u32)h[56] << 24 | h[57] << 16 | h[58] << 8 | h[59];
+        enc = e == 2 ? 2 : e == 3 ? 3 : 1;
+        return true;
+    }
+    const u8* Page(u32 no, size_t level) /* 1-based; nullptr when out of range */
+    {
+        if (!no) return nullptr;
+        const unsigned long long off = (unsigned long long)(no - 1) * page;
+        if (off + page > size) return nullptr;
+        if (lvl.size() < level + 1) lvl.resize(level + 1);
+        std::vector<u8>& b = lvl[level];
+        if (b.size() != page) b.resize(page);
+        if (!read(ctx, off, b.data(), page)) return nullptr;
+        return b.data();
+    }
+    const u8* OvfPage(u32 no)
+    {
+        if (!no) return nullptr;
+        const unsigned long long off = (unsigned long long)(no - 1) * page;
+        if (off + page > size) return nullptr;
+        if (ovf.size() != page) ovf.resize(page);
+        if (!read(ctx, off, ovf.data(), page)) return nullptr;
+        return ovf.data();
+    }
+};
+
+/* SQLite varint: 1-9 bytes, high bit continues, the 9th byte contributes 8 */
+static wchar_t SqLow(wchar_t c) { return c >= L'A' && c <= L'Z' ? (wchar_t)(c + 32) : c; }
+
+static bool SqVarint(const u8* p, size_t left, size_t& used, unsigned long long& v)
+{
+    /* the byte counter must advance INSIDE the loop: a return from the body
+       skips the for-increment, which left "used" short by one and desynced
+       every parse built on it */
+    v = 0; used = 0;
+    for (int i = 0; i < 8 && left; ++i) {
+        v = v << 7 | (p[i] & 0x7F);
+        ++used;
+        --left;
+        if (!(p[i] & 0x80)) return true;
+    }
+    if (!left) return false;
+    v = v << 8 | p[8];
+    ++used;
+    return true;
+}
+
+static void SqText(std::wstring& o, const u8* p, size_t n, u8 enc)
+{
+    if (enc == 1) { Decode(o, (const char*)p, n); return; }
+    for (size_t i = 0; i + 1 < n; i += 2) {
+        const unsigned c = enc == 2 ? (unsigned)p[i] | (unsigned)p[i + 1] << 8
+                                    : (unsigned)p[i] << 8 | p[i + 1];
+        if (sizeof(wchar_t) == 2 || c <= 0xFFFF) o += (wchar_t)c;
+        else { /* UTF-16 base plane on a 4-byte wchar build */
+            const unsigned v = c - 0x10000;
+            o += (wchar_t)(0xD800 + (v >> 10));
+            o += (wchar_t)(0xDC00 + (v & 0x3FF));
+        }
+    }
+}
+
+/* one record -> cells (serial types; NULL empty, blobs labelled) */
+static bool SqRowCells(SqDb& db, const u8* rec, size_t rn,
+                       std::vector<std::wstring>& row, size_t maxCols)
+{
+    size_t used = 0; unsigned long long hdr = 0;
+    if (!SqVarint(rec, rn, used, hdr) || hdr < used || hdr > rn) {
+        return false;
+    }
+    const size_t body = (size_t)hdr;
+    std::vector<unsigned long long> st;
+    for (size_t h = used; h < body; ) {
+        unsigned long long s = 0; size_t u2 = 0;
+        if (!SqVarint(rec + h, body - h, u2, s) || s == 10 || s == 11) {
+            return false;
+        }
+        h += u2;
+        st.push_back(s);
+        if (st.size() > maxCols) {
+            return false;
+        }
+    }
+    size_t at = body;
+    for (unsigned long long s : st) {
+        std::wstring cell;
+        bool okc = true;
+        if (s >= 1 && s <= 6) {
+            static const int bw[7] = { 0, 1, 2, 3, 4, 6, 8 };
+            const int nb = bw[s];
+            if (at + (size_t)nb > rn) {
+                okc = false;
+            }
+            else {
+                long long v = (signed char)rec[at];
+                for (int k = 1; k < nb; ++k) v = v << 8 | rec[at + k];
+                wchar_t b[32];
+                swprintf(b, 32, L"%lld", v);
+                cell = b;
+                at += (size_t)nb;
+            }
+        } else if (s == 7) {
+            if (at + 8 > rn) okc = false;
+            else {
+                unsigned long long bits = 0;
+                for (int k = 0; k < 8; ++k) bits = bits << 8 | rec[at + k];
+                double d; memcpy(&d, &bits, 8);
+                wchar_t b[48];
+                swprintf(b, 48, L"%g", d);
+                cell = b;
+                at += 8;
+            }
+        } else if (s == 8) { cell = L"0"; }
+        else if (s == 9) { cell = L"1"; }
+        else if (s >= 12) {
+            const size_t nb = (size_t)((s - (s & 1 ? 13 : 12)) / 2);
+            if (at + nb > rn) {
+                okc = false;
+            }
+            else if (s & 1) SqText(cell, rec + at, nb, db.enc);
+            else {
+                wchar_t b[40];
+                swprintf(b, 40, L"[blob %llu B]", (unsigned long long)nb);
+                cell = b;
+            }
+            at += nb;
+        }
+        if (!okc) return false;
+        row.push_back(std::move(cell));
+    }
+    return true;
+}
+
+/* full cell payload, overflow pages followed (isIndex: index-page formula) */
+static bool SqPayload(SqDb& db, const u8* pg, size_t at, unsigned long long plen,
+                      bool isIndex, std::string& out)
+{
+    const unsigned long long X = isIndex ? ((unsigned long long)(db.usable - 12) * 64 / 255) - 23
+                                         : db.usable - 35;
+    const unsigned long long M = ((unsigned long long)(db.usable - 12) * 32 / 255) - 23;
+    size_t local;
+    if (plen <= X) local = (size_t)plen;
+    else {
+        const unsigned long long K = M + ((plen - M) % (db.usable - 4));
+        local = (size_t)(K <= X ? K : M);
+    }
+    if (at + local > db.page) return false;
+    out.assign((const char*)pg + at, local);
+    unsigned long long got = local;
+    u32 next = at + local + 4 <= db.page
+        ? (u32)pg[at + local] << 24 | (u32)pg[at + local + 1] << 16 |
+          (u32)pg[at + local + 2] << 8 | pg[at + local + 3]
+        : 0;
+    for (int hops = 0; got < plen && next; ++hops) {
+        if (hops > 200000) return false;
+        const u8* op = db.OvfPage(next);
+        if (!op) return false;
+        next = (u32)op[0] << 24 | (u32)op[1] << 16 | (u32)op[2] << 8 | op[3];
+        const size_t chunk = (size_t)std::min<unsigned long long>(db.usable - 4, plen - got);
+        if (4 + chunk > db.page) return false;
+        out.append((const char*)op + 4, chunk);
+        got += chunk;
+    }
+    return got == plen;
+}
+
+/* in-order walk of a b-tree; emit(row, rowid) returns false to stop early */
+template <class F> static bool SqWalk(SqDb& db, u32 page, bool isIndex, F& emit,
+                                      int depth, unsigned long long& visits)
+{
+    if (depth > 30 || ++visits > 250000) return false;
+    const u8* pg = db.Page(page, (size_t)depth);
+    if (!pg) { fprintf(stderr, "walk: page read fail\n"); return false; }
+    const size_t ho = page == 1 ? 100 : 0;
+    const u8* hdr = pg + ho;
+    const u8 type = hdr[0];
+    if (isIndex ? (type != 0x0A && type != 0x02) : (type != 0x0D && type != 0x05)) return false;
+    const bool leaf = type == 0x0D || type == 0x0A;
+    const u32 nCell = (u32)hdr[3] << 8 | hdr[4];
+    const size_t ptrAt = ho + (leaf ? 8u : 12u);
+    if ((size_t)ptrAt + 2u * nCell > db.page) return false;
+    if (!leaf) {
+        for (u32 i = 0; i < nCell; ++i) {
+            const u32 off = (u32)hdr[12 + 2 * i] << 8 | hdr[12 + 2 * i + 1];
+            if (off + 4 > db.page) return false;
+            const u32 child = (u32)pg[off] << 24 | (u32)pg[off + 1] << 16 |
+                              (u32)pg[off + 2] << 8 | pg[off + 3];
+            if (!SqWalk(db, child, isIndex, emit, depth + 1, visits)) return false;
+        }
+        const u32 right = (u32)hdr[8] << 24 | (u32)hdr[9] << 16 |
+                          (u32)hdr[10] << 8 | hdr[11];
+        return SqWalk(db, right, isIndex, emit, depth + 1, visits);
+    }
+    for (u32 i = 0; i < nCell; ++i) {
+        const u32 off = (u32)hdr[8 + 2 * i] << 8 | hdr[8 + 2 * i + 1];
+        if (off >= db.page) return false;
+        size_t at = off, u1 = 0, u2 = 0;
+        unsigned long long plen = 0, rowid = 0;
+        if (!SqVarint(pg + at, db.page - at, u1, plen)) return false;
+        at += u1;
+        if (isIndex) rowid = 0;
+        else {
+            if (!SqVarint(pg + at, db.page - at, u2, rowid)) return false;
+            at += u2;
+        }
+        if (plen > (64u << 20)) return false;
+        std::string rec;
+        if (!SqPayload(db, pg, at, plen, isIndex, rec)) { fprintf(stderr, "walk: payload fail\n"); return false; }
+        if (!emit((const u8*)rec.data(), rec.size(), (long long)rowid)) return true;
+    }
+    return true;
+}
+
+/* columns from CREATE TABLE: top-level defs, quoted ids, IPK column index */
+static void SqColumnsFromSql(const std::wstring& sql,
+                             std::vector<std::wstring>& cols, int& ipk)
+{
+    ipk = -1;
+    const size_t open = sql.find(L'(');
+    if (open == std::wstring::npos) return;
+    size_t j = open + 1;
+    wchar_t q = 0;
+    int depth = 1;
+    for (; j < sql.size(); ++j) {
+        const wchar_t c = sql[j];
+        if (q) { if (c == q) q = 0; continue; }
+        if (c == L'\'' || c == L'"' || c == L'`') { q = c; continue; }
+        if (c == L'[') { q = L']'; continue; }
+        if (c == L'(') ++depth;
+        else if (c == L')' && !--depth) break;
+    }
+    /* split the body on top-level commas */
+    std::vector<std::wstring> defs;
+    {
+        std::wstring cur;
+        q = 0; depth = 0;
+        for (size_t i = open + 1; i < j; ++i) {
+            const wchar_t c = sql[i];
+            if (q) { cur += c; if (c == q) q = 0; continue; }
+            if (c == L'\'' || c == L'"' || c == L'`') { q = c; cur += c; continue; }
+            if (c == L'[') { q = L']'; cur += c; continue; }
+            if (c == L'(') ++depth;
+            else if (c == L')') --depth;
+            else if (c == L',' && !depth) { defs.push_back(std::move(cur)); cur.clear(); continue; }
+            cur += c;
+        }
+        defs.push_back(std::move(cur));
+    }
+    static const WCHAR* kw[] = { L"primary", L"unique", L"check", L"foreign", L"constraint" };
+    for (std::wstring& d : defs) {
+        size_t a = 0;
+        while (a < d.size() && (d[a] == L' ' || d[a] == L'\t' || d[a] == L'\r' || d[a] == L'\n')) ++a;
+        if (a >= d.size()) continue;
+        /* table-level constraints have no column */
+        {
+            std::wstring low;
+            for (size_t i = a; i < d.size() && i < a + 12; ++i) low += SqLow(d[i]);
+            bool isKw = false;
+            for (const WCHAR* k : kw) {
+                const size_t kl = wcslen(k);
+                if (!_wcsnicmp(low.c_str(), k, kl) &&
+                    (low.size() <= kl || !iswalnum((wint_t)low[kl]))) { isKw = true; break; }
+            }
+            if (isKw) continue;
+        }
+        std::wstring name;
+        wchar_t cq = 0;
+        if (d[a] == L'"' || d[a] == L'`' || d[a] == L'\'') {
+            cq = d[a] == L'\'' ? L'\'' : d[a];
+            ++a;
+            for (; a < d.size(); ++a) {
+                if (d[a] == cq) {
+                    if (a + 1 < d.size() && d[a + 1] == cq) { name += cq; ++a; continue; }
+                    ++a; break;
+                }
+                name += d[a];
+            }
+        } else if (d[a] == L'[') {
+            ++a;
+            for (; a < d.size() && d[a] != L']'; ++a) name += d[a];
+            if (a < d.size()) ++a;
+        } else {
+            for (; a < d.size() && (iswalnum((wint_t)d[a]) || d[a] == L'_' || d[a] == L'$' ||
+                                    (unsigned)d[a] >= 0x80); ++a) name += d[a];
+        }
+        if (name.empty()) continue;
+        /* INTEGER PRIMARY KEY hides the rowid: the record stores NULL there */
+        {
+            std::wstring low;
+            for (wchar_t c : d) low += SqLow(c);
+            if (ipk < 0 && low.find(L"integer") != std::wstring::npos &&
+                low.find(L"primary key") != std::wstring::npos)
+                ipk = (int)cols.size();
+        }
+        cols.push_back(std::move(name));
+        if (cols.size() >= 64) return;
+    }
+}
+
+/* ---------- ISO9660 / Joliet and CHM: one walk feeds the lister and the text ---------- */
+
+/* ISO: sector 2048, PVD at LBA 16, Joliet SVD at LBA 17 (UCS-2 names). Files
+   are stored plainly, so a member is just an extent; directory names carry a
+   trailing '/', like ZIP members. Collect() fills the lister's entry vector;
+   with a target it instead reports the member's extent. */
+static bool IsoWalk(OoxRead read, void* ctx, unsigned long long size, bool joliet,
+                    u32 lba, u64 bytes, int depth, const std::wstring& prefix,
+                    std::vector<OoxZipEntry>* out, const std::wstring* target,
+                    unsigned long long* foundOff, unsigned long long* foundLen)
+{
+    const u32 SEC = 2048;
+    if (depth > 8 || (out && out->size() >= 4000)) return true;
+    if (!lba || !bytes || bytes > (32u << 20) ||
+        (unsigned long long)lba * SEC + bytes > size) return true;
+    std::vector<u8> dir((size_t)bytes);
+    if (!read(ctx, (unsigned long long)lba * SEC, dir.data(), dir.size())) return true;
+    size_t at = 0;
+    while (at + 34 <= dir.size() && (!out || out->size() < 4000)) {
+        const u8 len = dir[at];
+        if (!len) { /* records never cross a sector boundary */
+            at = ((at + SEC) / SEC) * SEC;
+            if (at + 1 >= dir.size()) break;
+            continue;
+        }
+        if (at + len > dir.size()) break;
+        const u8* rec = dir.data() + at;
+        const u8 nameLen = rec[32];
+        if (at + 33 + nameLen > dir.size()) break;
+        const u32 ext = (u32)rec[2] | (u32)rec[3] << 8 | (u32)rec[4] << 16 | (u32)rec[5] << 24;
+        const u64 fsize = (u64)rec[10] | (u64)rec[11] << 8 |
+                          (u64)rec[12] << 16 | (u64)rec[13] << 24;
+        const u8 flags = rec[25];
+        std::wstring name;
+        if (joliet) {
+            for (unsigned i = 0; i + 1 < nameLen; i += 2)
+                name += (wchar_t)((unsigned)rec[33 + i] << 8 | rec[33 + i + 1]);
+        } else {
+            for (unsigned i = 0; i < nameLen; ++i) name += (wchar_t)rec[33 + i];
+        }
+        bool dot = false;
+        if (nameLen == 1 && rec[33] <= 1) dot = true;          /* "." ".." */
+        else if (joliet && nameLen == 8) {
+            unsigned i = 0;
+            while (i < 7 && rec[33 + i] == 0) ++i;
+            if (i == 7 && rec[40] <= 1) dot = true;
+        }
+        at += len;
+        if (dot || name.empty()) continue;
+        const bool isDir = (flags & 2) != 0;
+        if (!isDir) {
+            const size_t semi = name.find(L';');               /* drop ";1" */
+            if (semi != std::wstring::npos) name.resize(semi);
+        }
+        const std::wstring full = prefix + name + (isDir ? L"/" : L"");
+        if (target && !isDir && _wcsicmp(full.c_str(), target->c_str()) == 0) {
+            *foundOff = (unsigned long long)ext * SEC;
+            *foundLen = fsize;
+            return false;                                      /* found: stop */
+        }
+        if (out) {
+            OoxZipEntry e;
+            e.name = full;
+            e.size = isDir ? 0 : fsize;
+            e.isDir = isDir;
+            e.enc = false;
+            out->push_back(std::move(e));
+        }
+        if (isDir &&
+            !IsoWalk(read, ctx, size, joliet, ext, fsize, depth + 1, full, out,
+                     target, foundOff, foundLen))
+            return false; /* found (or read-stopped): bubble it up */
+    }
+    return true;
+}
+
+static bool IsoRoot(OoxRead read, void* ctx, unsigned long long size, bool& joliet,
+                    u32& rootLba, u64& rootSize)
+{
+    const u32 SEC = 2048;
+    if (size < 18ull * SEC) return false;
+    u8 pvd[SEC], svd[SEC];
+    if (!read(ctx, 16ull * SEC, pvd, SEC)) return false;
+    if (pvd[0] != 1 || memcmp(pvd + 1, "CD001", 5)) return false;
+    joliet = false;
+    if (read(ctx, 17ull * SEC, svd, SEC) &&
+        svd[0] == 2 && !memcmp(svd + 1, "CD001", 5) &&
+        (svd[88] == '%' && (svd[90] == '@' || svd[90] == 'C' || svd[90] == 'E')))
+        joliet = true;
+    const u8* vd = joliet ? svd : pvd;
+    rootLba = (u32)vd[158] | (u32)vd[159] << 8 | (u32)vd[160] << 16 | (u32)vd[161] << 24;
+    rootSize = (u64)vd[166] | (u64)vd[167] << 8 | (u64)vd[168] << 16 | (u64)vd[169] << 24;
+    return rootLba != 0;
+}
+
+/* CHM (ITSF): the directory itself is uncompressed; topics under section 1
+   are LZX-compressed and listed with enc=true until the decompressor is
+   validated against a real-world file. All integers are big-endian. */
+static bool ChmParse(OoxRead read, void* ctx, unsigned long long size,
+                     std::vector<OoxZipEntry>* out, const std::wstring* target,
+                     unsigned long long* foundOff, unsigned long long* foundLen)
+{
+    u8 h[0x64];
+    if (size < sizeof(h) || !read(ctx, 0, h, sizeof(h))) return false;
+    if (memcmp(h, "ITSF", 4)) return false;
+    const auto be32 = [](const u8* p) -> u32 {
+        return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3];
+    };
+    const auto be64 = [](const u8* p) -> unsigned long long {
+        unsigned long long v = 0;
+        for (int i = 0; i < 8; ++i) v = v << 8 | p[i];
+        return v;
+    };
+    const u32 version = be32(h + 4);
+    const unsigned long long dirOff = be64(h + 0x4C);
+    const unsigned long long dirLen = be64(h + 0x54);
+    if (version < 2 || version > 3 || !dirOff || dirLen < 0x1000 ||
+        dirOff + dirLen > size) return false;
+    const unsigned long long dataOff = version == 3 ? be64(h + 0x5C) : dirOff + dirLen;
+    if (dataOff > size) return false;
+
+    u8 itsp[0x40];
+    if (!read(ctx, dirOff, itsp, sizeof(itsp))) return false;
+    if (memcmp(itsp, "ITSP", 4)) return false;
+    const u32 chunkLen = be32(itsp + 8);
+    const u32 firstPmgl = be32(itsp + 0x18);
+    const u32 totalChunks = be32(itsp + 0x20);
+    if (chunkLen < 0x1000 || chunkLen > (64u << 10) ||
+        firstPmgl == 0xFFFFFFFFu || totalChunks > 100000 ||
+        dirOff + (unsigned long long)firstPmgl * chunkLen + chunkLen > size) return false;
+
+    size_t entries = 0;
+    u32 chunk = firstPmgl;
+    for (u32 guard = 0; chunk != 0xFFFFFFFFu && guard < 100000; ++guard) {
+        if (chunk >= totalChunks) break;
+        const unsigned long long at = dirOff + (unsigned long long)chunk * chunkLen;
+        if (at + chunkLen > dirOff + dirLen || at + chunkLen > size) break;
+        std::vector<u8> c((size_t)chunkLen);
+        if (!read(ctx, at, c.data(), c.size())) break;
+        if (memcmp(c.data(), "PMGL", 4)) break;
+        const u32 freeSpace = be32(c.data() + 4);
+        const u32 next = be32(c.data() + 0x10);
+        size_t end = (size_t)chunkLen;
+        if (freeSpace < end) end -= freeSpace;
+        else break;
+        size_t cur = 0x14;
+        while (cur + 1 < end) {
+            size_t nameLen = c[cur++];
+            if (nameLen == 0) continue;                     /* pad byte */
+            if (nameLen == 0xFF) {                          /* long name */
+                if (cur + 2 > end) break;
+                nameLen = (size_t)c[cur] << 8 | c[cur + 1];
+                cur += 2;
+            }
+            if (cur + nameLen > end) break;
+            std::wstring name;
+            Decode(name, (const char*)c.data() + cur, nameLen);
+            cur += nameLen;
+            if (cur + 17 > end) break;                      /* section + off + len */
+            const u8 section = c[cur];
+            const unsigned long long off = be64(c.data() + cur + 1);
+            const unsigned long long fsize = be64(c.data() + cur + 9);
+            cur += 17;
+            if (name.empty()) continue;
+            if (name[0] == L'/') name.erase(0, 1);          /* package root */
+            if (name.empty()) continue;
+            const bool isDir = name.back() == L'/';
+            if (target && !isDir && _wcsicmp(name.c_str(), target->c_str()) == 0) {
+                if (section) return false;                  /* LZX: not yet */
+                *foundOff = dataOff + off;
+                *foundLen = fsize;
+                return true;                                /* found */
+            }
+            if (out) {
+                if (name[0] == L'#' || name[0] == L'$') continue; /* metadata */
+                if (out->size() >= 8000) break;
+                OoxZipEntry e;
+                e.name = name;
+                e.size = isDir ? 0 : fsize;
+                e.isDir = isDir;
+                e.enc = section != 0;
+                out->push_back(std::move(e));
+                ++entries;
+            }
+        }
+        chunk = next;
+    }
+    return !target && entries > 0;
+}
+
+static bool IsoList(OoxRead read, void* ctx, unsigned long long size,
+                    size_t maxChars, std::wstring& out)
+{
+    bool joliet; u32 lba; u64 rs;
+    if (!IsoRoot(read, ctx, size, joliet, lba, rs)) return false;
+    std::vector<OoxZipEntry> v;
+    IsoWalk(read, ctx, size, joliet, lba, rs, 0, L"", &v, nullptr, nullptr, nullptr);
+    if (v.empty()) return false;
+    std::wstring list;
+    for (const OoxZipEntry& e : v) {
+        if (list.size() >= maxChars) break;
+        list += e.name;
+        if (!e.isDir) list += L" " + std::to_wstring(e.size);
+        list += L"\n";
+    }
+    if (list.empty()) return false;
+    out.swap(list);
+    return true;
+}
+
+static bool ChmList(OoxRead read, void* ctx, unsigned long long size,
+                    size_t maxChars, std::wstring& out)
+{
+    std::vector<OoxZipEntry> v;
+    if (!ChmParse(read, ctx, size, &v, nullptr, nullptr, nullptr)) return false;
+    std::wstring list;
+    for (const OoxZipEntry& e : v) {
+        if (list.size() >= maxChars) break;
+        list += e.name;
+        if (!e.isDir) list += L" " + std::to_wstring(e.size) + (e.enc ? L" [LZX]" : L"");
+        list += L"\n";
+    }
+    if (list.empty()) return false;
+    out.swap(list);
+    return true;
+}
+
+
 #include "4PeekRich.inl"
 #include "4PeekPptx.inl"
+
+/* ---------- XPS / OXPS (phase 1: text per page) ---------- */
+
+/* OPC part path from a Source attribute: package-absolute ("/a/b") stays at
+   the root, relative targets resolve against the referencing part's folder,
+   and "../" climbs it (the PPTX helper instead maps ../ onto "ppt/", which
+   is wrong here). */
+static std::string XpsPartPath(const std::string& tgt, const std::string& baseDir)
+{
+    std::string p = tgt;
+    for (char& c : p) if (c == '\\') c = '/';
+    while (!p.empty() && p[0] == '/') p.erase(0, 1);
+    if (tgt.size() && tgt[0] == '/') return p; /* was package-absolute */
+    if (p.compare(0, 3, "../") != 0) return baseDir + p;
+    std::string cur = baseDir, rest = p;
+    while (rest.compare(0, 3, "../") == 0) {
+        rest = rest.substr(3);
+        if (cur.size() <= 1) return rest;
+        const size_t pos = cur.rfind('/', cur.size() - 2);
+        if (pos == std::string::npos) return rest;
+        cur = cur.substr(0, pos + 1);
+    }
+    return cur + rest;
+}
+
+/* "a,b,c,d,e,f" affine matrix, as in RenderTransform */
+struct XpsM {
+    double a = 1, b = 0, c = 0, d = 1, e = 0, f = 0;
+    /* this applied after the inner (child) matrix */
+    XpsM Of(const XpsM& m) const
+    {
+        return { a * m.a + c * m.b, b * m.a + d * m.b, a * m.c + c * m.d, b * m.c + d * m.d,
+                 a * m.e + c * m.f + e, b * m.e + d * m.f + f };
+    }
+};
+
+static bool XpsNumbers(const std::string& s, double* v, int want)
+{
+    const char* at = s.c_str();
+    for (int i = 0; i < want; ++i) {
+        while (*at == ' ' || *at == ',') ++at;
+        char* end = nullptr;
+        v[i] = strtod(at, &end);
+        if (end == at) return false;
+        at = end;
+    }
+    return true;
+}
+
+static XpsM XpsMatrix(const std::string& s)
+{
+    double v[6];
+    if (!XpsNumbers(s, v, 6)) return XpsM();
+    return { v[0], v[1], v[2], v[3], v[4], v[5] };
+}
+
+/* XPS parts may be stored interleaved ("part/[0].piece" ... "[n].last.piece")
+   and may be UTF-16 */
+static std::string XpsPart(Zip& z, const std::string& name, size_t cap)
+{
+    std::string r = z.Part(name.c_str(), cap);
+    if (r.empty()) {
+        for (int i = 0; i < 4096 && r.size() < cap; ++i) {
+            const std::string base = name + "/[" + std::to_string(i) + "]";
+            int at = z.Find((base + ".piece").c_str(), base.size() + 6);
+            const bool last = at < 0;
+            if (last) at = z.Find((base + ".last.piece").c_str(), base.size() + 11);
+            if (at < 0) break;
+            r += z.PartAt(at, cap - r.size());
+            if (last) break;
+        }
+    }
+    return r;
+}
+
+static std::string XpsXmlPart(Zip& z, const std::string& name, size_t cap)
+{
+    std::string r = XpsPart(z, name, cap);
+    if (r.size() < 2 || !(((u8)r[0] == 0xFF && (u8)r[1] == 0xFE) || ((u8)r[0] == 0xFE && (u8)r[1] == 0xFF)))
+        return r;
+    const bool be = (u8)r[0] == 0xFE;
+    std::string o;
+    o.reserve(r.size() / 2);
+    for (size_t i = 2; i + 1 < r.size(); i += 2) {
+        unsigned c = be ? (u8)r[i] << 8 | (u8)r[i + 1] : (u8)r[i + 1] << 8 | (u8)r[i];
+        if (c >= 0xD800 && c < 0xDC00 && i + 3 < r.size()) {
+            const unsigned lo = be ? (u8)r[i + 2] << 8 | (u8)r[i + 3] : (u8)r[i + 3] << 8 | (u8)r[i + 2];
+            if (lo >= 0xDC00 && lo < 0xE000) { c = 0x10000 + ((c - 0xD800) << 10) + (lo - 0xDC00); i += 2; }
+        }
+        if (c < 0x80) o += (char)c;
+        else if (c < 0x800) { o += (char)(0xC0 | c >> 6); o += (char)(0x80 | (c & 63)); }
+        else if (c < 0x10000) { o += (char)(0xE0 | c >> 12); o += (char)(0x80 | ((c >> 6) & 63)); o += (char)(0x80 | (c & 63)); }
+        else { o += (char)(0xF0 | c >> 18); o += (char)(0x80 | ((c >> 12) & 63)); o += (char)(0x80 | ((c >> 6) & 63)); o += (char)(0x80 | (c & 63)); }
+    }
+    return o;
+}
+
+/* family name and style of an embedded font */
+struct XpsFont { std::wstring family; bool bold = false, italic = false; };
+
+static XpsFont XpsReadFont(Zip& z, const std::string& path)
+{
+    XpsFont out;
+    std::string d = XpsPart(z, path, 8u << 20);
+    if (d.size() < 64) return out;
+    /* .odttf: the first 32 bytes are XORed with the GUID of the file name,
+       its 16 bytes taken backwards (ECMA-388 9.1.7.3) */
+    const size_t slash = path.rfind('/');
+    if (path.size() > 6 && (path.find(".odttf") != std::string::npos || path.find(".ODTTF") != std::string::npos)) {
+        u8 key[16]; int n = 0, hi = -1;
+        for (size_t i = slash == std::string::npos ? 0 : slash + 1; i < path.size() && path[i] != '.' && n < 16; ++i) {
+            const char ch = path[i];
+            const int v = ch >= '0' && ch <= '9' ? ch - '0' : (ch | 32) >= 'a' && (ch | 32) <= 'f' ? (ch | 32) - 'a' + 10 : -1;
+            if (v < 0) continue;
+            if (hi < 0) hi = v; else { key[n++] = (u8)(hi << 4 | v); hi = -1; }
+        }
+        if (n != 16) return out;
+        for (int i = 0; i < 32; ++i) d[i] ^= (char)key[15 - i % 16];
+    }
+    const u8* p = (const u8*)d.data();
+    const size_t size = d.size();
+    auto be16 = [&](size_t at) { return at + 2 <= size ? (unsigned)(p[at] << 8 | p[at + 1]) : 0u; };
+    auto be32 = [&](size_t at) { return (size_t)((unsigned long)be16(at) << 16 | be16(at + 2)); };
+    if (be32(0) != 0x00010000 && be32(0) != 0x4F54544F /* OTTO */) return out;
+    const unsigned tables = be16(4);
+    for (unsigned t = 0; t < tables && 12 + (size_t)t * 16 + 16 <= size; ++t) {
+        const size_t rec = 12 + (size_t)t * 16, off = be32(rec + 8);
+        if (off >= size) continue;
+        if (!memcmp(p + rec, "OS/2", 4)) {
+            const unsigned sel = be16(off + 62);
+            out.italic = (sel & 1) != 0;
+            out.bold = (sel & 32) != 0 || be16(off + 4) >= 600;
+        } else if (!memcmp(p + rec, "name", 4)) {
+            const unsigned count = be16(off + 2);
+            const size_t strings = off + be16(off + 4);
+            for (unsigned k = 0; k < count && k < 256; ++k) {
+                const size_t r = off + 6 + (size_t)k * 12;
+                if (be16(r) != 3 || be16(r + 6) != 1) continue; /* Windows, family */
+                const size_t len = be16(r + 8), at = strings + be16(r + 10);
+                if (at + len > size) continue;
+                out.family.clear();
+                for (size_t i = 0; i + 1 < len && i < 128; i += 2) out.family += (wchar_t)be16(at + i);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+/* XPS is OPC (ZIP): _rels/.rels points at the FixedDocumentSequence, whose
+   DocumentReference entries point at FixedDocuments, whose PageContent
+   entries point at FixedPages. Each page is rebuilt as flowing text that keeps
+   its layout: Glyphs runs on one baseline form a paragraph, indented to where
+   the line starts, with tab stops for columns; Canvas / Glyphs transforms are
+   applied; the embedded fonts give family, bold and italic. Image brushes are
+   placed by their vertical position ({StaticResource} through the page's
+   ResourceDictionary). Vector Path art is not drawn. */
+static bool XpsRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* pages)
+{
+    if (!z.Open()) return false;
+    std::string seqPart;
+    const std::string rootRels = XpsXmlPart(z, "_rels/.rels", 1u << 20);
+    if (!rootRels.empty()) {
+        Tok t; Xml x(rootRels);
+        while (x.Next(t)) {
+            if (!t.tag || t.close || t.name != "Relationship") continue;
+            if (Attr(t, "Type").find("fixedrepresentation") == std::string::npos) continue;
+            std::string tgt = Attr(t, "Target");
+            while (!tgt.empty() && (tgt[0] == '/' || tgt[0] == '\\')) tgt.erase(0, 1);
+            for (char& c : tgt) if (c == '\\') c = '/';
+            seqPart = tgt;
+            break;
+        }
+    }
+    if (seqPart.empty()) { /* OXPS and nonstandard writers: first .fdseq part */
+        for (size_t i = 0; i < z.idx.size(); ++i) {
+            const char* n = z.idx[i].name;
+            const size_t nl = z.idx[i].nl;
+            if (nl > 6 && !memcmp(n + nl - 6, ".fdseq", 6)) { seqPart.assign(n, nl); break; }
+        }
+    }
+    if (seqPart.empty()) return false;
+    const size_t sSlash = seqPart.rfind('/');
+    const std::string seqDir = sSlash == std::string::npos ? std::string() : seqPart.substr(0, sSlash + 1);
+
+    const std::string seqXml = XpsXmlPart(z, seqPart, 4u << 20);
+    if (seqXml.empty()) return false;
+
+    struct XpsItem {
+        double x = 0, y = 0;          /* page position, 1/96 in */
+        double em = 12;               /* FontRenderingEmSize, 1/96 in */
+        bool img = false, bold = false, italic = false;
+        bool colored = false;         /* explicit Fill other than black */
+        unsigned fill = 0;            /* 0x00BBGGRR */
+        int font = 0;                 /* RTF font number */
+        std::wstring text;            /* text run */
+        std::string src;              /* image part path (resolved) */
+        double w = 0, h = 0;          /* image viewport, 1/96 in */
+    };
+
+    /* first pass: page parts in document order, so headers can show "n / total" */
+    std::vector<std::pair<std::string, std::string>> pageParts; /* path, dir */
+    Tok t; Xml x(seqXml);
+    while (x.Next(t)) {
+        if (!t.tag || t.close || t.name != "DocumentReference") continue;
+        const std::string fxd = XpsPartPath(Attr(t, "Source"), seqDir);
+        if (fxd.empty()) continue;
+        const std::string fx = XpsXmlPart(z, fxd, 4u << 20);
+        if (fx.empty()) continue;
+        const size_t fSlash = fxd.rfind('/');
+        const std::string fxdDir = fSlash == std::string::npos ? std::string() : fxd.substr(0, fSlash + 1);
+        Tok p; Xml px(fx);
+        while (px.Next(p)) {
+            if (!p.tag || p.close || p.name != "PageContent") continue;
+            const std::string pagePath = XpsPartPath(Attr(p, "Source"), fxdDir);
+            if (pagePath.empty() || pageParts.size() >= 512) continue;
+            const size_t pSlash = pagePath.rfind('/');
+            pageParts.push_back({ pagePath, pSlash == std::string::npos ? std::string()
+                                                : pagePath.substr(0, pSlash + 1) });
+        }
+    }
+    if (pageParts.empty()) return false;
+
+    OfficeRtf r;
+    std::map<std::string, std::pair<XpsFont, int>> fonts; /* by part: style, RTF number */
+    *pageTw = 11906; *marTw = 720;
+    int emitted = 0;
+    for (size_t pi = 0; pi < pageParts.size() && !r.Full(); ++pi) {
+        const std::string pg = XpsXmlPart(z, pageParts[pi].first, 12u << 20);
+        if (pg.empty()) continue;
+        const std::string& pageDir = pageParts[pi].second;
+
+        std::vector<XpsItem> items;
+        std::map<std::string, XpsItem> dict; /* StaticResource image brushes */
+        std::vector<XpsM> canvas(1);
+        bool inFill = false, inCanvasXform = false;
+        int dictDepth = 0;
+        auto place = [&](XpsItem& it, const XpsM& m) { /* into page coordinates */
+            const double px = it.x, py = it.y;
+            it.x = m.a * px + m.c * py + m.e;
+            it.y = m.b * px + m.d * py + m.f;
+            it.em *= sqrt(m.c * m.c + m.d * m.d);
+            it.w *= sqrt(m.a * m.a + m.b * m.b);
+            it.h *= sqrt(m.c * m.c + m.d * m.d);
+        };
+        Tok g; Xml gx(pg);
+        while (gx.Next(g) && items.size() < 20000) {
+            if (!g.tag) continue;
+            if (g.close) {
+                if (g.name == "ResourceDictionary" && dictDepth) --dictDepth;
+                else if (g.name == "Path.Fill") inFill = false;
+                else if (g.name == "Canvas" && canvas.size() > 1) canvas.pop_back();
+                else if (g.name == "Canvas.RenderTransform") inCanvasXform = false;
+                continue;
+            }
+            if (g.name == "ResourceDictionary") { if (!g.empty) ++dictDepth; continue; }
+            if (g.name == "Path.Fill") { inFill = !g.empty; continue; }
+            if (g.name == "Canvas") {
+                if (!g.empty && canvas.size() < 64)
+                    canvas.push_back(canvas.back().Of(XpsMatrix(Attr(g, "RenderTransform"))));
+                continue;
+            }
+            if (g.name == "Canvas.RenderTransform") { inCanvasXform = !g.empty; continue; }
+            if (g.name == "MatrixTransform" && inCanvasXform) {
+                canvas.back() = canvas.back().Of(XpsMatrix(Attr(g, "Matrix")));
+                continue;
+            }
+            if (g.name == "FixedPage") {
+                if (pi == 0) { /* the page mirrors the real XPS page width */
+                    const std::string w = Attr(g, "Width");
+                    const double wpx = w.empty() ? 0 : strtod(w.c_str(), nullptr);
+                    if (wpx > 100 && wpx < 5000) *pageTw = (int)(wpx * 15);
+                }
+                continue;
+            }
+            if (g.name == "Glyphs") {
+                std::string uni = Attr(g, "UnicodeString");
+                if (uni.compare(0, 2, "{}") == 0) uni.erase(0, 2); /* XAML escape */
+                if (uni.empty()) continue; /* Indices-only runs carry no text */
+                XpsItem it;
+                it.x = strtod(Attr(g, "OriginX").c_str(), nullptr);
+                it.y = strtod(Attr(g, "OriginY").c_str(), nullptr);
+                const double em = strtod(Attr(g, "FontRenderingEmSize").c_str(), nullptr);
+                if (em > 1 && em <= 300) it.em = em;
+                const std::string uri = Attr(g, "FontUri");
+                if (!uri.empty() && uri[0] != '{') {
+                    const std::string part = XpsPartPath(uri.substr(0, uri.find('#')), pageDir);
+                    auto hit = fonts.find(part);
+                    if (hit == fonts.end() && fonts.size() < 64) {
+                        XpsFont f = XpsReadFont(z, part);
+                        int num = 0;
+                        if (!f.family.empty()) {
+                            for (size_t k = 0; k < r.fonts.size() && !num; ++k)
+                                if (r.fonts[k] == f.family) num = (int)k + 1;
+                            if (!num) { r.fonts.push_back(f.family); num = (int)r.fonts.size(); }
+                        }
+                        hit = fonts.emplace(part, std::make_pair(std::move(f), num)).first;
+                    }
+                    if (hit != fonts.end()) {
+                        it.bold = hit->second.first.bold;
+                        it.italic = hit->second.first.italic;
+                        it.font = hit->second.second;
+                    }
+                }
+                const std::string sim = Attr(g, "StyleSimulations");
+                if (sim.find("Bold") != std::string::npos) it.bold = true;
+                if (sim.find("Italic") != std::string::npos) it.italic = true;
+                const std::string fill = Attr(g, "Fill");   /* "#AARRGGBB" or "#RRGGBB" */
+                if ((fill.size() == 7 || fill.size() == 9) && fill[0] == '#') {
+                    const unsigned long v = strtoul(fill.c_str() + 1, nullptr, 16);
+                    const unsigned a = fill.size() == 9 ? (unsigned)(v >> 24) : 255;
+                    const unsigned rgb = (unsigned)(v & 0xFFFFFF);
+                    if (a && rgb) {
+                        it.colored = true;
+                        it.fill = (rgb & 255) << 16 | (rgb & 0xFF00) | rgb >> 16;
+                    }
+                }
+                place(it, canvas.back().Of(XpsMatrix(Attr(g, "RenderTransform"))));
+                Decode(it.text, uni.data(), uni.size());
+                items.push_back(std::move(it));
+                continue;
+            }
+            if (g.name == "ImageBrush") {
+                XpsItem it;
+                it.img = true;
+                std::string src = Attr(g, "ImageSource");
+                double v[4];
+                if (XpsNumbers(Attr(g, "Viewport"), v, 4)) { it.x = v[0]; it.y = v[1]; it.w = v[2]; it.h = v[3]; }
+                if (dictDepth) { /* dictionary brush: resolve on demand */
+                    std::string key = Attr(g, "Key");
+                    if (key.empty()) key = Attr(g, "x:Key");
+                    if (!key.empty() && !src.empty()) { it.src = src; dict[key] = std::move(it); }
+                    continue;
+                }
+                if (!inFill) continue; /* opacity masks and stray brushes wait */
+                if (src.empty() || it.w <= 0 || it.h <= 0) continue;
+                it.src = XpsPartPath(src, pageDir);
+                place(it, canvas.back());
+                items.push_back(std::move(it));
+                continue;
+            }
+            if (g.name == "Path") { /* Fill="{StaticResource key}" */
+                const std::string fill = Attr(g, "Fill");
+                if (fill.compare(0, 16, "{StaticResource ") != 0 || fill.back() != '}') continue;
+                const auto hit = dict.find(fill.substr(16, fill.size() - 17));
+                if (hit == dict.end()) continue;
+                XpsItem it = hit->second;
+                it.src = XpsPartPath(it.src, pageDir);
+                place(it, canvas.back().Of(XpsMatrix(Attr(g, "RenderTransform"))));
+                if (it.w > 0 && it.h > 0) items.push_back(std::move(it));
+                continue;
+            }
+        }
+        std::stable_sort(items.begin(), items.end(),
+                         [](const XpsItem& a, const XpsItem& b) { return a.y < b.y; });
+        /* runs within a third of the em of each other share a line: order each
+           line left to right */
+        std::vector<size_t> lines; /* first item of each line */
+        for (size_t i = 0; i < items.size(); ++i)
+            if (!i || items[i].img || items[i - 1].img || items[i].y - items[i - 1].y > items[i].em * 0.33)
+                lines.push_back(i);
+        lines.push_back(items.size());
+        double left = 1e9; /* the page's own left margin maps onto ours */
+        for (size_t k = 0; k + 1 < lines.size(); ++k) {
+            std::stable_sort(items.begin() + lines[k], items.begin() + lines[k + 1],
+                             [](const XpsItem& a, const XpsItem& b) { return a.x < b.x; });
+            if (!items[lines[k]].img) left = std::min(left, std::max(0.0, items[lines[k]].x));
+        }
+        if (left == 1e9) left = 0;
+
+        if (emitted) r.Cmd("\\page ");
+        ++emitted;
+        /* Canvas-style page frame like the slide deck, so each page reads
+           as one unit in the continuous document view ("n / total" too) */
+        r.Cmd("\\pard\\sa120\\brdrt\\brdrs\\brdrw15\\brdrl\\brdrs\\brdrw15\\brdrr\\brdrs\\brdrw15\\brdrb\\brdrs\\brdrw15\\fs16 ");
+        r.Cmd((std::to_string(pi + 1) + " / " + std::to_string(pageParts.size()) + "\\par\n").c_str());
+        const long maxW = *pageTw - 2 * *marTw;
+        double prevY = -1, prevEm = 0;
+        for (size_t k = 0; k + 1 < lines.size() && !r.Full(); ++k) {
+            const XpsItem& first = items[lines[k]];
+            if (first.img) {
+                const std::string img = XpsPart(z, first.src, 12u << 20);
+                r.Cmd("\\pard\\sa80 ");
+                if (!img.empty() && r.Picture((const unsigned char*)img.data(), img.size(),
+                                              (long)(first.w * 15), (long)(first.h * 15), maxW))
+                    r.Cmd("\\par\n");
+                else /* JXR (WDPEncoded), missing part or decoder miss */
+                    r.Cmd("\\i\\fs16 [image]\\i0\\par\n");
+                prevY = -1;
+                continue;
+            }
+            /* a gap wider than the text before it can explain starts a column */
+            std::vector<long> tabAt(lines[k + 1] - lines[k], -1);
+            double end = first.x;
+            for (size_t i = lines[k]; i < lines[k + 1]; ++i) {
+                const XpsItem& it = items[i];
+                if (i > lines[k] && it.x - end > it.em * 1.5)
+                    tabAt[i - lines[k]] = std::min((long)((it.x - left) * 15), maxW - 300);
+                end = std::max(end, it.x + it.text.size() * it.em * 0.5);
+            }
+            const long indent = std::max(0L, std::min((long)((first.x - left) * 15), maxW * 3 / 4));
+            r.Cmd("\\pard");
+            r.Num("\\li", indent);
+            /* a vertical jump beyond a line-and-a-half is a paragraph gap */
+            if (prevY >= 0 && first.y - prevY > std::max(prevEm, first.em) * 1.6) r.Num("\\sb", 160);
+            for (const long tx : tabAt) if (tx > indent) r.Num("\\tx", tx);
+            for (size_t i = lines[k]; i < lines[k + 1]; ++i) {
+                const XpsItem& it = items[i];
+                if (i > lines[k]) {
+                    const std::wstring& before = items[i - 1].text;
+                    if (tabAt[i - lines[k]] > indent) r.Cmd("\\tab ");
+                    else if (!before.empty() && before.back() != L' ' && !it.text.empty() && it.text[0] != L' ')
+                        r.Cmd(" ");
+                }
+                const int fsHalf = std::max(12, std::min(240, (int)(it.em * 1.5 + 0.5)));
+                r.Cmd("{");
+                r.Num("\\f", it.font);
+                r.Num("\\fs", fsHalf);
+                if (it.bold) r.Cmd("\\b ");
+                if (it.italic) r.Cmd("\\i ");
+                if (it.colored) r.Num("\\cf", r.Color(it.fill));
+                for (wchar_t c : it.text) r.Text(c);
+                r.Cmd("}");
+            }
+            r.Cmd("\\par\n");
+            prevY = first.y; prevEm = first.em;
+        }
+    }
+    if (!emitted) return false;
+    rtf = r.Finish();
+    if (pages) *pages = emitted;
+    return true;
+}
 
 /* Remove leading/trailing LF markers in one pass. Repeated erase(begin())
    shifted the whole document for every leading blank line (quadratic on files
@@ -2131,6 +3141,116 @@ static void TrimOuterLf(std::wstring& text)
 }
 
 } /* namespace */
+
+/* exported (4PeekFormats.cpp links it): the SQLite helpers above live in the
+   anonymous namespace and stay visible from here */
+bool OoxSqliteToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& out)
+{
+    try {
+        SqDb db;
+        db.read = read; db.ctx = ctx; db.size = size;
+        if (!db.Open()) return false;
+        struct Tbl { std::wstring name; u32 root; bool isIndex; std::vector<std::wstring> cols; int ipk; };
+        std::vector<Tbl> tbls;
+        unsigned long long visits = 0;
+        auto schema = [&](const u8* rec, size_t rn, long long) -> bool {
+            std::vector<std::wstring> row;
+            if (!SqRowCells(db, rec, rn, row, 8) || row.size() < 5) {
+                return true;
+            }
+            if (row[0] != L"table" || row[1].rfind(L"sqlite_", 0) == 0) return true;
+            const u32 root = row[3] == L"0" ? 0 : (u32)_wtol(row[3].c_str());
+            if (!root) return true; /* virtual table: no b-tree of its own */
+            Tbl t;
+            t.name = row[1];
+            t.root = root;
+            /* OvfPage, not Page(level 0): this peek runs while the schema
+               walk is still iterating page 1, which lives in lvl[0] */
+            const u8* pg = db.OvfPage(root);
+            const u8 ty = pg ? pg[root == 1 ? 100 : 0] : 0;
+            t.isIndex = ty == 0x02 || ty == 0x0A; /* WITHOUT ROWID */
+            SqColumnsFromSql(row[4], t.cols, t.ipk);
+            if (t.cols.empty()) t.cols.push_back(L"rowid");
+            tbls.push_back(std::move(t));
+            return tbls.size() < 48;
+        };
+        if (!SqWalk(db, 1, false, schema, 0, visits)) return tbls.size() > 0;
+
+        for (const Tbl& t : tbls) {
+            Grid g;
+            g.push_back(t.cols);
+            visits = 0;
+            auto rows = [&](const u8* rec, size_t rn, long long rowid) -> bool {
+                std::vector<std::wstring> row;
+                if (SqRowCells(db, rec, rn, row, 64)) {
+                    if (row.size() > 64) row.resize(64);
+                    if (t.ipk >= 0 && t.ipk < (int)row.size() && row[t.ipk].empty() && rowid > 0)
+                        row[t.ipk] = std::to_wstring(rowid);
+                    g.push_back(std::move(row));
+                }
+                return g.size() < 401; /* header + 400 rows */
+            };
+            const bool walked = SqWalk(db, t.root, t.isIndex, rows, 0, visits);
+            AddSheet(out, t.name, g, !walked || g.size() >= 401);
+            if (out.names.size() >= 48) break;
+        }
+        out.firstRowNames = true;
+        return !out.names.empty();
+    } catch (...) { return false; }
+}
+
+/* lister entries + stored-member location for ISO/CHM (4PeekList.inl) */
+bool OoxIsoEntries(OoxRead read, void* ctx, unsigned long long size,
+                   std::vector<OoxZipEntry>& out)
+{
+    try {
+        bool joliet; u32 lba; u64 rs;
+        if (!IsoRoot(read, ctx, size, joliet, lba, rs)) return false;
+        IsoWalk(read, ctx, size, joliet, lba, rs, 0, L"", &out, nullptr, nullptr, nullptr);
+        return !out.empty();
+    } catch (...) { return false; }
+}
+
+bool OoxChmEntries(OoxRead read, void* ctx, unsigned long long size,
+                   std::vector<OoxZipEntry>& out)
+{
+    try { return ChmParse(read, ctx, size, &out, nullptr, nullptr, nullptr); }
+    catch (...) { return false; }
+}
+
+bool OoxIsoLocate(OoxRead read, void* ctx, unsigned long long size,
+                  const std::wstring& name, unsigned long long* off,
+                  unsigned long long* len)
+{
+    try {
+        bool joliet; u32 lba; u64 rs;
+        if (!IsoRoot(read, ctx, size, joliet, lba, rs)) return false;
+        std::wstring target = name;
+        for (wchar_t& c : target) if (c == L'\\') c = L'/';
+        unsigned long long fo = 0, fl = 0;
+        /* IsoWalk reports "found" with false */
+        if (!IsoWalk(read, ctx, size, joliet, lba, rs, 0, L"", nullptr,
+                     &target, &fo, &fl)) {
+            *off = fo; *len = fl;
+            return true;
+        }
+        return false;
+    } catch (...) { return false; }
+}
+
+bool OoxChmLocate(OoxRead read, void* ctx, unsigned long long size,
+                  const std::wstring& name, unsigned long long* off,
+                  unsigned long long* len)
+{
+    try {
+        unsigned long long fo = 0, fl = 0;
+        if (ChmParse(read, ctx, size, nullptr, &name, &fo, &fl)) {
+            *off = fo; *len = fl;
+            return true;
+        }
+        return false;
+    } catch (...) { return false; }
+}
 
 static bool DocPropsFromZip(Zip& z, OoxKind kind, int* pages, int* slides);
 
@@ -2154,6 +3274,12 @@ bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
             if (!z.Open() || !PptxRtf(z, rtf, pageTw, marTw, &n, &p)) return false;
             if (pages) *pages = n;
             if (pics) *pics = p;
+            return true;
+        }
+        if (doc == DOC_XPS) {
+            int n = -1;
+            if (!z.Open() || !XpsRtf(z, rtf, pageTw, marTw, &n)) return false;
+            if (pages) *pages = n;
             return true;
         }
         if (doc == DOC_WORD97 || doc == DOC_PPT) {
@@ -2210,7 +3336,6 @@ void OoxSheetAdd(OoxSheet& s, const std::wstring& name, OoxGrid& g, bool more)
     AddSheet(s, name, g, more);
 }
 
-
 bool OoxmlToText(OoxRead read, void* ctx, unsigned long long size,
                  OoxKind kind, size_t maxChars, std::wstring& out,
                  int* pages, int* slides)
@@ -2238,11 +3363,14 @@ bool OoxmlToText(OoxRead read, void* ctx, unsigned long long size,
             if (out.size() > maxChars) out.resize(maxChars);
             TrimOuterLf(out);
             return true;
-        } else if (kind == OOX_RTF || kind == OOX_EML || kind == OOX_TAR) {
-            /* raw formats with no container */
+        } else if (kind == OOX_RTF || kind == OOX_EML || kind == OOX_TAR ||
+                   kind == OOX_ISO || kind == OOX_CHM) {
+            /* raw formats with no container (or listings over their own layout) */
             ok = kind == OOX_RTF ? RtfText(read, ctx, size, maxChars, out)
                : kind == OOX_EML ? EmlText(read, ctx, size, maxChars, out)
-               : TarList(read, ctx, size, maxChars, out);
+               : kind == OOX_TAR ? TarList(read, ctx, size, maxChars, out)
+               : kind == OOX_ISO ? IsoList(read, ctx, size, maxChars, out)
+               : ChmList(read, ctx, size, maxChars, out);
             if (!ok) return false;
             if (out.size() > maxChars) out.resize(maxChars);
             TrimOuterLf(out);

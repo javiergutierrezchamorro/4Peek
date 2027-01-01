@@ -1109,6 +1109,17 @@ static BOOL IsDeckPath(const WCHAR* path)
     return k == OOX_SLIDES || k == OOX_PPT || k == OOX_ODF_SLIDES;
 }
 
+/* CBZ: the image viewer flips the ZIP's image members as pages. The page is
+   viewer state, so Load/LoadWorker read it and the worker reports the total
+   back (single writer per load; an aligned int cannot tear). */
+static BOOL IsCbzPath(const WCHAR* path)
+{
+    const WCHAR* e = PathFindExtensionW(path);
+    return e && !_wcsicmp(e, L".cbz");
+}
+static int g_cbzPage = 0;
+static int g_cbzCount = 0;
+
 /* worker thread: owns nothing of the LoadResult, which the UI may have freed */
 static void PostSlowThumb(const WCHAR* path, LONG gen, int mode)
 {
@@ -1257,17 +1268,28 @@ static DWORD WINAPI LoadWorker(LPVOID param)
             /* EXIF only for our own raw decode — shell thumbnails come pre-rotated */
             const WCHAR* ie = PathFindExtensionW(r->path);
             const BOOL icon = !_wcsicmp(ie, L".ico") || !_wcsicmp(ie, L".cur"); /* quick in Shell */
+            const BOOL cbz = IsCbzPath(r->path);
+            int cbzCount = 0;
             int orient = 0;
             const int edge = ImageDecodeEdge();
             if (icon ? LoadImageFile(r->path, &r->bmp, edge, &orient)
+                     : cbz ? LoadCbzPage(r->path, g_cbzPage, &r->bmp, edge, &cbzCount)
                      : LoadImageFileNoShell(r->path, &r->bmp, edge, &orient)) {
                 ApplyExifOrientation(orient, r->bmp);
-                if (r->bmp) /* tooltip: dimensions + colour depth */
+                if (r->bmp) { /* tooltip: dimensions + colour depth (+ page) */
                     swprintf_s(r->fmt, L"%s: %lu \u00D7 %lu \u00B7 %u bpp",
                                Tr(L"Dimensions"),
                                (unsigned long)r->bmp->GetWidth(),
                                (unsigned long)r->bmp->GetHeight(),
                                (unsigned)((r->bmp->GetPixelFormat() >> 8) & 0xFF));
+                    if (cbz && cbzCount > 1) {
+                        const size_t len = wcslen(r->fmt);
+                        if (len < _countof(r->fmt)) /* swprintf_s rejects a zero size */
+                            swprintf_s(r->fmt + len, _countof(r->fmt) - len, L" \u00B7 %s %d / %d",
+                                       Tr(L"Pages"), g_cbzPage + 1, cbzCount);
+                    }
+                }
+                if (cbz) g_cbzCount = cbzCount;
             }
             else if (!LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
                 r->kind = K_FALLBACK; /* details card now, picture when ready */
@@ -4221,24 +4243,34 @@ static void LoadZipCard(const WCHAR* path)
     HANDLE h = CreateFileW(lp, GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    /* ISO/CHM feed the very same lister shape as ZIP (OoxZipEntry); only the
+       walker differs */
+    const WCHAR* arcExt = PathFindExtensionW(path);
+    const BOOL isoArc = arcExt && !_wcsicmp(arcExt, L".iso");
+    const BOOL chmArc = arcExt && !_wcsicmp(arcExt, L".chm");
     std::vector<OoxZipEntry> v;
     if (h != INVALID_HANDLE_VALUE) {
         LARGE_INTEGER sz;
         if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
             FileReadCache cache = {};
             if (FileReadCacheInit(&cache, h, (unsigned long long)sz.QuadPart)) {
-                OoxZipEntriesPath(path, ReadAtFile, &cache, (unsigned long long)sz.QuadPart, v);
+                if (isoArc) OoxIsoEntries(ReadAtFile, &cache, (unsigned long long)sz.QuadPart, v);
+                else if (chmArc) OoxChmEntries(ReadAtFile, &cache, (unsigned long long)sz.QuadPart, v);
+                else OoxZipEntriesPath(path, ReadAtFile, &cache, (unsigned long long)sz.QuadPart, v);
                 FileReadCacheDestroy(&cache);
             } else {
                 /* Allocation failure: retain correct behaviour without caching. */
-                OoxZipEntriesPath(path, [](void* c, unsigned long long off, void* dst, size_t n) -> bool {
+                auto raw = [](void* c, unsigned long long off, void* dst, size_t n) -> bool {
                     LARGE_INTEGER p; p.QuadPart = (LONGLONG)off;
                     if (!SetFilePointerEx((HANDLE)c, p, nullptr, FILE_BEGIN)) return false;
                     BYTE* b = (BYTE*)dst; size_t done = 0;
                     while (done < n) { DWORD got = 0; DWORD ask = (DWORD)MinVal(n - done, (size_t)MAXDWORD);
                         if (!ReadFile((HANDLE)c, b + done, ask, &got, nullptr) || !got) return false; done += got; }
                     return true;
-                }, h, (unsigned long long)sz.QuadPart, v);
+                };
+                if (isoArc) OoxIsoEntries(raw, h, (unsigned long long)sz.QuadPart, v);
+                else if (chmArc) OoxChmEntries(raw, h, (unsigned long long)sz.QuadPart, v);
+                else OoxZipEntriesPath(path, raw, h, (unsigned long long)sz.QuadPart, v);
             }
         }
         CloseHandle(h);
@@ -4309,6 +4341,8 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
     g_loading = TRUE;
 
     if (!path || !path[0]) { g_loading = FALSE; return; }
+    /* comic ZIP: the page position only survives when the same file reloads */
+    if (_wcsicmp(path, g_path)) g_cbzPage = 0;
     wcsncpy_s(g_path, path, _TRUNCATE);
 
     WCHAR lpa[LONG_PATH];
@@ -4768,11 +4802,23 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 PeekMessageW(&m, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE);
                 ++steps;
             }
+            /* a comic ZIP reads like a book: the reading keys turn pages,
+               exactly like they scroll a PDF; past the ends they move on to
+               the neighbouring file */
+            if (g_kind == K_IMAGE && IsCbzPath(g_path)) {
+                const int np = g_cbzPage + (wp == VK_DOWN ? steps : -steps);
+                if (np < 0 || (g_cbzCount > 0 && np >= g_cbzCount))
+                    ViewerNav(wp == VK_DOWN ? steps : -steps);
+                else {
+                    g_cbzPage = np;
+                    Load(g_path); /* same file, next page */
+                }
+                break;
+            }
             if (g_kind == K_FOLDER) {
                 for (int i = 0; i < steps; ++i) ListMoveSel(hwnd, wp == VK_UP ? -1 : 1);
             } else if (g_hDoc) {
-                for (int i = 0; i < steps; ++i)
-                    SendMessageW(g_hDoc, WM_VSCROLL, wp == VK_UP ? SB_LINEUP : SB_LINEDOWN, 0);
+                DocScrollKey(g_hDoc, wp, steps);
             } else {
                 const int oldY = g_scrollY;
                 const int dir = (g_kind == K_TEXT || g_kind == K_PDF) ? -1 : 1;
@@ -4785,15 +4831,23 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case VK_BACK: if (g_kind == K_FOLDER) ListGoUp(hwnd); break;
         case VK_PRIOR:
         case VK_NEXT: {
-            if (g_hDoc) {
-                SendMessageW(g_hDoc, WM_VSCROLL, wp == VK_PRIOR ? SB_PAGEUP : SB_PAGEDOWN, 0);
-                break;
-            }
             int pages = 1;
             MSG m;
             while (PeekMessageW(&m, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) && m.wParam == wp) {
                 PeekMessageW(&m, hwnd, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE);
                 ++pages;
+            }
+            if (g_hDoc) { DocScrollKey(g_hDoc, wp, pages); break; }
+            /* comic ZIP: PgUp/PgDn turn pages like PDF's page scroll */
+            if (g_kind == K_IMAGE && IsCbzPath(g_path)) {
+                const int np = g_cbzPage + (wp == VK_NEXT ? pages : -pages);
+                if (np < 0 || (g_cbzCount > 0 && np >= g_cbzCount))
+                    ViewerNav(wp == VK_NEXT ? pages : -pages);
+                else {
+                    g_cbzPage = np;
+                    Load(g_path);
+                }
+                break;
             }
             const int page = (ContentRect(hwnd).bottom - ContentRect(hwnd).top) - 40;
             const int oldY = g_scrollY;
@@ -4935,35 +4989,28 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (g_kind == K_DOC && g_hDoc) {
             if (GetKeyState(VK_CONTROL) < 0) {
-                ZoomCenter(hwnd, d > 0 ? 1.1 : 1.0 / 1.1);
+                ZoomCenter(hwnd, pow(1.1, d / 120.0));
                 return 0;
             }
-            /* RichEdit repaints every embedded picture on each scroll: fold
-               the queued wheel ticks into ONE EM_LINESCROLL per frame — a
-               fast spin on an image-heavy PPTX used to pay N full repaints */
-            int lines = d > 0 ? -3 : 3;
-            MSG wm;
-            while (PeekMessageW(&wm, hwnd, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE)) {
-                const int dd = GET_WHEEL_DELTA_WPARAM(wm.wParam);
-                lines += dd > 0 ? -3 : 3;
-            }
-            SendMessageW(g_hDoc, EM_LINESCROLL, 0, lines);
+            /* proportional to the delta (already coalesced above), so touchpads
+               scroll finely and a fast spin costs one repaint */
+            DocScrollBy(g_hDoc, -MulDiv(d, MulDiv(100, g_dpi, 96), WHEEL_DELTA));
             return 0;
         }
         if (GetKeyState(VK_CONTROL) < 0 && g_kind == K_PDF) {
-            ZoomCenter(hwnd, d > 0 ? 1.15 : 1.0 / 1.15);
+            ZoomCenter(hwnd, pow(1.15, d / 120.0));
             return 0;
         }
         if (GetKeyState(VK_SHIFT) < 0 && (g_kind == K_TEXT || g_kind == K_PDF)) { /* sideways */
             const int oldX = g_scrollX;
-            g_scrollX += d > 0 ? -120 : 120;
+            g_scrollX -= d; /* by the real delta: touchpads, fast spins */
             ClampScrolls(hwnd);
             ScrollPaintBy(hwnd, oldX - g_scrollX, 0);
             return 0;
         }
         if (GetKeyState(VK_CONTROL) < 0 && g_kind == K_IMAGE && g_bmp) {
             RECT cr = ContentRect(hwnd);
-            ZoomAt(hwnd, d > 0 ? 1.1 : 1.0 / 1.1, pt.x - cr.left, pt.y - cr.top);
+            ZoomAt(hwnd, pow(1.1, d / 120.0), pt.x - cr.left, pt.y - cr.top);
             return 0;
         }
         if (g_kind == K_FOLDER) {
@@ -4971,7 +5018,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             return 0;
         }
         const int oldY = g_scrollY;
-        g_scrollY += (d > 0) != (g_kind == K_TEXT || g_kind == K_PDF) ? 120 : -120; /* text offset grows downwards */
+        g_scrollY += g_kind == K_TEXT || g_kind == K_PDF ? -d : d; /* text offset grows downwards */
         ClampScrolls(hwnd);
         ScrollPaintBy(hwnd, 0, oldY - g_scrollY);
         return 0;

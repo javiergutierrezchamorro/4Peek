@@ -114,6 +114,7 @@ struct PdfDoc {
     size_t cachedBytes;
     struct { int page, width; PageImg* img; } slot[PDF_SLOTS];
     double zoom;                 /* UI thread only */
+    volatile LONG lastMs;        /* cost of the last full-width render */
 };
 
 /* Completion handler that just signals an event. Polling with Sleep(1) costs a
@@ -630,8 +631,11 @@ static DWORD WINAPI PageWorker(LPVOID param)
     PageImg* bmp = nullptr;
     if (SUCCEEDED(ro)) {
         try {
-            if (InterlockedCompareExchange(&j.d->dead, 0, 0) == 0)
+            if (InterlockedCompareExchange(&j.d->dead, 0, 0) == 0) {
+                const DWORD t0 = GetTickCount();
                 bmp = RenderPage(j.d, (UINT)j.page, j.width, &r);
+                if (bmp && j.width > 500) InterlockedExchange(&j.d->lastMs, (LONG)(GetTickCount() - t0));
+            }
             if (!bmp && InterlockedCompareExchange(&j.d->dead, 0, 0) == 0) {
                 /* A damaged page gets one cached blank tile; a COM-init or
                    activation failure must not masquerade as a valid page. */
@@ -819,6 +823,7 @@ void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scr
 
     int want = -1, after = -1, before = -1, shown = 0;
     size_t shownBytes = 0;   /* cache used by what is on screen */
+    BOOL wantBlank = FALSE;  /* the wanted page has nothing to show yet */
     float afterRatio = 0, beforeRatio = 0;
     if (lo < d->ratioBlocks) {
         const UINT firstPage = lo * PDF_RATIO_BLOCK;
@@ -860,7 +865,7 @@ void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scr
                         const RECT pr = { x, drawY, x + w, drawY + h };
                         FillRect(dc, &pr, paper);
                     }
-                    if (have != renderW && want < 0) want = (int)i;
+                    if (have != renderW && want < 0) { want = (int)i; wantBlank = !bmp; }
                 } else {
                     after = have == renderW ? (int)d->pages : (int)i;
                     afterRatio = d->ratio[i];
@@ -895,7 +900,12 @@ void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scr
             }
         }
     }
-    if (want >= 0) QueuePage(d, want, renderW, notify, pre);
+    /* heavy pages (scans, vector art): a blank page gets a quick 40 % render
+       first; its repaint then asks for the sharp one */
+    int askW = renderW;
+    if (wantBlank && !pre && renderW > 500 && InterlockedCompareExchange(&d->lastMs, 0, 0) > 150)
+        askW = renderW * 2 / 5;
+    if (want >= 0) QueuePage(d, want, askW, notify, pre);
 }
 
 /* One tiny render, so the graphics device and the font stack that the first

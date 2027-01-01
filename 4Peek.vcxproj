@@ -162,6 +162,7 @@
     <ClCompile Include="4PeekUpdate.cpp"><ExceptionHandling>Sync</ExceptionHandling></ClCompile>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="4PeekRtfPict.h" />
     <ClInclude Include="4Peek.h" />
     <ClInclude Include="4PeekUpdate.h" />
     <ClInclude Include="resource.h" />

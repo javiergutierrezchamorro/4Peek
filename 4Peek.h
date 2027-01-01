@@ -67,7 +67,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-#define APP_VERSION     L"1.61"
+#define APP_VERSION     L"1.68"
 #define APP_NAME        L"4Peek"
 #define APP_AUTHOR      L"Javier Guti\u00E9rrez Chamorro"
 #define APP_YEAR        L"2026"
@@ -275,6 +275,9 @@ BOOL PreviewWarmPending();          /* TRUE while the warm-up worker runs */
 /* maxEdge: decode so the longest side is <= maxEdge (0 = full size) */
 BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, int* exifOrientation = nullptr);
 BOOL LoadImageFileNoShell(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, int* exifOrientation = nullptr);
+/* CBZ (comic book ZIP): decode page `page` (0-based, clamped) of the image
+   members; *count receives the page total when non-null. */
+BOOL LoadCbzPage(const WCHAR* path, int page, Gdiplus::Bitmap** out, int maxEdge, int* count);
 /* Everything that yields a picture without starting a Shell provider:
    Explorer's cache, the file's own package/embedded thumbnail, our decoders.
    Same source order for the preview window and the hover card. */
@@ -300,8 +303,8 @@ struct FileDetails {
 void ReadFileDetails(const WCHAR* path, FileDetails* d, const FileMeta* meta = nullptr);
 BOOL LoadTextFile(const WCHAR* path, WCHAR** out, size_t* chars,
                   WCHAR* fmtInfo = nullptr, size_t fmtCch = 0);
-/* Spreadsheets (XLSX/XLS/ODS/CSV/TSV): parse into the cell grid the viewer
-   paints with the Excel look (4PeekFormats.cpp). */
+/* Spreadsheets and tables (XLSX/XLS/ODS/CSV/TSV/DBF/SQLite): parse into the
+   cell grid the viewer paints with the Excel look (4PeekFormats.cpp). */
 BOOL LoadSheetFile(const WCHAR* path, OoxSheet* out);
 
 /* QuickPeek (yunhuaCN): honor the EXIF orientation flag before first paint.
@@ -323,6 +326,8 @@ int CollectFolderEntries(const WCHAR* dir, FolderEntry* out, int cap, BOOL* trun
 void FormatSizeW(ULONGLONG bytes, WCHAR* out, size_t cch);
 void FormatDateW(const FILETIME* ft, WCHAR* out, size_t cch);
 void GetTypeDescW(const WCHAR* path, WCHAR* out, size_t cch);
+/* drop cached locale bits (WM_SETTINGCHANGE): FormatSizeW's decimal point */
+void LocaleCacheRefresh(void);
 
 /* QuickPeek (Nex-Z): Ctrl+C copies image pixels (CF_DIB). */
 BOOL CopyBitmapToClipboard(HWND hwnd, Gdiplus::Bitmap* bmp);

@@ -909,9 +909,25 @@ static DWORD WINAPI HvWorkThread(LPVOID ready)
 
 /* queue a job; on any failure the job is freed here (never leaked, never
    touched again — ownership rules of HoverResult stay unchanged) */
+static volatile LONG g_hvSlow = 0;  /* provider jobs in flight */
+
+static DWORD WINAPI HvSlowJob(LPVOID param)
+{
+    HvWorker((HoverResult*)param);
+    InterlockedDecrement(&g_hvSlow);
+    return 0;
+}
+
 static void HvQueueWork(HoverResult* r)
 {
     if (!r) return;
+    if (r->stage) { /* a 1-4 s provider must not delay the next item's card */
+        if (InterlockedIncrement(&g_hvSlow) <= 3 &&
+            QueueUserWorkItem(HvSlowJob, r, WT_EXECUTELONGFUNCTION)) return;
+        InterlockedDecrement(&g_hvSlow);
+        HeapFree(GetProcessHeap(), 0, r);
+        return;
+    }
     if (!g_hvWork || !PostThreadMessageW(g_hvWorkTid, HVM_WORK, 0, (LPARAM)r))
         HeapFree(GetProcessHeap(), 0, r);
 }
@@ -1054,6 +1070,7 @@ static void HvShow(int x, int y, const WCHAR* path)
     int w = MulDiv(300, g_hvDpi, 96), h = MulDiv(246, g_hvDpi, 96);
     SetWindowPos(g_hvCard, HWND_TOPMOST, x, y, w, h,
                  SWP_SHOWWINDOW | SWP_NOACTIVATE);
+    UpdateWindow(g_hvCard); /* placeholder now: the calls below can block on UNC */
 
     /* metadata after the card is on screen; one repaint when it lands */
     WCHAR tyS[128] = L"?", szS[64] = L"?";

@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <sql.h>
 #include <sqlext.h>
 
@@ -163,6 +164,8 @@ static const WCHAR* coreImg[] = {
     L".jxl",
     L".dds", L".psd", L".psb",
     L".emf", L".wmf",
+    L".tga", L".pcx",   /* own decoders: no WIC/GDI+ codec exists */
+    L".cbz",   /* comic book ZIP: our decoders flip members as pages */
     nullptr
 };
 
@@ -208,6 +211,8 @@ Kind DetectKind(const WCHAR* path)
     if (!_wcsicmp(e, L".lnk") || !_wcsicmp(e, L".torrent")) return K_TEXT;
 
     if (!_wcsicmp(e, L".pdf")) return K_PDF;
+    /* XPS/OXPS are OPC packages rendered by our reader (DocKindForPath) */
+    if (!_wcsicmp(e, L".xps") || !_wcsicmp(e, L".oxps")) return K_TEXT;
     if (IsZipListPath(path)) return K_FOLDER;
     if (OoxKindForPath(path) != OOX_NONE) return K_TEXT;
 
@@ -913,9 +918,6 @@ static Gdiplus::Bitmap* DecodeEmbeddedImage(const void* data, size_t bytes, int 
     GdiplusEnsure();
     IStream* stream = SHCreateMemStream((const BYTE*)data, (UINT)bytes);
     if (!stream) return nullptr;
-    Gdiplus::Bitmap* source = nullptr;
-    try { source = new Gdiplus::Bitmap(stream, FALSE); }
-    catch (...) { source = nullptr; }
     Gdiplus::Bitmap* target = nullptr;
     auto scaleInto = [&](UINT sw, UINT sh, auto draw) -> Gdiplus::Bitmap* {
         if (!sw || !sh || sw > 32768 || sh > 32768) return nullptr;
@@ -930,19 +932,9 @@ static Gdiplus::Bitmap* DecodeEmbeddedImage(const void* data, size_t bytes, int 
         if (!draw(out, dw, dh, sw, sh)) { delete out; return nullptr; }
         return out;
     };
-    if (source && source->GetLastStatus() == Gdiplus::Ok) {
-        const UINT sw = source->GetWidth(), sh = source->GetHeight();
-        target = scaleInto(sw, sh, [&](Gdiplus::Bitmap* out, UINT dw, UINT dh, UINT sw, UINT sh) {
-            Gdiplus::Graphics graphics(out);
-            graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
-            return graphics.DrawImage(source, Gdiplus::Rect(0, 0, (INT)dw, (INT)dh),
-                0, 0, (INT)sw, (INT)sh, Gdiplus::UnitPixel) == Gdiplus::Ok;
-        });
-    }
-    delete source;
-    /* WIC fallback: covers TIFF/GIF/BMP and optional codecs when GDI+ rejects
-       the buffer (common for some PPT-embedded bitmaps). */
-    if (!target) {
+    /* WIC first: it scales JPEG while decoding (DCT), several times faster than
+       a full GDI+ decode plus bicubic resample of a camera photo */
+    {
         LARGE_INTEGER zero = {};
         stream->Seek(zero, STREAM_SEEK_SET, nullptr);
         IWICImagingFactory* fac = WicFactory();
@@ -954,37 +946,58 @@ static Gdiplus::Bitmap* DecodeEmbeddedImage(const void* data, size_t bytes, int 
                 if (SUCCEEDED(dec->GetFrame(0, &frame)) && frame) {
                     UINT sw = 0, sh = 0;
                     frame->GetSize(&sw, &sh);
-                    IWICFormatConverter* conv = nullptr;
-                    if (sw && sh && SUCCEEDED(fac->CreateFormatConverter(&conv)) && conv &&
-                        SUCCEEDED(conv->Initialize(frame, GUID_WICPixelFormat32bppPBGRA,
-                            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
-                        target = scaleInto(sw, sh, [&](Gdiplus::Bitmap* out, UINT dw, UINT dh, UINT /*sw*/, UINT /*sh*/) {
-                            Gdiplus::BitmapData bd = {};
-                            Gdiplus::Rect r(0, 0, (INT)dw, (INT)dh);
-                            if (out->LockBits(&r, Gdiplus::ImageLockModeWrite,
-                                              PixelFormat32bppPARGB, &bd) != Gdiplus::Ok)
-                                return false;
-                            BOOL ok = FALSE;
-                            if (dw == sw && dh == sh) {
-                                ok = SUCCEEDED(conv->CopyPixels(nullptr, bd.Stride, bd.Stride * dh, (BYTE*)bd.Scan0));
-                            } else {
-                                IWICBitmapScaler* scaler = nullptr;
-                                if (SUCCEEDED(fac->CreateBitmapScaler(&scaler)) && scaler &&
-                                    SUCCEEDED(scaler->Initialize(conv, dw, dh, WICBitmapInterpolationModeFant))) {
-                                    ok = SUCCEEDED(scaler->CopyPixels(nullptr, bd.Stride, bd.Stride * dh, (BYTE*)bd.Scan0));
-                                    scaler->Release();
-                                }
-                            }
-                            out->UnlockBits(&bd);
-                            return ok != FALSE;
-                        });
-                        conv->Release();
+                    UINT dw = sw, dh = sh;
+                    if (maxEdge > 0 && (sw > (UINT)maxEdge || sh > (UINT)maxEdge)) {
+                        const double scale = MinVal((double)maxEdge / sw, (double)maxEdge / sh);
+                        dw = MaxVal(1u, (UINT)(sw * scale));
+                        dh = MaxVal(1u, (UINT)(sh * scale));
                     }
+                    IWICBitmapScaler* scaler = nullptr;
+                    IWICBitmapSource* from = frame;
+                    if ((dw != sw || dh != sh) && SUCCEEDED(fac->CreateBitmapScaler(&scaler)) && scaler &&
+                        SUCCEEDED(scaler->Initialize(frame, dw, dh, WICBitmapInterpolationModeFant)))
+                        from = scaler;
+                    IWICFormatConverter* conv = nullptr;
+                    if (sw && sh && sw <= 32768 && sh <= 32768 && (from != frame || (dw == sw && dh == sh)) &&
+                        SUCCEEDED(fac->CreateFormatConverter(&conv)) && conv &&
+                        SUCCEEDED(conv->Initialize(from, GUID_WICPixelFormat32bppPBGRA,
+                            WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom))) {
+                        Gdiplus::Bitmap* out = CreateGdipBitmap((INT)dw, (INT)dh, PixelFormat32bppPARGB);
+                        Gdiplus::BitmapData bd = {};
+                        Gdiplus::Rect r(0, 0, (INT)dw, (INT)dh);
+                        if (out && out->GetLastStatus() == Gdiplus::Ok &&
+                            out->LockBits(&r, Gdiplus::ImageLockModeWrite, PixelFormat32bppPARGB, &bd) == Gdiplus::Ok) {
+                            const HRESULT hr = conv->CopyPixels(nullptr, bd.Stride, bd.Stride * dh, (BYTE*)bd.Scan0);
+                            out->UnlockBits(&bd);
+                            if (SUCCEEDED(hr)) { target = out; out = nullptr; }
+                        }
+                        delete out;
+                    }
+                    if (conv) conv->Release();
+                    if (scaler) scaler->Release();
                     frame->Release();
                 }
                 dec->Release();
             }
         }
+    }
+    /* GDI+ next: whatever WIC could not take (it always decodes full size) */
+    if (!target) {
+        LARGE_INTEGER zero = {};
+        stream->Seek(zero, STREAM_SEEK_SET, nullptr);
+        Gdiplus::Bitmap* source = nullptr;
+        try { source = new Gdiplus::Bitmap(stream, FALSE); }
+        catch (...) { source = nullptr; }
+        if (source && source->GetLastStatus() == Gdiplus::Ok) {
+            const UINT sw = source->GetWidth(), sh = source->GetHeight();
+            target = scaleInto(sw, sh, [&](Gdiplus::Bitmap* out, UINT dw, UINT dh, UINT sw, UINT sh) {
+                Gdiplus::Graphics graphics(out);
+                graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+                return graphics.DrawImage(source, Gdiplus::Rect(0, 0, (INT)dw, (INT)dh),
+                    0, 0, (INT)sw, (INT)sh, Gdiplus::UnitPixel) == Gdiplus::Ok;
+            });
+        }
+        delete source;
     }
     /* EMF / WMF metafiles (charts, Excel pastes, logos — the common "PPTX with
        no pictures" case): neither GDI+ Bitmap nor WIC decode them, but GDI+
@@ -1241,6 +1254,428 @@ static BOOL LoadPsdThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEd
     return ok;
 }
 
+/* resample src into a fresh PARGB bitmap of tw x th (quality bicubic) */
+static Gdiplus::Bitmap* ScaleGdip(Gdiplus::Bitmap* src, UINT tw, UINT th)
+{
+    if (!src || !tw || !th) return nullptr;
+    Gdiplus::Bitmap* dst = CreateGdipBitmap((INT)tw, (INT)th, PixelFormat32bppPARGB);
+    if (!dst || dst->GetLastStatus() != Gdiplus::Ok) { delete dst; return nullptr; }
+    Gdiplus::Graphics g(dst);
+    g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+    g.DrawImage(src, Gdiplus::Rect(0, 0, (INT)tw, (INT)th),
+                0, 0, (INT)src->GetWidth(), (INT)src->GetHeight(), Gdiplus::UnitPixel);
+    if (dst->GetLastStatus() != Gdiplus::Ok) { delete dst; return nullptr; }
+    return dst;
+}
+
+/* downscale a decoded bitmap to the decode edge; returns src untouched when
+   it already fits (caller owns whatever comes back) */
+static Gdiplus::Bitmap* FitEdgePargb(Gdiplus::Bitmap* src, int maxEdge)
+{
+    if (!src || maxEdge <= 0) return src;
+    const UINT w = src->GetWidth(), h = src->GetHeight();
+    const UINT largest = w > h ? w : h;
+    if (largest <= (UINT)maxEdge) return src;
+    const double s = (double)maxEdge / largest;
+    Gdiplus::Bitmap* dst = ScaleGdip(src,
+        std::max<UINT>(1u, (UINT)(w * s + 0.5)), std::max<UINT>(1u, (UINT)(h * s + 0.5)));
+    if (!dst) return src;
+    delete src;
+    return dst;
+}
+
+/* ---------- EMF/WMF and CBZ ---------- */
+
+static bool ReadAt(void* ctx, unsigned long long off, void* dst, size_t n); /* below */
+
+/* GDI+ plays metafiles; WIC has no codec for either. Vectors render into a
+   bitmap at the decode edge, so fit-to-window stays crisp instead of
+   upscaling a 72-dpi raster, and every repaint blits cached pixels. */
+static BOOL LoadMetafileRaster(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+{
+    GdiplusEnsure();
+    WCHAR lp[LONG_PATH];
+    if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    Gdiplus::Metafile mf(lp);
+    if (mf.GetLastStatus() != Gdiplus::Ok) return FALSE;
+    const UINT nw = mf.GetWidth(), nh = mf.GetHeight();
+    if (!nw || !nh || nw > (1u << 16) || nh > (1u << 16)) return FALSE;
+    const UINT edge = maxEdge > 0 ? (UINT)maxEdge : 2048u;
+    const double s = (double)edge / (double)(nw > nh ? nw : nh);
+    ULONGLONG w = (ULONGLONG)(nw * s + 0.5), h = (ULONGLONG)(nh * s + 0.5);
+    if (!w) w = 1;
+    if (!h) h = 1;
+    if (w * h > 24ull << 20) { /* degenerate shapes cannot blow the bitmap */
+        const double k = sqrt((24.0 * 1024.0 * 1024.0) / (double)(w * h));
+        w = (ULONGLONG)(w * k) | 1;
+        h = (ULONGLONG)(h * k) | 1;
+    }
+    Gdiplus::Bitmap* bmp = CreateGdipBitmap((INT)w, (INT)h, PixelFormat32bppPARGB);
+    if (!bmp || bmp->GetLastStatus() != Gdiplus::Ok) { delete bmp; return FALSE; }
+    {
+        Gdiplus::Graphics g(bmp);
+        g.Clear(Gdiplus::Color(255, 255, 255, 255)); /* metafile art assumes paper */
+        g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
+        g.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+        if (g.DrawImage(&mf, Gdiplus::Rect(0, 0, (INT)w, (INT)h)) != Gdiplus::Ok ||
+            bmp->GetLastStatus() != Gdiplus::Ok) {
+            delete bmp;
+            return FALSE;
+        }
+    }
+    *out = bmp;
+    return TRUE;
+}
+
+static BOOL CbmImageEntry(const std::wstring& name)
+{
+    static const WCHAR* exts[] = { L".png", L".jpg", L".jpeg", L".jfif", L".bmp", L".gif", nullptr };
+    const WCHAR* e = PathFindExtensionW(name.c_str());
+    if (!e || !*e) return FALSE;
+    for (int i = 0; exts[i]; ++i)
+        if (!_wcsicmp(e, exts[i])) return TRUE;
+    return FALSE;
+}
+
+/* decode an in-memory image and scale to the decode edge. FromStream keeps
+   the stream referenced for the bitmap's lifetime, so the pixels always land
+   in a fresh PARGB copy (resampled to the decode edge) and the stream-backed
+   source never outlives this function. */
+static BOOL DecodeMemImage(const std::string& data, Gdiplus::Bitmap** out, int maxEdge)
+{
+    GdiplusEnsure();
+    if (data.size() < 8 || data.size() > (48u << 20)) return FALSE;
+    IStream* st = SHCreateMemStream((const BYTE*)data.data(), (UINT)data.size());
+    if (!st) return FALSE;
+    Gdiplus::Bitmap* src = Gdiplus::Bitmap::FromStream(st);
+    BOOL ok = FALSE;
+    if (src && src->GetLastStatus() == Gdiplus::Ok) {
+        const UINT w = src->GetWidth(), h = src->GetHeight();
+        UINT tw = w, th = h;
+        if (maxEdge > 0) {
+            const UINT largest = w > h ? w : h;
+            if (largest > (UINT)maxEdge) {
+                const double s = (double)maxEdge / largest;
+                tw = std::max<UINT>(1u, (UINT)(w * s + 0.5));
+                th = std::max<UINT>(1u, (UINT)(h * s + 0.5));
+            }
+        }
+        Gdiplus::Bitmap* dst = ScaleGdip(src, tw, th);
+        if (dst) { *out = dst; ok = TRUE; }
+    }
+    delete src;
+    st->Release();
+    return ok;
+}
+
+/* CBZ page decode. Members are filtered to image extensions and ordered
+   naturally (StrCmpLogicalW), like Explorer sorts files — zero-padded names
+   and plain names both read in the right order. */
+BOOL LoadCbzPage(const WCHAR* path, int page, Gdiplus::Bitmap** out, int maxEdge, int* count)
+{
+    if (count) *count = 0;
+    if (!out || !path || !path[0]) return FALSE;
+    *out = nullptr;
+    WCHAR lp[LONG_PATH];
+    if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL ok = FALSE;
+    LARGE_INTEGER sz;
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (2ull << 30)) {
+        std::vector<OoxZipEntry> entries;
+        if (OoxZipEntries(ReadAt, h, (unsigned long long)sz.QuadPart, entries)) {
+            std::vector<const OoxZipEntry*> pages;
+            for (const OoxZipEntry& e : entries)
+                if (!e.isDir && e.size && e.size <= (48u << 20) && CbmImageEntry(e.name))
+                    pages.push_back(&e);
+            if (pages.size() > 1)
+                std::sort(pages.begin(), pages.end(),
+                          [](const OoxZipEntry* a, const OoxZipEntry* b) {
+                              return StrCmpLogicalW(a->name.c_str(), b->name.c_str()) < 0;
+                          });
+            if (count) *count = (int)pages.size();
+            if (!pages.empty()) {
+                if (page < 0) page = 0;
+                if (page >= (int)pages.size()) page = (int)pages.size() - 1;
+                std::string data;
+                if (OoxZipMember(ReadAt, h, (unsigned long long)sz.QuadPart,
+                                 pages[(size_t)page]->name, data))
+                    ok = DecodeMemImage(data, out, maxEdge);
+            }
+        }
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+/* ---------- TGA and PCX (own decoders; WIC and GDI+ have neither) ---------- */
+
+/* expand one source pixel (cpp bytes) to BGRA; colormapped pixels address
+   the pre-expanded map with an absolute index minus cmapFirst, grayscale
+   duplicates the channel */
+static void TgaPixel(const BYTE* s, unsigned cpp, bool colormapped, bool gray,
+                     const BYTE* cmap, unsigned cmapLen, unsigned cmapFirst,
+                     BYTE desc, BYTE* dst4)
+{
+    if (colormapped) {
+        const unsigned idx = cpp == 1 ? s[0] : (unsigned)s[0] | (unsigned)s[1] << 8;
+        if (idx >= cmapFirst && idx - cmapFirst < cmapLen)
+            memcpy(dst4, cmap + (size_t)(idx - cmapFirst) * 4, 4);
+        else
+            memset(dst4, 0, 4);
+        return;
+    }
+    if (gray || cpp == 1) {
+        dst4[0] = dst4[1] = dst4[2] = s[0];
+        dst4[3] = 255;
+        return;
+    }
+    dst4[0] = s[0];                                   /* B */
+    dst4[1] = s[1];                                   /* G */
+    if (cpp == 2) {                                   /* 15/16-bit 5-5-5(-1) */
+        const unsigned v = (unsigned)s[0] | (unsigned)s[1] << 8;
+        dst4[0] = (BYTE)(v & 0x1F) * 255 / 31;
+        dst4[1] = (BYTE)((v >> 5) & 0x1F) * 255 / 31;
+        dst4[2] = (BYTE)((v >> 10) & 0x1F) * 255 / 31;
+        dst4[3] = 255;                                /* 1-bit alpha: opaque preview */
+        return;
+    }
+    dst4[2] = s[2];                                   /* R */
+    dst4[3] = (desc & 0x0F) ? s[3] : 255;             /* trust alpha only if declared */
+}
+
+static BOOL LoadTgaFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+{
+    WCHAR lp[LONG_PATH];
+    if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL ok = FALSE;
+    LARGE_INTEGER sz;
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 18 && sz.QuadPart <= (64u << 20)) {
+        std::vector<BYTE> f((size_t)sz.QuadPart);
+        DWORD got = 0;
+        if (ReadFile(h, f.data(), (DWORD)sz.QuadPart, &got, nullptr) && got == f.size()) {
+            const BYTE idLen = f[0], cmapType = f[1], imgType = f[2];
+            const unsigned cmapFirst = (unsigned)f[3] | (unsigned)f[4] << 8;
+            const unsigned cmapLen = (unsigned)f[5] | (unsigned)f[6] << 8;
+            const unsigned cmapBpp = f[7];
+            const unsigned w = (unsigned)f[12] | (unsigned)f[13] << 8;
+            const unsigned hpx = (unsigned)f[14] | (unsigned)f[15] << 8;
+            const unsigned bpp = f[16];
+            const BYTE desc = f[17];
+            do {
+                unsigned cpp = 0;
+                if (bpp == 8) cpp = 1;
+                else if (bpp == 15 || bpp == 16) cpp = 2;
+                else if (bpp == 24) cpp = 3;
+                else if (bpp == 32) cpp = 4;
+                else break;
+                const bool colormapped = imgType == 1 || imgType == 9;
+                const bool gray = imgType == 3 || imgType == 11;
+                if (imgType != 2 && imgType != 3 && imgType != 10 && !colormapped && !gray) break;
+                if (colormapped && cpp != 1 && cpp != 2) break;
+                if (w < 1 || hpx < 1 || (ULONGLONG)w * hpx > 16ull << 20) break;
+
+                /* The color map follows the ID field for EVERY type (a type 2
+                   with a map is legal, it just does not use it), so it is
+                   always skipped. Indexed pixels address it with an absolute
+                   index minus cmapFirst. */
+                size_t at = 18u + idLen;
+                std::vector<BYTE> cmap;
+                if (cmapType == 1 && cmapLen && cmapBpp >= 15) {
+                    const unsigned ce = cmapBpp >= 32 ? 4 : cmapBpp >= 24 ? 3 : 2;
+                    if (at + (size_t)cmapLen * ce > f.size()) break;
+                    cmap.resize((size_t)cmapLen * 4);
+                    for (unsigned i = 0; i < cmapLen; ++i) {
+                        const BYTE* e = f.data() + at + (size_t)i * ce;
+                        BYTE r, g, b;
+                        if (ce == 2) {
+                            const unsigned v = (unsigned)e[0] | (unsigned)e[1] << 8;
+                            r = (BYTE)((v >> 10) & 0x1F) * 255 / 31;
+                            g = (BYTE)((v >> 5) & 0x1F) * 255 / 31;
+                            b = (BYTE)(v & 0x1F) * 255 / 31;
+                        } else {
+                            b = e[0]; g = e[1]; r = e[2];   /* maps are BGR(A) */
+                        }
+                        cmap[i * 4] = b; cmap[i * 4 + 1] = g;
+                        cmap[i * 4 + 2] = r; cmap[i * 4 + 3] = 255;
+                    }
+                    at += (size_t)cmapLen * ce;
+                } else if (colormapped) break;
+
+                const bool rle = imgType >= 9;
+                const bool topDown = (desc & 0x20) != 0;
+                const size_t rowBytes = (size_t)w * 4;
+                std::vector<BYTE> bgra(rowBytes * (size_t)hpx);
+                BYTE cur[4] = {};
+                unsigned rep = 0;
+                size_t src = at, dst = 0;
+                const size_t total = (size_t)w * hpx;
+                auto put = [&](const BYTE* px4) {
+                    const size_t row = topDown ? dst / w : hpx - 1 - dst / w;
+                    memcpy(&bgra[row * rowBytes + (dst % w) * 4], px4, 4);
+                    ++dst;
+                };
+                while (dst < total) {
+                    if (rep) { put(cur); --rep; continue; }
+                    if (rle) {
+                        if (src + 1 > f.size()) break;
+                        const BYTE pkt = f[src++];
+                        const unsigned cnt = (unsigned)(pkt & 0x7F) + 1;
+                        if (src + cpp > f.size()) break;
+                        TgaPixel(f.data() + src, cpp, colormapped, gray,
+                                 cmap.data(), cmapLen, cmapFirst, desc, cur);
+                        src += cpp;
+                        if (pkt & 0x80) {              /* RL packet: repeat */
+                            put(cur);
+                            rep = cnt - 1;
+                            continue;
+                        }
+                        put(cur);                       /* raw packet: first pixel */
+                        for (unsigned k = 1; k < cnt && dst < total; ++k) {
+                            if (src + cpp > f.size()) break;
+                            TgaPixel(f.data() + src, cpp, colormapped, gray,
+                                     cmap.data(), cmapLen, cmapFirst, desc, cur);
+                            src += cpp;
+                            put(cur);
+                        }
+                        continue;
+                    }
+                    if (src + cpp > f.size()) break;
+                    TgaPixel(f.data() + src, cpp, colormapped, gray,
+                             cmap.data(), cmapLen, cmapFirst, desc, cur);
+                    src += cpp;
+                    put(cur);
+                }
+                if (dst == total &&
+                    PargbFromBits((int)w, (int)hpx, bgra.data(), rowBytes, out)) {
+                    *out = FitEdgePargb(*out, maxEdge);
+                    ok = TRUE;
+                }
+            } while (false);
+        }
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+static BOOL LoadPcxFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
+{
+    WCHAR lp[LONG_PATH];
+    if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
+    HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return FALSE;
+    BOOL ok = FALSE;
+    LARGE_INTEGER sz;
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 128 && sz.QuadPart <= (64u << 20)) {
+        std::vector<BYTE> f((size_t)sz.QuadPart);
+        DWORD got = 0;
+        if (ReadFile(h, f.data(), (DWORD)sz.QuadPart, &got, nullptr) && got == f.size()) {
+            do {
+                if (f[0] != 0x0A || f[2] != 1) break;   /* PCX, RLE-encoded */
+                const auto le16 = [&f](size_t at) -> unsigned {
+                    return (unsigned)f[at] | (unsigned)f[at + 1] << 8;
+                };
+                const unsigned xmin = le16(4), ymin = le16(6);
+                const unsigned xmax = le16(8), ymax = le16(10);
+                const unsigned planes = f[65], bpl = le16(66);
+                const unsigned w = xmax - xmin + 1, hpx = ymax - ymin + 1;
+                if (!w || !hpx || w > 20000 || hpx > 20000 ||
+                    (ULONGLONG)w * hpx > 16ull << 20 || bpl < (w + 7) / 8 || bpl > 8192) break;
+                const unsigned bpp = f[3];
+                const bool rgb24 = planes == 3 && bpp == 8;
+                const bool pal8 = planes == 1 && bpp == 8;
+                const bool mono = planes == 1 && bpp == 1;
+                if (!rgb24 && !pal8 && !mono) break;
+
+                BYTE pal[256][3];
+                if (rgb24) {
+                    /* rows carry the channels themselves */
+                } else if (pal8 && f.size() >= 769 && f[f.size() - 769] == 0x0C) {
+                    for (unsigned i = 0; i < 256; ++i) {
+                        const size_t at = f.size() - 768 + (size_t)i * 3;
+                        pal[i][0] = f[at]; pal[i][1] = f[at + 1]; pal[i][2] = f[at + 2];
+                    }
+                } else if (mono) {
+                    for (unsigned i = 0; i < 16; ++i) {   /* EGA palette in header */
+                        pal[i][0] = f[16 + i * 3 + 2];
+                        pal[i][1] = f[16 + i * 3 + 1];
+                        pal[i][2] = f[16 + i * 3];
+                    }
+                    for (unsigned i = 16; i < 256; ++i) {
+                        pal[i][0] = pal[i][1] = pal[i][2] = (BYTE)i;
+                    }
+                } else {                                 /* palette missing: gray ramp */
+                    for (unsigned i = 0; i < 256; ++i)
+                        pal[i][0] = pal[i][1] = pal[i][2] = (BYTE)i;
+                }
+
+                /* RLE-decode the whole raster: planes * bpl bytes per row */
+                const size_t rowRaw = (size_t)planes * bpl;
+                std::vector<BYTE> raw(rowRaw * (size_t)hpx);
+                size_t src = 128, dst = 0;
+                while (dst < raw.size()) {
+                    if (src >= f.size()) break;
+                    const BYTE b = f[src++];
+                    unsigned run = 1;
+                    BYTE v = b;
+                    if ((b & 0xC0) == 0xC0) {
+                        if (src >= f.size()) break;
+                        run = (unsigned)(b & 0x3F);
+                        v = f[src++];
+                    }
+                    if (run > raw.size() - dst) run = (unsigned)(raw.size() - dst);
+                    memset(&raw[dst], v, run);
+                    dst += run;
+                }
+                if (dst != raw.size()) break;
+
+                const size_t rowBytes = (size_t)w * 4;
+                std::vector<BYTE> bgra(rowBytes * (size_t)hpx);
+                for (unsigned y = 0; y < hpx; ++y) {
+                    const BYTE* row = &raw[(size_t)y * rowRaw];
+                    BYTE* out4 = &bgra[(size_t)y * rowBytes];
+                    if (rgb24) {
+                        for (unsigned x = 0; x < w; ++x) {
+                            out4[x * 4]     = row[(size_t)2 * bpl + x]; /* B */
+                            out4[x * 4 + 1] = row[(size_t)bpl + x];     /* G */
+                            out4[x * 4 + 2] = row[x];                   /* R */
+                            out4[x * 4 + 3] = 255;
+                        }
+                    } else if (pal8) {
+                        for (unsigned x = 0; x < w; ++x) {
+                            out4[x * 4]     = pal[row[x]][2];
+                            out4[x * 4 + 1] = pal[row[x]][1];
+                            out4[x * 4 + 2] = pal[row[x]][0];
+                            out4[x * 4 + 3] = 255;
+                        }
+                    } else {                                 /* 1-bit */
+                        for (unsigned x = 0; x < w; ++x) {
+                            const unsigned idx = row[x >> 3] >> (7 - (x & 7)) & 1;
+                            out4[x * 4]     = pal[idx][2];
+                            out4[x * 4 + 1] = pal[idx][1];
+                            out4[x * 4 + 2] = pal[idx][0];
+                            out4[x * 4 + 3] = 255;
+                        }
+                    }
+                }
+                if (PargbFromBits((int)w, (int)hpx, bgra.data(), rowBytes, out)) {
+                    *out = FitEdgePargb(*out, maxEdge);
+                    ok = TRUE;
+                }
+            } while (false);
+        }
+    }
+    CloseHandle(h);
+    return ok;
+}
+
 static BOOL LoadImageFileInternal(const WCHAR* path, Gdiplus::Bitmap** out,
                                   int maxEdge, BOOL allowShellFallback, int* orientOut = nullptr)
 {
@@ -1286,6 +1721,20 @@ static BOOL LoadImageFileInternal(const WCHAR* path, Gdiplus::Bitmap** out,
         }
     }
 
+    /* CBZ: comic book ZIP — the viewer flips members as pages (page 0 here:
+       hover cards, PGO training and any non-viewer caller want the cover) */
+    if (e && !_wcsicmp(e, L".cbz"))
+        return LoadCbzPage(path, 0, out, maxEdge, nullptr);
+
+    /* EMF/WMF: played by GDI+ into a bitmap; fall through to Shell on failure */
+    if (e && (!_wcsicmp(e, L".emf") || !_wcsicmp(e, L".wmf")) &&
+        LoadMetafileRaster(path, out, maxEdge))
+        return TRUE;
+
+    /* TGA/PCX: own decoders — WIC and GDI+ ship no codec for either */
+    if (e && !_wcsicmp(e, L".tga") && LoadTgaFile(path, out, maxEdge)) return TRUE;
+    if (e && !_wcsicmp(e, L".pcx") && LoadPcxFile(path, out, maxEdge)) return TRUE;
+
     /* WIC: HEIC/AVIF/RAW/WebP/JXR/DDS + standard formats when codec present */
     if (WicLoadScaled(path, out, maxEdge, orientOut)) return TRUE;
     /* GDI+: JPEG/PNG/GIF/TIFF/BMP/EMF/WMF. The decoded bitmap carries the
@@ -1329,9 +1778,10 @@ BOOL IsZipListPath(const WCHAR* path)
     if (!path || !path[0]) return FALSE;
     static const WCHAR* exts[] = {
         L".zip", L".jar", L".apk", L".vsix", L".nupkg", L".whl", L".xpi", L".oxt",
-        L".cbz", L".kmz", L".war", L".ear", L".appx", L".msix", L".appxbundle", L".msixbundle",
+        L".kmz", L".war", L".ear", L".appx", L".msix", L".appxbundle", L".msixbundle",
         L".aab", L".ipa", L".xap", L".pk3", L".aar", L".egg", L".crx",
         L".3mf", L".kra", L".ora", L".sketch", L".zipx", L".odb",
+        L".iso", L".chm",   /* own lister walkers (ISO9660/Joliet, ITSF/PMGL) */
         /* OOXML packages we do not fully render — package listing is free */
         L".vsdx", L".vsdm", L".vstx", L".vstm",
         nullptr
@@ -1350,6 +1800,7 @@ BOOL IsSheetPath(const WCHAR* path)
         L".xlsx", L".xlsm", L".xltx", L".xltm", L".xlam",
         L".xls", L".xlt", L".ods", L".ots", L".fods", L".csv", L".tsv", L".tab", L".psv", L".dsv",
         L".dbf", L".accdb", L".mdb", L".ndjson", L".jsonl", L".json",
+        L".sqlite", L".sqlite3", L".db", L".db3",
         L".slk", L".dif", nullptr
     };
     const size_t pathLen = wcslen(path);
@@ -1376,6 +1827,7 @@ int DocKindForPath(const WCHAR* path)
         { L".pptx", DOC_PPTX }, { L".pptm", DOC_PPTX }, { L".ppsx", DOC_PPTX },
         { L".ppsm", DOC_PPTX }, { L".potx", DOC_PPTX }, { L".potm", DOC_PPTX },
         { L".sldx", DOC_PPTX }, { L".sldm", DOC_PPTX },
+        { L".xps", DOC_XPS }, { L".oxps", DOC_XPS },
     };
     const WCHAR* e = PathFindExtensionW(path);
     for (const auto& x : t)
@@ -1422,6 +1874,9 @@ OoxKind OoxKindForPath(const WCHAR* path)
         { L".tar", OOX_TAR }, { L".ova", OOX_TAR }, { L".gem", OOX_TAR },
         { L".crate", OOX_TGZ }, { L".unitypackage", OOX_TGZ },
         { L".dbf", OOX_DBF }, { L".accdb", OOX_ACCDB }, { L".mdb", OOX_ACCDB },
+        { L".sqlite", OOX_SQLITE }, { L".sqlite3", OOX_SQLITE },
+        { L".db", OOX_SQLITE }, { L".db3", OOX_SQLITE },
+        { L".iso", OOX_ISO }, { L".chm", OOX_CHM },
     };
     const WCHAR* e = PathFindExtensionW(path);
     for (const auto& x : t)
@@ -1438,6 +1893,7 @@ static BOOL OoxKindNeedsRandomAccess(OoxKind kind)
     case OOX_WORD: case OOX_SHEET: case OOX_SLIDES:
     case OOX_ODF_TEXT: case OOX_ODF_SHEET: case OOX_ODF_SLIDES:
     case OOX_EPUB: case OOX_PPT: case OOX_XLS: case OOX_MSG: case OOX_DOC:
+    case OOX_SQLITE: /* b-tree pages are random reads */
         return TRUE;
     default:
         return FALSE;
@@ -2070,7 +2526,8 @@ BOOL LoadSheetFile(const WCHAR* path, OoxSheet* s)
 
     /* Only ZIP/OOXML/CFB need random-read caching. DBF and compressed DBF are
        sequential, while CSV/NDJSON are decoded in one bounded pass. */
-    const BOOL wantsCache = k == OOX_SHEET || k == OOX_ODF_SHEET || k == OOX_XLS;
+    const BOOL wantsCache = k == OOX_SHEET || k == OOX_ODF_SHEET || k == OOX_XLS ||
+                            k == OOX_SQLITE;
     FileReadCache cache = {};
     const BOOL cached = wantsCache && FileReadCacheInit(&cache, h, (unsigned long long)sz.QuadPart);
     void* readCtx = cached ? (void*)&cache : (void*)h;
@@ -2109,6 +2566,8 @@ BOOL LoadSheetFile(const WCHAR* path, OoxSheet* s)
         ok = OoxSheetToGrid(readFn, readCtx, (unsigned long long)sz.QuadPart, k, *s) ? TRUE : FALSE;
     else if (k == OOX_XLS)
         ok = CfbSheetToGrid(readFn, readCtx, (unsigned long long)sz.QuadPart, k, *s) ? TRUE : FALSE;
+    else if (k == OOX_SQLITE)
+        ok = OoxSqliteToGrid(readFn, readCtx, (unsigned long long)sz.QuadPart, *s) ? TRUE : FALSE;
     if (cached) FileReadCacheDestroy(&cache);
     CloseHandle(h);
     return ok;
@@ -2175,7 +2634,8 @@ BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marT
     }
     const BOOL deck = doc == DOC_PPT || doc == DOC_PPTX;
     g_officeShrink = ShrinkForRtf;
-    const BOOL random = doc == DOC_DOCX || doc == DOC_ODT || doc == DOC_ODP || doc == DOC_WORD97 || deck;
+    const BOOL random = doc == DOC_DOCX || doc == DOC_ODT || doc == DOC_ODP ||
+                        doc == DOC_WORD97 || doc == DOC_XPS || deck;
     const DWORD scanHint = random
         ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN;
     HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -2706,12 +3166,44 @@ int CollectFolderEntries(const WCHAR* dir, FolderEntry* out, int cap, BOOL* trun
 
 /* ---------- shared formatting helpers ---------- */
 
+/* swprintf prints '.' in the C locale, so "1.5 MB" ignored the region
+   format (de: 1,5 MB · nl: 1,5 MB · en: 1.5 MB). Read LOCALE_SDECIMAL once
+   and cache it — FormatSizeW runs on every paint/hover; WM_SETTINGCHANGE
+   calls LocaleCacheRefresh. */
+static WCHAR g_decSep[8] = L".";
+static BOOL g_decSepInit = FALSE;
+
+void LocaleCacheRefresh(void)
+{
+    g_decSepInit = FALSE;
+}
+
 void FormatSizeW(ULONGLONG bytes, WCHAR* out, size_t cch)
 {
-    if (bytes < 1024)          swprintf_s(out, cch, L"%llu B", bytes);
-    else if (bytes < 1 << 20)  swprintf_s(out, cch, L"%.1f KB", bytes / 1024.0);
-    else if (bytes < 1ULL << 30) swprintf_s(out, cch, L"%.1f MB", bytes / 1048576.0);
-    else                       swprintf_s(out, cch, L"%.2f GB", bytes / 1073741824.0);
+    if (bytes < 1024) { swprintf_s(out, cch, L"%llu B", bytes); return; }
+    double div; int dig; const WCHAR* unit;
+    if (bytes < 1 << 20)         { div = 1024.0;       dig = 1; unit = L"KB"; }
+    else if (bytes < 1ULL << 30) { div = 1048576.0;    dig = 1; unit = L"MB"; }
+    else                         { div = 1073741824.0; dig = 2; unit = L"GB"; }
+    if (!g_decSepInit) {
+        g_decSepInit = TRUE;
+        g_decSep[0] = L'.';
+        g_decSep[1] = 0;
+        if (!GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SDECIMAL,
+                             g_decSep, _countof(g_decSep)) || !g_decSep[0]) {
+            g_decSep[0] = L'.';
+            g_decSep[1] = 0;
+        }
+    }
+    if (g_decSep[0] == L'.' && !g_decSep[1]) { /* C-locale twin: plain path */
+        swprintf_s(out, cch, L"%.*f %s", dig, bytes / div, unit);
+        return;
+    }
+    WCHAR raw[40];
+    swprintf_s(raw, _countof(raw), L"%.*f", dig, bytes / div);
+    const WCHAR* dot = wcschr(raw, L'.');
+    if (dot) swprintf_s(out, cch, L"%.*s%s %s", (int)(dot - raw), raw, g_decSep, unit);
+    else     swprintf_s(out, cch, L"%s %s", raw, unit);
 }
 
 void FormatDateW(const FILETIME* ft, WCHAR* out, size_t cch)
@@ -3476,6 +3968,9 @@ BOOL LoadQuickThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
             LoadImageFileNoShell(path, &own, edge);
     }
     if (own) {
+        /* hover-sized results: the next visit to this item costs no decode
+           (bigger requests must still reach the provider upgrade) */
+        if (edge <= 512) ShellThumbLruPut(path, edge, own);
         delete *out;
         *out = own;
         return TRUE;

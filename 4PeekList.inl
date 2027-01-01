@@ -255,9 +255,36 @@ static void ZipTempPurge()
     FindClose(hd);
 }
 
+/* stored members (ISO extents, CHM section 0) stream to disk in 1 MiB
+   chunks instead of paying a full-member memory copy */
+static BOOL StreamExtentToFile(HANDLE h, unsigned long long off,
+                               unsigned long long len, const WCHAR* dst)
+{
+    HANDLE f = CreateFileW(dst, GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_TEMPORARY, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    LARGE_INTEGER p; p.QuadPart = (LONGLONG)off;
+    BOOL ok = SetFilePointerEx(h, p, nullptr, FILE_BEGIN) != 0;
+    BYTE* buf = ok ? (BYTE*)HeapAlloc(GetProcessHeap(), 0, 1u << 20) : nullptr;
+    ok = ok && buf;
+    unsigned long long done = 0;
+    while (ok && done < len) {
+        const DWORD ask = (DWORD)MinVal(len - done, (ULONGLONG)(1u << 20));
+        DWORD got = 0, written = 0;
+        ok = ReadFile(h, buf, ask, &got, nullptr) && got == ask &&
+             WriteFile(f, buf, got, &written, nullptr) && written == got;
+        done += got;
+    }
+    HeapFree(GetProcessHeap(), 0, buf);
+    CloseHandle(f);
+    if (!ok) DeleteFileW(dst);
+    return ok;
+}
+
 /* Open a list row inside 4Peek. ZIP members are extracted to a private,
    uniquely named temporary directory so the normal preview pipeline can read
    the original extension without launching the associated application. */
+
 static void OpenListItem(HWND hwnd, int i)
 {
     if (!g_list || i < 0 || i >= g_listN) return;
@@ -336,8 +363,23 @@ static void OpenListItem(HWND hwnd, int i)
     std::string data;
     LARGE_INTEGER sz;
     BOOL ok = FALSE;
-    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0)
+    const WCHAR* arcExt = PathFindExtensionW(g_path);
+    const BOOL isoArc = arcExt && !_wcsicmp(arcExt, L".iso");
+    const BOOL chmArc = arcExt && !_wcsicmp(arcExt, L".chm");
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0) {
+        if (isoArc || chmArc) {
+            unsigned long long off = 0, len = 0;
+            ok = (isoArc ? OoxIsoLocate(ReadAtFile, h, (unsigned long long)sz.QuadPart, member, &off, &len)
+                         : OoxChmLocate(ReadAtFile, h, (unsigned long long)sz.QuadPart, member, &off, &len))
+                 && len <= (256ull << 20);
+            if (ok) ok = StreamExtentToFile(h, off, len, dst);
+            CloseHandle(h);
+            if (!ok) RemoveDirectoryW(dir);
+            else ListNavigate(hwnd, dst);
+            return;
+        }
         ok = OoxZipMemberPath(g_path, ReadAtFile, h, (unsigned long long)sz.QuadPart, member, data) ? TRUE : FALSE;
+    }
     CloseHandle(h);
     if (!ok || data.size() > MAXDWORD) {
         RemoveDirectoryW(dir);

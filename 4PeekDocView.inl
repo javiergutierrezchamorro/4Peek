@@ -4,7 +4,12 @@
  * The child is a centered white "page" over a gray desk, like Word.
  */
 
+#include "4PeekRtfPict.h"
+#include "4PeekPicObj.inl"
+
 static HWND g_hDoc = nullptr;
+static RECT g_docPlaced = {};       /* last layout pushed to the control */
+static int  g_docPlacedZ = 0;
 static int  g_docPageTw = 11906, g_docMarTw = 1440;
 
 /* documents are untrusted: never let RichEdit create an OLE object */
@@ -31,7 +36,7 @@ struct DocNoOle : IRichEditOleCallback {
     BOOL ownRtf = FALSE;
     STDMETHODIMP QueryInsertObject(LPCLSID id, LPSTORAGE, LONG) override
     {
-        if (ownRtf || !id) return S_OK;
+        if (ownRtf || !id || IsEqualGUID(*id, CLSID_4PeekPic)) return S_OK;
         static const GUID none = {};
         if (IsEqualGUID(*id, none)) return S_OK;
         for (DWORD d : { 0x315u, 0x316u, 0x319u }) { /* StaticMetafile, StaticDib, EnhMetafile */
@@ -49,6 +54,48 @@ struct DocNoOle : IRichEditOleCallback {
 };
 static DocNoOle g_docNoOle;
 
+/* pixel scroll: EM_LINESCROLL jumps over a whole picture in one step, because
+   a picture is one line */
+static void DocScrollBy(HWND h, int dy)
+{
+    POINT p = {};
+    SendMessageW(h, EM_GETSCROLLPOS, 0, (LPARAM)&p);
+    SCROLLINFO si = { sizeof(si), SIF_RANGE | SIF_PAGE };
+    const BOOL have = GetScrollInfo(h, SB_VERT, &si);
+    const BOOL exact = have && si.nMax > 0 && si.nMax < 0xFFFF; /* beyond that the bar is scaled */
+    p.y = MaxVal(0L, p.y + dy);
+    if (exact) p.y = MinVal((int)p.y, MaxVal(0, si.nMax - (int)si.nPage + 1));
+    SendMessageW(h, EM_SETSCROLLPOS, 0, (LPARAM)&p);
+    if (!exact && dy > 0) { /* ran past the end? */
+        GETTEXTLENGTHEX gl = { GTL_NUMCHARS, 1200 };
+        const LONG last = (LONG)SendMessageW(h, EM_GETTEXTLENGTHEX, (WPARAM)&gl, 0) - 1;
+        POINTL at = {};
+        if (last >= 0) SendMessageW(h, EM_POSFROMCHAR, (WPARAM)&at, last);
+        if (last >= 0 && at.y < 0) SendMessageW(h, WM_VSCROLL, SB_BOTTOM, 0);
+    }
+}
+
+/* queued autorepeats of the same key become one scroll (one repaint) */
+static int DocKeySteps(HWND h, WPARAM wp)
+{
+    int steps = 1;
+    MSG m;
+    while (PeekMessageW(&m, h, WM_KEYDOWN, WM_KEYDOWN, PM_NOREMOVE) && m.wParam == wp) {
+        PeekMessageW(&m, h, WM_KEYDOWN, WM_KEYDOWN, PM_REMOVE);
+        ++steps;
+    }
+    return steps;
+}
+
+/* Up/Down/PgUp/PgDn: pixel steps, so a picture never jumps past whole */
+static void DocScrollKey(HWND h, WPARAM vk, int steps)
+{
+    RECT rc; GetClientRect(h, &rc);
+    const int line = MulDiv(40, g_dpi, 96);
+    const int one = vk == VK_UP || vk == VK_DOWN ? line : MaxVal(line, (int)rc.bottom - line);
+    DocScrollBy(h, (vk == VK_UP || vk == VK_PRIOR ? -one : one) * steps);
+}
+
 /* keys the viewer owns still work after a click inside the page */
 static LRESULT CALLBACK DocSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR)
 {
@@ -58,10 +105,10 @@ static LRESULT CALLBACK DocSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT
     case WM_KEYDOWN:
         if (!g_findOn && (wp == VK_UP || wp == VK_DOWN || wp == VK_PRIOR || wp == VK_NEXT ||
                           wp == VK_HOME || wp == VK_END)) {
-            const WPARAM cmd = wp == VK_UP ? SB_LINEUP : wp == VK_DOWN ? SB_LINEDOWN :
-                               wp == VK_PRIOR ? SB_PAGEUP : wp == VK_NEXT ? SB_PAGEDOWN :
-                               wp == VK_HOME ? SB_TOP : SB_BOTTOM;
-            SendMessageW(h, WM_VSCROLL, cmd, 0);
+            if (wp == VK_HOME || wp == VK_END)
+                SendMessageW(h, WM_VSCROLL, wp == VK_HOME ? SB_TOP : SB_BOTTOM, 0);
+            else
+                DocScrollKey(h, wp, DocKeySteps(h, wp));
             return 0;
         }
         if (ctrl && (wp == L'C' || wp == L'A')) {
@@ -78,9 +125,20 @@ static LRESULT CALLBACK DocSubclass(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT
         if (g_findOn) SendMessageW(parent, msg, wp, lp);
         if (wp != 3 && wp != 1) return 0;
         break;
-    case WM_MOUSEWHEEL:
-        if (ctrl) { SendMessageW(parent, msg, wp, lp); return 0; }
-        break;
+    case WM_MOUSEWHEEL: {
+        /* never RichEdit's own wheel scroll (animated, one repaint per step):
+           the viewer scrolls by pixels, once for everything already queued */
+        int d = GET_WHEEL_DELTA_WPARAM(wp);
+        MSG m;
+        while (PeekMessageW(&m, h, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_NOREMOVE) &&
+               LOWORD(m.wParam) == LOWORD(wp)) {
+            PeekMessageW(&m, h, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE);
+            d += GET_WHEEL_DELTA_WPARAM(m.wParam);
+        }
+        d = MaxVal(-32760, MinVal(32760, d));
+        SendMessageW(parent, msg, MAKEWPARAM(LOWORD(wp), (WORD)(short)d), lp);
+        return 0;
+    }
     case WM_CONTEXTMENU:
     case WM_DROPFILES:
         return SendMessageW(parent, msg, msg == WM_CONTEXTMENU ? (WPARAM)parent : wp, lp);
@@ -106,7 +164,12 @@ static void DocPlace(HWND hwnd)
     const int top = cr.top + gap + (g_findOn ? MulDiv(32, g_dpi, 96) : 0);
     const int page = (int)(MulDiv(g_docPageTw, g_dpi, 1440) * z) + sb;
     const int w = MaxVal(50, MinVal(page, (int)(cr.right - cr.left) - 2 * gap));
-    MoveWindow(g_hDoc, cr.left + (cr.right - cr.left - w) / 2, top, w, MaxVal(20, (int)cr.bottom - top), TRUE);
+    const int x = cr.left + (cr.right - cr.left - w) / 2, h = MaxVal(20, (int)cr.bottom - top);
+    const RECT want = { x, top, x + w, top + h };
+    const int zp = (int)(z * 100);
+    if (EqualRect(&want, &g_docPlaced) && zp == g_docPlacedZ) return; /* no relayout */
+    g_docPlaced = want; g_docPlacedZ = zp;
+    MoveWindow(g_hDoc, x, top, w, h, TRUE);
     RECT in; GetClientRect(g_hDoc, &in);
     const int m = MaxVal(gap, MinVal((int)(MulDiv(g_docMarTw, g_dpi, 1440) * z), (int)in.right / 10));
     in.left += m; in.right -= m; in.top += gap;
@@ -151,42 +214,22 @@ static BOOL DocCreate(HWND hwnd, const char* rtf, size_t n)
     SetWindowSubclass(g_hDoc, DocSubclass, 1, 0);
     RevokeDragDrop(g_hDoc);
     DragAcceptFiles(g_hDoc, TRUE);
+    g_docPlacedZ = 0;
     DocPlace(hwnd); /* width first: the text is laid out once */
-    /* msftedit does not reliably draw \pict\pngblip / jpegblip coming from RTF:
-       swap each one for a text mark, then insert the real picture there with
-       EM_INSERTIMAGE (Windows 8+). RichEdit also has no hex left to parse. */
-    struct Pic { std::string data; long w, h; };
-    std::vector<Pic> pics;
+    /* PNG/JPEG pictures never reach the RTF reader: each becomes a text mark
+       that is swapped for a PicObject afterwards (4PeekPicObj.inl). Nothing is
+       decoded here, so the page is up before the first picture is. */
+    std::vector<RtfPict> pics;
     std::string lean;
-    if (g_docNoOle.ownRtf) {
-        const std::string_view all(rtf, n);
-        size_t done = 0, at = 0;
-        while ((at = all.find("{\\pict\\", at)) != std::string_view::npos) {
-            const size_t wg = all.find("\\picwgoal", at), hg = all.find("\\pichgoal", at), end = all.find('}', at);
-            if (end == std::string_view::npos) break;
-            if (wg == std::string_view::npos || hg == std::string_view::npos || wg > end || hg > end) { at = end; continue; }
-            Pic p = { std::string(), atol(rtf + wg + 9), atol(rtf + hg + 9) };
-            size_t i = all.find(' ', hg + 9); /* the hex run follows the \pichgoal value */
-            if (i == std::string_view::npos || i > end) i = end;
-            while (i < end && rtf[i] == ' ') ++i;
-            p.data.resize((end - i) / 2);
-            for (size_t k = 0; k < p.data.size(); ++k) {
-                const int a = rtf[i + k * 2], b = rtf[i + k * 2 + 1];
-                p.data[k] = (char)(((a <= '9' ? a - '0' : a - 'a' + 10) << 4) | (b <= '9' ? b - '0' : b - 'a' + 10));
-            }
-            lean.append(rtf + done, at - done);
-            lean += "@@4pk" + std::to_string(pics.size()) + "@@";
-            pics.push_back(std::move(p));
-            done = at = end + 1;
-        }
-        if (!pics.empty()) lean.append(rtf + done, n - done);
-    }
+    RtfLiftPictures(rtf, n, lean, pics);
     DocStream s = { pics.empty() ? rtf : lean.data(), pics.empty() ? n : lean.size() };
     EDITSTREAM es = { (DWORD_PTR)&s, 0, DocStreamIn };
     SendMessageW(g_hDoc, EM_STREAMIN, SF_RTF, (LPARAM)&es);
     if (!pics.empty()) {
         /* same layout as RICHEDIT_IMAGE_PARAMETERS */
         struct { LONG xWidth, yHeight, Ascent, Type; LPCWSTR alt; IStream* stream; } ip;
+        IRichEditOle* ole = nullptr;
+        SendMessageW(g_hDoc, EM_GETOLEINTERFACE, 0, (LPARAM)&ole);
         SendMessageW(g_hDoc, EM_SETREADONLY, FALSE, 0);
         LONG from = 0;
         for (size_t k = 0; k < pics.size(); ++k) {
@@ -198,6 +241,8 @@ static BOOL DocCreate(HWND hwnd, const char* rtf, size_t n)
             if (SendMessageW(g_hDoc, EM_FINDTEXTEXW, FR_DOWN, (LPARAM)&f) < 0) continue;
             from = f.chrgText.cpMin;
             SendMessageW(g_hDoc, EM_EXSETSEL, 0, (LPARAM)&f.chrgText);
+            if (PicInsert(g_hDoc, ole, &g_docNoOle, pics[k].data, pics[k].w, pics[k].h)) continue;
+            /* this control refused the object: let it keep the picture itself */
             ip.xWidth = MulDiv(pics[k].w, 127, 72); /* twips -> HIMETRIC */
             ip.yHeight = MulDiv(pics[k].h, 127, 72);
             ip.Ascent = ip.yHeight;
@@ -207,8 +252,8 @@ static BOOL DocCreate(HWND hwnd, const char* rtf, size_t n)
             if (!ip.stream || SendMessageW(g_hDoc, WM_USER + 314 /* EM_INSERTIMAGE */, 0, (LPARAM)&ip) != S_OK)
                 SendMessageW(g_hDoc, EM_REPLACESEL, FALSE, (LPARAM)L"[image]");
             if (ip.stream) ip.stream->Release();
-            std::string().swap(pics[k].data);
         }
+        if (ole) ole->Release();
         SendMessageW(g_hDoc, EM_SETREADONLY, TRUE, 0);
     }
     CHARRANGE top = { 0, 0 };

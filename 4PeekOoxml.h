@@ -50,11 +50,14 @@ enum OoxKind {
     OOX_DBF_GZ,      /* gzip-compressed DBF table      */
     OOX_NDJSON,      /* newline-delimited JSON grid    */
     OOX_ACCDB,       /* Access database (ODBC provider) */
+    OOX_SQLITE,      /* sqlite/sqlite3/db/db3: own b-tree reader */
+    OOX_ISO,         /* iso: ISO9660/Joliet content listing */
+    OOX_CHM,         /* chm: directory listing (LZX content pending) */
     OOX_DOC          /* Word 97-2003 binary document (CFB) */
 };
 
 /* documents the RichEdit view renders (4PeekRich.inl) */
-enum { DOC_NONE, DOC_DOCX, DOC_ODT, DOC_RTF, DOC_MD, DOC_FB2, DOC_WORD97, DOC_PPT, DOC_PPTX, DOC_ODP };
+enum { DOC_NONE, DOC_DOCX, DOC_ODT, DOC_RTF, DOC_MD, DOC_FB2, DOC_WORD97, DOC_PPT, DOC_PPTX, DOC_ODP, DOC_XPS };
 bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
               std::string& rtf, int* pageTw, int* marTw,
               int* pages = nullptr, int* pics = nullptr);
@@ -71,12 +74,25 @@ struct OoxZipEntry {
     unsigned long long size;
     unsigned short dosTime, dosDate;
     bool isDir;
+    bool enc;            /* CHM LZX members: listed, not extractable yet */
 };
 bool OoxZipEntries(OoxRead read, void* ctx, unsigned long long size,
                    std::vector<OoxZipEntry>& out);
 bool OoxZipMember(OoxRead read, void* ctx, unsigned long long size,
                   const std::wstring& name, std::string& data);
-/* one central-directory pass for both: entries + one member's bytes */
+/* ISO9660/Joliet and CHM: same entry shape for the Explorer-like lister
+   (names are full paths, directories carry a trailing '/'); Locate returns
+   the on-disk offset+length of a stored member so callers can stream it */
+bool OoxIsoEntries(OoxRead read, void* ctx, unsigned long long size,
+                   std::vector<OoxZipEntry>& out);
+bool OoxChmEntries(OoxRead read, void* ctx, unsigned long long size,
+                   std::vector<OoxZipEntry>& out);
+bool OoxIsoLocate(OoxRead read, void* ctx, unsigned long long size,
+                  const std::wstring& name, unsigned long long* off,
+                  unsigned long long* len);
+bool OoxChmLocate(OoxRead read, void* ctx, unsigned long long size,
+                  const std::wstring& name, unsigned long long* off,
+                  unsigned long long* len);
 bool OoxZipEntriesMember(OoxRead read, void* ctx, unsigned long long size,
                          std::vector<OoxZipEntry>& out,
                          const std::wstring& member, std::string& data);
@@ -122,6 +138,9 @@ bool OoxDbfToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& ou
 bool OoxGzipDbfToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& out);
 bool OoxNdjsonToGrid(const WCHAR* text, size_t chars, OoxSheet& out);
 bool OoxJsonLinesToGrid(const WCHAR* text, size_t chars, OoxSheet& out);
+/* SQLite file (own reader: header + b-tree walk, no library): one sheet per
+   table, column names as row 1, first rows of each table */
+bool OoxSqliteToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& out);
 
 /* append one parsed sheet + its Ctrl+F text (used by the CFB reader too) */
 void OoxSheetAdd(OoxSheet& s, const std::wstring& name, OoxGrid& g, bool more);

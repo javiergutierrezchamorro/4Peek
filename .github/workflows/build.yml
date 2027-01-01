@@ -94,12 +94,25 @@ jobs:
           if (-not $dll) { throw "pgort140.dll for $arch not found" }
           Write-Host "PGO runtime: $dll"
           Copy-Item -LiteralPath $dll -Destination $outDir -Force
-          # The instrumented runtime creates the PGD during execution and writes
-          # its per-run PGC beside the executable (pinned explicitly here).
+
+          # Prove the exe really is instrumented before blaming the runtime:
+          # a plain-Release exe runs the whole workload cleanly and just never
+          # writes any profile data.
+          $scan = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
+          if ($scan.IndexOf('pgort140.dll', [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+            throw "Exe is not PGO-instrumented (pgort140.dll not in its import table): $exe"
+          }
+
+          # PGC output is pinned beside the executable (explicitly here too).
           $env:VCPROFILE_PATH = $outDir
           # One sample of every format for the viewer to open and scroll.
           $env:PEEK_PGO_SAMPLES = (Resolve-Path -LiteralPath 'pgo').Path
           $report = Join-Path $outDir '4Peek.pgo-report'
+          # Evidence of profile data is either per-run .pgc files or — modern
+          # MSVC — counters merged straight into the PGD at a clean exit.
+          # Remember when the linker left the PGD so the step can tell them
+          # apart afterwards.
+          $pgdBefore = (Get-Item -LiteralPath $pgd -ErrorAction SilentlyContinue).LastWriteTimeUtc
 
           # Start-Process -Wait had no upper bound: a Shell thumbnail provider
           # could keep GetImage blocked forever. The native training workload no
@@ -132,16 +145,24 @@ jobs:
             throw "PGO training exited $($proc.ExitCode)"
           }
 
-          # /GENPROFILE initializes the PGD when the program runs. Each completed
-          # instrumented EXE session emits an appname!N.pgc file. VCPROFILE_PATH
-          # above pins that output beside the PGD; do not recursively scan the repo.
-          if (-not (Test-Path -LiteralPath $pgd) -or (Get-Item -LiteralPath $pgd).Length -eq 0) {
+          # A clean exit used to mean an appname!N.pgc beside the executable
+          # (VCPROFILE_PATH pins it there). Current runtimes also merge the
+          # counters straight into the PGD at exit and may leave no .pgc at
+          # all — PgoAutoSweep inside --pgo-train writes one explicitly
+          # before teardown. Pass when either shows up: PGC files, or a PGD
+          # whose timestamp moved during training.
+          $pgdItem = Get-Item -LiteralPath $pgd -ErrorAction SilentlyContinue
+          if (-not $pgdItem -or $pgdItem.Length -eq 0) {
             throw "PGD missing or empty after instrumented training: $pgd"
           }
-          $pgcs = @(Get-ChildItem -LiteralPath $outDir -Filter '4Peek*.pgc' -File -ErrorAction SilentlyContinue |
+          $pgcs = @(Get-ChildItem -LiteralPath $outDir -Filter '4Peek*.pgc' -File -Force -ErrorAction SilentlyContinue |
                     Where-Object { $_.Length -gt 0 })
+          if ($pgcs.Count -eq 0 -and $pgdItem.LastWriteTimeUtc -eq $pgdBefore) {
+            Get-ChildItem -LiteralPath $outDir -File -Force | Format-Table Name, Length
+            throw "No PGC profile and the PGD was not touched by training; the instrumented runtime produced no profile data in $outDir."
+          }
           if ($pgcs.Count -eq 0) {
-            throw "PGC profile missing or empty in $outDir; bounded training produced no profile data."
+            Write-Host "No per-run PGC: profile data was merged into the PGD at exit (LastWriteTime $($pgdBefore) -> $($pgdItem.LastWriteTimeUtc))."
           }
           Write-Host "PGD: $pgd"
           Get-Item -LiteralPath $pgd | Format-List Name, Length, FullName
@@ -155,6 +176,12 @@ jobs:
           $outDir = [IO.Path]::GetFullPath('${{ matrix.outdir }}')
           $pgd = Join-Path $outDir '4Peek.pgd'
           if (-not (Test-Path -LiteralPath $pgd)) { throw "Cannot optimize without PGD: $pgd" }
+          # The instrument link left a perfectly up-to-date exe: msbuild would
+          # skip the link, /USEPROFILE would never run, and the "optimized"
+          # binary would still be the instrumented one (importing pgort140.dll,
+          # absent on user machines). Remove the exe so the link must rerun;
+          # the PGD and the PGC files stay for it to consume.
+          Remove-Item -LiteralPath (Join-Path $outDir '4Peek.exe') -Force -ErrorAction SilentlyContinue
           # /USEPROFILE merges matching PGC training runs located beside this PGD.
           msbuild 4Peek.sln /m /p:Configuration=Release "/p:Platform=$plat" /t:Build `
                  "/p:LinkTimeCodeGeneration=UseLinkTimeCodeGeneration" "/p:PGOMode=Optimize" "/p:PGDFile=$pgd"
