@@ -255,6 +255,7 @@ static BOOL  g_layoutReady = FALSE; /* line offsets precomputed on worker */
 /* cached GDI — avoid CreateFont/Brush every WM_PAINT */
 static HFONT  g_fontText = nullptr;
 static HFONT  g_fontCell = nullptr;  /* spreadsheet cells (Calibri 11 pt, Excel look) */
+static HFONT  g_fontCellHead = nullptr; /* frozen field names: semibold like Excel */
 static HFONT  g_fontCellLink = nullptr; /* same, underlined: URLs and e-mails */
 static HFONT  g_fontDoc = nullptr;   /* rich document body (Calibri 12 pt) */
 static HFONT  g_fontH1 = nullptr;    /* rich heading 1 */
@@ -371,6 +372,7 @@ static HPEN  g_penGrid = nullptr;      /* cached sheet gridlines (hot path) */
 static HPEN  g_penSel = nullptr;       /* cached active-cell outline */
 static HPEN  g_penBorder = nullptr;    /* cached header/list borders */
 static HBRUSH g_brSelFill = nullptr;   /* Excel fill handle */
+static HBRUSH g_brRowAlt = nullptr; /* Excel-like alternating data rows */
 static HBRUSH g_brHot = nullptr;
 static HBRUSH g_brClose = nullptr;
 static HBRUSH g_brAccent = nullptr;
@@ -378,7 +380,7 @@ static HBRUSH g_brBorder = nullptr;
 static HBRUSH g_brFindBg = nullptr;
 static HBRUSH g_brFindCur = nullptr;
 static HBRUSH g_brFindBar = nullptr;
-static BOOL   g_brDark = -1;
+static int    g_brDark = -1; /* tri-state: -1 unknown, 0 light, 1 dark */
 static HICON  g_ico16 = nullptr;
 static BOOL   g_ico16Owned = FALSE;
 /* Current per-file icons are owned by g_previewIconCache (or shared system
@@ -527,24 +529,19 @@ static RECT ContentRect(HWND hwnd)
    lands 2-3 s later — an order the pipeline enforces, not a cosmetic delay. */
 static BOOL StartHandlerIfNeeded(HWND hwnd)
 {
-    /* PreviewActive guard: the deferred timer and WM_WARM_READY can both fire
-       after a start — never unload+reload a running handler. */
-    /* g_wantHandler (set per file by Load, cleared on failure/teardown) gates
-       the start; the placeholder keeps painting while the host thread works. */
-    if (!g_wantHandler || !hwnd || PreviewActive()) return FALSE;
+    /* g_wantHandler gates the start. PreviewActive used to block forever when
+       READY was set but the host stayed hidden — allow a re-POST of OPEN so
+       HstOpen can rebuild; PreviewStart no longer drops STARTING/READY. */
+    if (!g_wantHandler || !hwnd || !g_path[0]) return FALSE;
     if ((g_loading || PreviewWarmPending()) && ++g_handlerDefers <= 150) {
-        /* the icon placeholder or the surrogate warm-up is still running
-           off-thread: keep waiting so the icon paints first and the heavy
-           handler start never competes with the first paint. After ~3 s
-           start anyway (stuck worker / stuck warm-up). */
         SetTimer(hwnd, IDT_HANDLER, 30, nullptr);
-        return FALSE; /* deferred ticks change nothing on screen */
+        return FALSE;
     }
     RECT rc = ContentRect(hwnd);
-    /* async: PreviewStart returns at once; the host thread runs
-       CreateInstance + Initialize + DoPreview and reports back through
-       WM_HANDLER_READY / WM_HANDLER_FAILED (wp = load tag). While it works,
-       Paint keeps showing the shell thumbnail / loading dots. */
+    if (rc.right - rc.left < 32 || rc.bottom - rc.top < 32) {
+        SetTimer(hwnd, IDT_HANDLER, 50, nullptr);
+        return FALSE;
+    }
     PreviewStart(hwnd, g_path, &rc, LoadGeneration());
     return TRUE;
 }
@@ -556,7 +553,7 @@ static void FreeThemeGdi()
 {
     const auto drop = [](auto&... h) { ((DeleteObject(h), h = nullptr), ...); };
     drop(g_brBg, g_brHeadBg, g_brSelTint, g_brSelFill, g_penGrid, g_penSel, g_penBorder,
-         g_brHot, g_brClose, g_brAccent, g_brBorder, g_brFindBg, g_brFindCur, g_brFindBar);
+         g_brRowAlt, g_brHot, g_brClose, g_brAccent, g_brBorder, g_brFindBg, g_brFindCur, g_brFindBar);
     if (g_ico16 && g_ico16Owned) DestroyIcon(g_ico16);
     g_ico16 = nullptr; g_ico16Owned = FALSE;
 }
@@ -575,6 +572,8 @@ static void EnsurePaintGdi()
     if (!g_penGrid)   g_penGrid = CreatePen(PS_SOLID, 1, ThemeGrid());
     if (!g_penSel)    g_penSel = CreatePen(PS_SOLID, MaxVal(1, MulDiv(2, g_dpi, 96)), ThemeSelBrd());
     if (!g_penBorder) g_penBorder = CreatePen(PS_SOLID, 1, ThemeBorder());
+    /* Banded rows: soft tint like Excel tables / modern grid views */
+    if (!g_brRowAlt) g_brRowAlt = CreateSolidBrush(ThemeDark() ? RGB(38, 38, 38) : RGB(248, 248, 248));
     if (!g_brHot)    g_brHot    = CreateSolidBrush(ThemeHotBg());
     if (!g_brClose)  g_brClose  = CreateSolidBrush(ThemeCloseBg());
     if (!g_brAccent) g_brAccent = CreateSolidBrush(ThemeAccent());
@@ -595,6 +594,9 @@ static void EnsurePaintGdi()
     if (!g_fontCell)
         g_fontCell = CreateFontW(-MulDiv(15, g_dpi, 96), 0, 0, 0, FW_NORMAL, 0, 0, 0,
             DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Calibri"); /* Excel cell font */
+    if (!g_fontCellHead)
+        g_fontCellHead = CreateFontW(-MulDiv(15, g_dpi, 96), 0, 0, 0, FW_BOLD, 0, 0, 0,
+            DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Calibri");
     if (!g_fontCellLink)
         g_fontCellLink = CreateFontW(-MulDiv(15, g_dpi, 96), 0, 0, 0, FW_NORMAL, 0, TRUE, 0,
             DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Calibri");
@@ -634,7 +636,7 @@ static void EnsurePaintGdi()
 static void FreePaintGdi()
 {
     const auto drop = [](auto&... h) { ((DeleteObject(h), h = nullptr), ...); };
-    drop(g_fontText, g_fontCell, g_fontCellLink, g_fontDoc, g_fontH1, g_fontH2, g_fontUi, g_fontTitle,
+    drop(g_fontText, g_fontCell, g_fontCellHead, g_fontCellLink, g_fontDoc, g_fontH1, g_fontH2, g_fontUi, g_fontTitle,
          g_fontStrip, g_fontTip, g_fontStripB, g_fontGlyph, g_fontCap);
     for (auto& row : g_fontRichCache)
         for (auto& f : row)
@@ -955,6 +957,7 @@ struct LoadResult {
     WCHAR path[LONG_PATH];
     WCHAR fontFamily[LF_FACESIZE];
     BOOL fontAdded;
+    BOOL forceCard; /* QueueCard after failed handler: stay on FALLBACK */
 };
 
 static BOOL LoadPrivateFont(const WCHAR* path, WCHAR* family, size_t cch)
@@ -1259,7 +1262,7 @@ static DWORD WINAPI LoadWorker(LPVOID param)
                    the native reader cannot parse it. */
                 r->kind = K_IMAGE;
             } else /* encrypted / unusual package: the handler can still try */
-                r->kind = OoxKindForPath(r->path) != OOX_NONE && HasPreviewHandler(r->path) ? K_HANDLER : K_FALLBACK;
+                r->kind = HasPreviewHandler(r->path) ? K_HANDLER : K_FALLBACK;
         } else if (want == K_PDF) {
             r->pdf = PdfOpen(r->path, r->pdfW);
             if (r->pdf) /* tooltip: page count (+ where content starts) */
@@ -1316,14 +1319,23 @@ static DWORD WINAPI LoadWorker(LPVOID param)
             r->kind = K_TEXT;
             TextPrecomputeLines(r->txt, r->txtN, r->path,
                                 &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
+        } else if (!r->forceCard &&
+                   (want == K_HANDLER ||
+                    (want == K_FALLBACK && HasPreviewHandler(r->path)))) {
+            /* F4 / DetectKind / FALLBACK with a provider. forceCard (QueueCard
+               after a failed DoPreview) must stay on the details card — else
+               FAIL→card→HANDLER→FAIL flickers forever. */
+            r->kind = K_HANDLER;
+            if (!LoadQuickThumbnail(r->path, &r->bmp, 256))
+                upgrade = UP_CARD;
         } else if (want == K_FALLBACK && r->meta.valid && r->meta.size
                    && !IsPePath(r->path) /* PE files use the details card */
                    && !(r->meta.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE | 0x00400000u))
                    && !plain /* same sniff the worker already ran: no second
                                 open + 4 KB read before every hex dump */
                    && LoadHexDump(r->path, &r->txt, &r->txtN, r->fmt, _countof(r->fmt))) {
-            /* opaque binary without a reader: offset/hex/ASCII table of the
-               first 8 KiB beats an empty "no preview available" card */
+            /* opaque binary without a reader or handler: offset/hex/ASCII of
+               the first 8 KiB beats an empty "no preview available" card */
             r->kind = K_TEXT;
             TextPrecomputeLines(r->txt, r->txtN, r->path,
                                 &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
@@ -1334,7 +1346,8 @@ static DWORD WINAPI LoadWorker(LPVOID param)
                 upgrade = UP_CARD;
         }
     }
-    if (r->gen == LoadGeneration() && r->kind == K_FALLBACK) {
+    if (r->gen == LoadGeneration() && (r->kind == K_FALLBACK ||
+        (r->kind == K_HANDLER && !r->bmp))) {
         ReadFileVersionInfo(r->path, &r->vinfo);
         ReadFileDetails(r->path, &r->det, &r->meta);
         /* Title/tooltip facts from shell properties when the decoder left fmt empty:
@@ -1369,16 +1382,18 @@ static DWORD WINAPI LoadWorker(LPVOID param)
     return 0;
 }
 
-/* handler failed: fetch thumbnail + details for the generic card */
+/* Details card only — never re-enters the IPreviewHandler path. */
 static void QueueCard(const WCHAR* path)
 {
     LoadResult* r = (LoadResult*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(LoadResult));
     if (!r) return;
     r->gen = LoadGeneration();
     r->kind = K_FALLBACK;
+    r->forceCard = TRUE;
     wcsncpy_s(r->path, path, _TRUNCATE);
     g_loading = TRUE;
     g_cardNow = TRUE;
+    g_wantHandler = FALSE;
     if (!QueueViewerWorker(LoadWorker, r)) {
         FreeLoadResult(r);
         g_loading = FALSE;
@@ -1635,7 +1650,12 @@ static void TextBuildLayout(HWND hwnd)
                 total += w;
             }
             g_colWs[si] = total;
-            g_gridH[si] = rows * g_shRowH + (g_sheet->trunc.size() > si && g_sheet->trunc[si] ? g_shRowH : 0);
+            /* When row 0 is frozen field names, it must not also occupy a
+               scrollable body slot — that left a blank band under the header
+               (visible on SQLite/CSV with firstRowNames). */
+            const int dataRows = (g_sheet->firstRowNames && rows > 0) ? rows - 1 : rows;
+            g_gridH[si] = MaxVal(0, dataRows) * g_shRowH
+                + (g_sheet->trunc.size() > si && g_sheet->trunc[si] ? g_shRowH : 0);
         }
         SelectObject(dc, of);
         ReleaseDC(hwnd, dc);
@@ -2822,7 +2842,8 @@ static void FindScrollToCurrent(HWND hwnd)
         if (sh != g_sheetIdx && sh < 16) { g_sheetIdx = sh; SheetBuildPrefix(); }
         RECT cr = ContentRect(hwnd);
         const int tabs = g_sheet->names.size() > 1 ? g_shTabH : 0;
-        g_scrollY = r * g_shRowH - ((cr.bottom - cr.top - g_shHeadH - tabs) / 2);
+        const int data0 = g_sheet->firstRowNames ? 1 : 0;
+        g_scrollY = (r - data0) * g_shRowH - ((cr.bottom - cr.top - g_shHeadH - tabs) / 2);
         g_scrollX = g_colX[MinVal(c, 60)] - ((cr.right - cr.left - g_shGutW) / 2);
         ClampScrolls(hwnd);
         return;
@@ -3096,14 +3117,6 @@ static void DrawFindBar(HDC dc, const RECT& cr)
 
 /* ---------- Excel-look sheet painter (frozen headers, gridlines, tabs) ---------- */
 
-/* A cell that is nothing but a web address or an e-mail address: the prefix
-   to add before opening it, else nullptr. Only http, https, ftp and mailto
-   can result, whatever the file says. */
-static const WCHAR* CellLink(const WCHAR* s, int len)
-{
-    return OoxCellLink(s, len); /* shared classifier (4PeekOoxml.cpp) */
-}
-
 /* grid mode: a parsed spreadsheet drives the painter instead of the text rows */
 static BOOL SheetMode()
 {
@@ -3119,14 +3132,15 @@ static const WCHAR* SheetLinkAt(HWND hwnd, POINT pt, const WCHAR** prefix)
     const int tabs = g_sheet->names.size() > 1 ? g_shTabH : 0;
     const int y = pt.y - cr.top, x = pt.x - cr.left;
     if (y <= g_shHeadH || x <= g_shGutW || y >= cr.bottom - cr.top - tabs || g_shRowH <= 0) return nullptr;
-    const int r = (y - g_shHeadH + g_scrollY) / g_shRowH;
+    const int data0 = g_sheet->firstRowNames ? 1 : 0;
+    const int r = (y - g_shHeadH + g_scrollY) / g_shRowH + data0;
     const int sx = x - g_shGutW + g_scrollX;
     const int c = SheetColAt(sx);
-    if (r < (g_sheet->firstRowNames ? 1 : 0) || r >= g_sheet->Rows(si) || c < 0 || c >= g_colN[si]
+    if (r < data0 || r >= g_sheet->Rows(si) || c < 0 || c >= g_colN[si]
         || c >= g_sheet->Cols(si, r)) return nullptr;
     const WCHAR* s = g_sheet->Cell(si, r, c);
     const int len = g_sheet->Len(si, r, c);
-    *prefix = CellLink(s, len);
+    *prefix = OoxCellLink(s, len);
     if (!*prefix) return nullptr;
     /* only the text itself is the link: the rest of the cell still selects it.
        WM_SETCURSOR fires per mouse move over the grid — use the cached
@@ -3143,12 +3157,6 @@ static void SheetColName(size_t c, WCHAR* out, size_t cch)
     while (c && n < 7) { buf[n++] = (WCHAR)(L'A' + (c - 1) % 26); c = (c - 1) / 26; }
     for (int i = 0; i < n && (size_t)i < cch - 1; ++i) out[i] = buf[n - 1 - i];
     out[MinVal(n, (int)cch - 1)] = 0;
-}
-
-/* Excel right-aligns numbers */
-static BOOL SheetNumCell(const WCHAR* p)
-{
-    return OoxCellIsNumber(p) ? TRUE : FALSE; /* shared classifier (4PeekOoxml.cpp) */
 }
 
 /* sheet tab at a content-relative x (-1 = none) */
@@ -3308,6 +3316,7 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
     /* CSV/TSV: row 1 carries the field names and is pinned as the header */
     const BOOL names = g_sheet->firstRowNames && rows > 0;
     const int data0 = names ? 1 : 0;
+    const int dataRows = MaxVal(0, rows - data0);
     const int cols = MinVal(g_colN[MinVal(g_sheetIdx, 15)], 60);
     const int viewW = cr.right - cr.left, viewH = cr.bottom - cr.top;
     const int tabs = g_sheet->names.size() > 1 ? g_shTabH : 0;
@@ -3315,7 +3324,9 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
     const int x0 = cr.left + g_shGutW, y0 = cr.top + g_shHeadH;
     const int pad = MulDiv(6, g_dpi, 96);
     const int trunc = g_sheet->trunc.size() > (size_t)g_sheetIdx ? g_sheet->trunc[(size_t)g_sheetIdx] : 0;
-    const int rowsPix = rows * g_shRowH + (trunc ? g_shRowH : 0);
+    const int rowsPix = dataRows * g_shRowH + (trunc ? g_shRowH : 0);
+    /* body Y of a data-row index (header row is frozen, not in the body) */
+    auto bodyY = [&](int r) { return y0 + (r - data0) * g_shRowH - g_scrollY; };
 
     RECT body = { x0, y0, cr.right, cr.bottom - tabs };
     FillRect(mem, &body, g_brBg);
@@ -3325,6 +3336,7 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
        Restrict cell work to rows touched by the current invalid rectangle;
        GDI already clips pixels, but without this bounds every cell was still
        formatted and measured on even a one-pixel hover repaint. */
+    /* visR* are display-row indices (0 = first data row under the header) */
     const int r1v = (g_scrollY + bodyH) / g_shRowH + 1;
     const int dirtyTop = MaxVal(y0, ps.rcPaint.top);
     const int dirtyBottom = MinVal(cr.bottom - tabs, ps.rcPaint.bottom);
@@ -3333,8 +3345,17 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
         visR0 = MaxVal(0, (g_scrollY + dirtyTop - y0) / g_shRowH);
         visR1 = MinVal(r1v, (g_scrollY + dirtyBottom - y0 + g_shRowH - 1) / g_shRowH);
     }
-    const int r0 = MaxVal(data0, visR0);
-    const int r1 = MinVal(rows, MaxVal(r0, visR1));
+    const int r0 = MaxVal(data0, visR0 + data0);
+    const int r1 = MinVal(rows, MaxVal(r0, visR1 + data0));
+    /* Alternating data-row tint (Excel table / banded rows) */
+    if (g_brRowAlt) {
+        for (int d = visR0; d < visR1 && d < dataRows; ++d) {
+            if ((d & 1) == 0) continue;
+            const int y = y0 + d * g_shRowH - g_scrollY;
+            RECT rr = { x0, MaxVal(y0, y), cr.right, MinVal(cr.bottom - tabs, y + g_shRowH) };
+            if (rr.bottom > rr.top) FillRect(mem, &rr, g_brRowAlt);
+        }
+    }
     const int c0 = SheetColAt(g_scrollX);
     int c1 = MinVal(cols, SheetColAt(g_scrollX + viewW - g_shGutW) + 2);
     const int defW = MulDiv(64, g_dpi, 96); /* Excel default column width */
@@ -3355,12 +3376,8 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
         const int xx = vx0 + j * defW;
         if (xx >= x0 && xx <= cr.right) { MoveToEx(mem, xx, y0, nullptr); LineTo(mem, xx, gridBottom); }
     }
-    for (int r = visR0; r <= visR1; ++r) {
-        const int y = y0 + r * g_shRowH - g_scrollY;
-        if (y >= y0 && y <= cr.bottom - tabs) { MoveToEx(mem, x0, y, nullptr); LineTo(mem, cr.right, y); }
-    }
-    if (names) { /* the frozen field-name row owns the top line */
-        const int y = y0 + g_shRowH - g_scrollY;
+    for (int d = visR0; d <= visR1; ++d) {
+        const int y = y0 + d * g_shRowH - g_scrollY;
         if (y >= y0 && y <= cr.bottom - tabs) { MoveToEx(mem, x0, y, nullptr); LineTo(mem, cr.right, y); }
     }
 
@@ -3375,7 +3392,7 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
             if (r < r0 || r >= r1 || c < c0 || c > c1) continue;
             if (names && r == 0) continue;
             const int cx = x0 + g_colX[MinVal(c, 60)] - g_scrollX;
-            const int cy = y0 + r * g_shRowH - g_scrollY;
+            const int cy = bodyY(r);
             RECT rc = { cx + 1, cy + 1,
                         cx + g_colW[g_sheetIdx * 60 + MinVal(c, 59)] - 1, cy + g_shRowH - 1 };
             FillRect(mem, &rc, (k == g_findCur) ? g_brFindCur : g_brFindBg);
@@ -3389,7 +3406,7 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
     const UINT oAlign = SetTextAlign(mem, TA_TOP | TA_LEFT);
     UINT align = TA_LEFT;
     for (int r = r0; r < r1; ++r) {
-        const int y = y0 + r * g_shRowH - g_scrollY;
+        const int y = bodyY(r);
         const int ty = y + (g_shRowH - g_shTextH) / 2;
         for (int c = c0; c < c1 && c < cols; ++c) {
             if (c >= g_sheet->Cols(si, r)) continue;
@@ -3427,9 +3444,9 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
     SetTextColor(mem, oTxt);
 
     /* active-cell border (Excel green) */
-    if (g_penSel && g_selR >= 0 && g_selR < rows && g_selC >= 0 && g_selC < cols) {
+    if (g_penSel && g_selR >= data0 && g_selR < rows && g_selC >= 0 && g_selC < cols) {
         const int cx = x0 + g_colX[MinVal(g_selC, 60)] - g_scrollX;
-        const int cy = y0 + g_selR * g_shRowH - g_scrollY;
+        const int cy = bodyY(g_selR);
         const RECT rc = { cx, cy,
                           cx + g_colW[g_sheetIdx * 60 + MinVal(g_selC, 59)], cy + g_shRowH };
         if (rc.bottom > y0 && rc.top < cr.bottom - tabs && rc.right > x0 && rc.left < cr.right) {
@@ -3446,7 +3463,7 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
 
     /* truncation hint: a dim ellipsis row under the last row */
     if (trunc) {
-        RECT tr = { x0 + pad, y0 + rows * g_shRowH - g_scrollY, cr.right,
+        RECT tr = { x0 + pad, y0 + dataRows * g_shRowH - g_scrollY, cr.right,
                     y0 + rowsPix - g_scrollY };
         HFONT oh = (HFONT)SelectObject(mem, g_fontUi);
         COLORREF oc = SetTextColor(mem, ThemeDim());
@@ -3462,10 +3479,10 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
     RECT gbg = { cr.left, cr.top, x0, cr.bottom - tabs };
     FillRect(mem, &gbg, g_brHeadBg);
 
-    SelectObject(mem, g_fontCell);
-    SetTextColor(mem, ThemeDim());
     const BOOL hasSel = g_selR >= 0 && g_selR < rows && g_selC >= 0 && g_selC < cols;
-    if (names) { /* field names in the frozen header (CSV/TSV) */
+    if (names) { /* field names in the frozen header (CSV/TSV/SQLite) — Excel-bold */
+        SelectObject(mem, g_fontCellHead ? g_fontCellHead : g_fontCell);
+        SetTextColor(mem, ThemeFg());
         for (int c = c0; c < c1 && c < cols; ++c) {
             if (c >= g_sheet->Cols(si, 0)) continue;
             RECT rc = { x0 + g_colX[c] - g_scrollX + pad, cr.top + 2,
@@ -3474,7 +3491,11 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
             DrawTextW(mem, g_sheet->Cell(si, 0, c), -1, &rc,
                       DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
         }
+        SelectObject(mem, g_fontCell);
+        SetTextColor(mem, ThemeDim());
     } else {
+        SelectObject(mem, g_fontCell);
+        SetTextColor(mem, ThemeDim());
         WCHAR lbl[8];
         for (int c = c0; c < c1 && c <= cols; ++c) { /* letters continue virtually */
             const int w = c < cols ? g_colW[g_sheetIdx * 60 + c] : defW;
@@ -3487,9 +3508,10 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
         }
     }
     WCHAR num[16];
-    for (int r = data0 > 0 ? MaxVal(1, visR0) : visR0; r < visR1; ++r) { /* numbers continue virtually */
-        const int y = y0 + r * g_shRowH - g_scrollY;
+    for (int d = visR0; d < visR1; ++d) { /* display rows; numbers continue virtually */
+        const int y = y0 + d * g_shRowH - g_scrollY;
         if (y < y0 || y > cr.bottom - tabs) continue;
+        const int r = d + data0;
         swprintf(num, 16, L"%d", names ? r : r + 1);
         RECT rc = { cr.left + 2, y, x0 - 4, y + g_shRowH };
         if (hasSel && r == g_selR) FillRect(mem, &rc, g_brSelTint);
@@ -3559,7 +3581,28 @@ static void PaintContent(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& 
         /* blank until the preview is ready: placeholders only flickered */
     }
     else if (g_kind == K_HANDLER) {
-        /* blank until the child host paints over it */
+        /* Under the host child, or alone while DoPreview runs. */
+        if (PreviewActive()) {
+            FillRect(mem, &cr, g_brBg ? g_brBg : (HBRUSH)GetStockObject(WHITE_BRUSH));
+        } else if (g_bmp) {
+            const int w = (int)(g_bmp->GetWidth()  * g_zoom);
+            const int h = (int)(g_bmp->GetHeight() * g_zoom);
+            int x = cr.left + ((cr.right - cr.left) - w) / 2 + g_scrollX;
+            int y = cr.top  + ((cr.bottom - cr.top) - h) / 2 + g_scrollY;
+            DrawImageFast(mem, cr, x, y, w, h);
+        } else {
+            FillRect(mem, &cr, g_brBg ? g_brBg : (HBRUSH)GetStockObject(WHITE_BRUSH));
+            if (g_cardNow) DrawFallbackCard(mem, cr);
+            else if (g_fontUi) {
+                HFONT of = (HFONT)SelectObject(mem, g_fontUi);
+                SetBkMode(mem, TRANSPARENT);
+                SetTextColor(mem, ThemeDim());
+                RECT tr = cr;
+                DrawTextW(mem, L"Loading system preview\u2026", -1, &tr,
+                          DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(mem, of);
+            }
+        }
     }
     else if (g_kind == K_PDF && g_pdf) {
         PdfPaint(g_pdf, mem, cr, g_dpi, &g_scrollX, &g_scrollY, hwnd);
@@ -3725,8 +3768,12 @@ static void Paint(HWND hwnd)
     if (g_kind == K_TEXT && g_layoutDirty && (g_txt || g_sheet)) TextBuildLayout(hwnd);
     ClampScrolls(hwnd);
 
-    RECT hit; /* out-param required by the API — only the boolean is used */
-    if (IntersectRect(&hit, &cr, &ps.rcPaint))
+    /* When the IPreviewHandler host is live, never paint the content band —
+       BitBlt onto the parent would cover the child even with WS_CLIPCHILDREN
+       on some paths (full InvalidateRect after READY). */
+    const BOOL handlerLive = (g_kind == K_HANDLER && PreviewActive());
+    RECT hit;
+    if (!handlerLive && IntersectRect(&hit, &cr, &ps.rcPaint))
         PaintContent(mem, hwnd, cr, ps);
 
     /* fullscreen: the metadata (old tooltip) rides at the bottom edge while
@@ -3759,10 +3806,15 @@ static void Paint(HWND hwnd)
 
     RestoreDC(mem, saved);
 
-    /* Blit only the dirty region — hover invalidates just the bars */
+    /* Blit only the dirty region — hover invalidates just the bars.
+       Keep the live preview-host child uncovered. */
+    const int savedHdc = SaveDC(hdc);
+    if (handlerLive)
+        ExcludeClipRect(hdc, cr.left, cr.top, cr.right, cr.bottom);
     BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top,
            ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
            mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+    RestoreDC(hdc, savedHdc);
     EndPaint(hwnd, &ps);
 }
 
@@ -4134,10 +4186,11 @@ static void ApplyLoadResult(LoadResult* r)
         }
     }
     HeapFree(GetProcessHeap(), 0, r);
-    /* native view failed: hand over to the system handler */
+    /* Native decode failed but a provider exists: try the system handler once.
+       forceCard results never land here as K_HANDLER. */
     if (g_kind == K_HANDLER && !g_wantHandler && g_hwndViewer) {
         g_wantHandler = TRUE;
-        g_cardNow = TRUE;
+        g_cardNow = FALSE;
         PreviewWarm(g_path);
         SetTimer(g_hwndViewer, IDT_HANDLER, 30, nullptr);
     }
@@ -4214,13 +4267,21 @@ static void ContentLoaded(HWND hwnd)
         TextInvalidateLayout();
     KickPrefetch();
     AutoFitWindow(hwnd);
-    /* the IPreviewHandler host is armed in Load(): it starts in parallel with
-       this worker result, never after it */
+    /* IPreviewHandler: the Load() timer is often killed by WM_WARM_READY while
+       g_kind is still the temporary K_FALLBACK set during the worker wait.
+       Re-arm here once the result is actually K_HANDLER, or the pane stays
+       blank forever after F4. */
+    if (g_wantHandler && g_kind == K_HANDLER &&
+        !PreviewActive() && !PreviewStarting()) {
+        SetTimer(hwnd, IDT_HANDLER, 30, nullptr);
+    }
     TipsUpdate(hwnd);
     InvalidateRect(hwnd, nullptr, FALSE);
     /* one paint now — avoids a blank frame then a late layout hitch */
     if (g_kind == K_TEXT && (g_txt || g_sheet))
         UpdateWindow(hwnd);
+    else if (g_kind == K_HANDLER)
+        UpdateWindow(hwnd); /* show placeholder before DoPreview blocks */
     Reveal(hwnd);
 }
 
@@ -5002,9 +5063,11 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         case VK_F11:
             ToggleFullscreen(hwnd);
             break;
-        case VK_F4: /* full-fidelity system handler for PDF / Word / Excel / PowerPoint / ODF */
-            if ((OoxKindForPath(g_path) != OOX_NONE || !_wcsicmp(PathFindExtensionW(g_path), L".pdf")) &&
-                HasPreviewHandler(g_path)) {
+        case VK_F4: /* toggle full-fidelity IPreviewHandler for ANY format that
+                       has a Shell preview provider (Office, PDF, images with
+                       a codec handler, CAD, mail, …). Restricted lists used
+                       to leave many files stuck on our hex/text fallback. */
+            if (g_path[0] && HasPreviewHandler(g_path)) {
                 static WCHAR again[LONG_PATH];
                 wcsncpy_s(again, g_path, _TRUNCATE);
                 if (!_wcsicmp(g_fullPath, again)) g_fullPath[0] = 0;
@@ -5193,16 +5256,17 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             }
             if (y > g_shHeadH && x > g_shGutW && y < viewH - tabs) {
                 if (g_shRowH <= 0) return 0; /* layout never ran: nothing to hit */
-                const int r = (y - g_shHeadH + g_scrollY) / g_shRowH;
-                const int c = SheetColAt(x - g_shGutW + g_scrollX);
                 const BOOL names2 = g_sheet->firstRowNames;
+                const int data0 = names2 ? 1 : 0;
+                const int r = (y - g_shHeadH + g_scrollY) / g_shRowH + data0;
+                const int c = SheetColAt(x - g_shGutW + g_scrollX);
                 const WCHAR* prefix = nullptr;
                 if (const WCHAR* link = SheetLinkAt(hwnd, pt, &prefix)) {
                     WCHAR url[2048];
                     _snwprintf_s(url, _TRUNCATE, L"%ls%ls", prefix, link);
                     ShellExecuteW(hwnd, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
                 }
-                if (r >= (names2 ? 1 : 0) && r < g_sheet->Rows(MinVal(g_sheetIdx, 15))
+                if (r >= data0 && r < g_sheet->Rows(MinVal(g_sheetIdx, 15))
                     && c < g_colN[MinVal(g_sheetIdx, 15)]) {
                     g_selR = r;
                     g_selC = c;
@@ -5291,7 +5355,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_THUMB_READY: {
         ThumbUp* u = (ThumbUp*)lp;
         if (u->gen == LoadGeneration() && !g_loading) {
-            if (u->mode == UP_CARD && g_kind == K_FALLBACK) {
+            if (u->mode == UP_CARD && (g_kind == K_FALLBACK || g_kind == K_HANDLER)) {
                 delete g_bmp; g_bmp = u->bmp; u->bmp = nullptr;
                 InvalidateContent(hwnd);
             } else if (u->mode == UP_IMAGE && g_kind == K_FALLBACK) {
@@ -5316,36 +5380,62 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_WARM_READY:
         /* surrogate warm-up finished: start a handler that was waiting for it */
         PreviewWarmComplete(wp != 0, (LONG)lp);
-        KillTimer(hwnd, IDT_HANDLER); /* the deferred timer must not fire again */
-        if (g_kind == K_HANDLER && !PreviewActive()) {
-            UpdateWindow(hwnd); /* thumbnail on screen before the slow part */
-            StartHandlerIfNeeded(hwnd);
-            InvalidateRect(hwnd, nullptr, FALSE);
+        /* Do not require g_kind == K_HANDLER: during Load the UI still holds the
+           temporary K_FALLBACK until the worker posts. g_wantHandler is the
+           authoritative flag (set in Load for F4 / native-fail handover). */
+        if (g_wantHandler && !PreviewActive()) {
+            if (g_loading) {
+                /* worker still running: keep deferring via the timer */
+                SetTimer(hwnd, IDT_HANDLER, 30, nullptr);
+            } else {
+                KillTimer(hwnd, IDT_HANDLER);
+                UpdateWindow(hwnd);
+                StartHandlerIfNeeded(hwnd);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
         }
         return 0;
 
     case WM_HANDLER_READY:
         if ((LONG)wp == LoadGeneration()) {
-            PreviewShow(); /* rendered off-thread — shown only for the current file */
-            /* resizes posted while DoPreview ran were skipped: re-sync now */
+            g_cardNow = FALSE;
+            PreviewShow();
             RECT rc = ContentRect(hwnd);
             PreviewResize(&rc);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            PreviewShow();
+            /* Invalidate chrome only — validating the content band keeps the
+               host pixels; a full invalidate used to blit white over it. */
+            RECT client; GetClientRect(hwnd, &client);
+            ValidateRect(hwnd, &rc);
+            if (rc.top > 0) {
+                RECT top = { client.left, client.top, client.right, rc.top };
+                InvalidateRect(hwnd, &top, FALSE);
+            }
+            if (rc.bottom < client.bottom) {
+                RECT bot = { client.left, rc.bottom, client.right, client.bottom };
+                InvalidateRect(hwnd, &bot, FALSE);
+            }
         } else if (!PreviewStarting()) {
-            /* a previous file's handler finished late: unload it and start the
-               current file's — the host thread is free now */
             PreviewStop();
             StartHandlerIfNeeded(hwnd);
-            InvalidateRect(hwnd, nullptr, FALSE);
         }
         return 0;
 
     case WM_HANDLER_FAILED:
-        /* same fallback as the old synchronous failure path */
-        if ((LONG)wp == LoadGeneration() && g_kind == K_HANDLER) {
-            g_wantHandler = FALSE; /* no retry loop: the card takes over */
-            g_kind = K_FALLBACK;
-            QueueCard(g_path);
+        /* DoPreview failed. Prefer native 4Peek view when one exists; only the
+           forceCard details UI when DetectKind itself is HANDLER/FALLBACK
+           (otherwise FAIL→Load→HANDLER→FAIL would loop). */
+        if ((LONG)wp == LoadGeneration() && (g_kind == K_HANDLER || g_wantHandler)) {
+            g_wantHandler = FALSE;
+            g_fullPath[0] = 0;
+            g_cardNow = FALSE;
+            const Kind nk = g_path[0] ? DetectKind(g_path) : K_FALLBACK;
+            if (nk == K_HANDLER || nk == K_FALLBACK || !g_path[0]) {
+                g_kind = K_FALLBACK;
+                QueueCard(g_path[0] ? g_path : L"");
+            } else {
+                Load(g_path); /* K_TEXT / IMAGE / PDF / DOC … native path */
+            }
         }
         return 0;
 

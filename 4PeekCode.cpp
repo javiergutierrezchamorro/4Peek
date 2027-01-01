@@ -768,6 +768,13 @@ static int CodeKwCmp(const WCHAR* p, int n, const WCHAR* kw, BOOL fold)
 static BOOL CodeIsKeyword(const CodeLang* L, const WCHAR* p, int n)
 {
     if (!L->kw || n <= 0 || n > 40) return FALSE;
+    /* Fast reject on first character against the sorted table ends — most
+       identifiers are not keywords and the tables only cover a letter span.
+       Cuts the common miss path before any binary-search step. */
+    const WCHAR p0 = L->fold ? FoldCh(p[0]) : p[0];
+    const WCHAR lo0 = L->fold ? FoldCh(L->kw[0][0]) : L->kw[0][0];
+    const WCHAR hi0 = L->fold ? FoldCh(L->kw[L->kwN - 1][0]) : L->kw[L->kwN - 1][0];
+    if (p0 < lo0 || p0 > hi0) return FALSE;
     /* Binary search — tables are sorted; fold tables compared case-insensitively */
     int lo = 0, hi = L->kwN - 1;
     while (lo <= hi) {
@@ -985,7 +992,7 @@ int CodeRuns(const CodeLang* L, const WCHAR* s, int len, BYTE* pstate, CodeRun* 
             setk(i + 1, 2); ++i; continue;
         }
         if (st == 2) { /* inside block comment */
-            if (L->beN && i + L->beN <= len && !wmemcmp(s + i, L->be, L->beN)) {
+            if (L->beN && c == L->be[0] && i + L->beN <= len && !wmemcmp(s + i, L->be, L->beN)) {
                 setk(i + L->beN, 3); i += L->beN; st = 0; continue;
             }
             setk(i + 1, 3); i++; continue;
@@ -996,13 +1003,14 @@ int CodeRuns(const CodeLang* L, const WCHAR* s, int len, BYTE* pstate, CodeRun* 
             setk(i + 1, 2); i++; continue;
         }
 
-        /* Block openers precede line comments (Lua: --[[ ... ]]). */
-        if (L->bsN && i + L->bsN <= len && !wmemcmp(s + i, L->bs, L->bsN)) {
+        /* Block openers precede line comments (Lua: --[[ ... ]]).
+           First-char gate avoids wmemcmp on every source character. */
+        if (L->bsN && c == L->bs[0] && i + L->bsN <= len && !wmemcmp(s + i, L->bs, L->bsN)) {
             setk(i, 3); i += L->bsN; st = 2; continue;
         }
         /* line comments end the visible run at EOL */
-        if ((L->lc1N && i + L->lc1N <= len && !wmemcmp(s + i, L->lc1, L->lc1N))
-            || (L->lc2N && i + L->lc2N <= len && !wmemcmp(s + i, L->lc2, L->lc2N))) {
+        if ((L->lc1N && c == L->lc1[0] && i + L->lc1N <= len && !wmemcmp(s + i, L->lc1, L->lc1N))
+            || (L->lc2N && c == L->lc2[0] && i + L->lc2N <= len && !wmemcmp(s + i, L->lc2, L->lc2N))) {
             flush(i); runA = i; cur = 3; i = len; break;
         }
         if (L->mode == 4 && c == L'"') { /* JSON property names differ from string values */

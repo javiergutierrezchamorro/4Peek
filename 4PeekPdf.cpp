@@ -74,8 +74,8 @@ namespace Pdf = ABI::Windows::Data::Pdf;
 namespace Wf  = ABI::Windows::Foundation;
 using ABI::Windows::Storage::Streams::IRandomAccessStream;
 
-#define PDF_SLOTS 32 /* more slots so visible + prefetch pages stay resident */
-#define PDF_CACHE_MAX (96u << 20) /* 96 MiB: long documents keep more pages warm */
+#define PDF_SLOTS 36 /* visible + prefetch; 36 keeps RSS bounded on long docs */
+#define PDF_CACHE_MAX (112u << 20) /* 112 MiB: warm pages without excess RSS */
 #define PDF_GAP   12
 #define PDF_RATIO_BLOCK 64
 
@@ -325,8 +325,10 @@ static BOOL PageIsMostlyBlank(const PageImg* p)
     const int bpp = p->hdr.info.bmiHeader.biBitCount;
     if (bpp != 24 && bpp != 32) return FALSE;
     const size_t stride = (((size_t)p->w * bpp + 31) / 32) * 4;
-    const int stepX = MaxVal(1, p->w / 48);
-    const int stepY = MaxVal(1, p->h / 48);
+    /* Coarser grid (32) is enough to detect uniform covers; fewer samples
+       on the first-page probe that runs before the viewer paints. */
+    const int stepX = MaxVal(1, p->w / 32);
+    const int stepY = MaxVal(1, p->h / 32);
     int total = 0, lo = 255, hi = 0;
     for (int y = 0; y < p->h; y += stepY) {
         const BYTE* row = p->bits + (size_t)y * stride;

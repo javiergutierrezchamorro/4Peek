@@ -108,7 +108,11 @@ inline void RtfLiftPictures(const char* rtf, size_t n, std::string& lean, std::v
         if (raster && !bin && !data.empty() && wg > 0 && hg > 0 && wg < 200000 && hg < 200000 &&
             sx > 0 && sx <= 1000 && sy > 0 && sy <= 1000) {
             lean.append(rtf + done, at - done);
-            lean += "@@4pk" + std::to_string(pics.size()) + "@@";
+            {
+                char mark[32];
+                snprintf(mark, sizeof(mark), "@@4pk%zu@@", pics.size());
+                lean += mark;
+            }
             pics.push_back({ std::move(data), (long)((long long)wg * sx / 100), (long)((long long)hg * sy / 100) });
             done = i;
         }

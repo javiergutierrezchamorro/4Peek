@@ -351,11 +351,13 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
            Border + light fill approximate the PowerPoint stage without a
            full shape painter (shapes still flow as RTF in reading order). */
         if (s) r.Cmd("\\page ");
-        r.Cmd("\\pard\\sa80\\brdrt\\brdrs\\brdrw15\\brdrl\\brdrs\\brdrw15\\brdrr\\brdrs\\brdrw15\\brdrb\\brdrs\\brdrw15\\fs16\\cf1 ");
+        /* PowerPoint-like stage chrome: frame + "Slide n of N" */
+        r.Cmd("\\pard\\sa60\\brdrt\\brdrs\\brdrw20\\brdrl\\brdrs\\brdrw20\\brdrr\\brdrs\\brdrw20\\brdrb\\brdrs\\brdrw20\\fs15\\cf1 ");
+        r.Cmd("Slide ");
         r.Num("", (long)(s + 1));
-        r.Cmd(" / ");
+        r.Cmd(" of ");
         r.Num("", (long)parts.size());
-        r.Cmd("\\par\\pard\\sa120\n");
+        r.Cmd("\\par\\pard\\sa140\n");
         const std::string xml = z.Part(parts[s].c_str(), 4u << 20);
         const size_t slash = parts[s].rfind('/');
         if (xml.empty() || slash == std::string::npos) continue;
@@ -510,12 +512,12 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                     Decode(w, t.s, t.n);
                     const long defSz = L.sz ? MaxInhFs(L.sz) : title ? 88L : 36L;
                     run += '{';
-                    run += "\\fs" + std::to_string(sz ? std::max(16L, std::min(sz / 50, 96L)) : defSz);
+                    RtfNum(run, "\\fs", sz ? std::max(16L, std::min(sz / 50, 96L)) : defSz);
                     if (bSet ? b : cellBold || L.b == 1 || (title && !L.sz)) run += "\\b";
                     if (iSet ? it : L.i == 1 || (subShape && !L.sz)) run += "\\i";
-                    if (!color && L.color) run += "\\cf" + std::to_string(r.Color((unsigned)L.color));
-                    if (color) run += "\\cf" + std::to_string(color);
-                    if (font) run += "\\f" + std::to_string(font);
+                    if (!color && L.color) RtfNum(run, "\\cf", r.Color((unsigned)L.color));
+                    if (color) RtfNum(run, "\\cf", color);
+                    if (font) RtfNum(run, "\\f", font);
                     if (u || strike || caps) {
                         if (u) run += "\\ul";
                         if (strike) run += "\\strike";
@@ -523,7 +525,7 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                         run += ' ';
                     }
                     if (!link.empty()) { /* hyperlink run: underline + link blue */
-                        run += "\\cf" + std::to_string(r.Color(0xAD4506u));
+                        RtfNum(run, "\\cf", r.Color(0xAD4506u));
                     }
                     run += ' ';
                     for (wchar_t ch : w) OfficeRtf::Esc(run, ch);

@@ -84,18 +84,41 @@ static BOOL GetPreviewHandlerClsidUncached(const WCHAR* path, WCHAR* clsid, size
         return TRUE;
 
     /* 5) Known built-in handlers (Win10/11) when association is incomplete */
-    if (!_wcsicmp(ext, L".pdf")) {
-        /* Microsoft PDF Preview Handler */
-        static const WCHAR* pdfIds[] = {
-            L"{3A84F9C2-6164-485C-A7D9-4B27DDD8ACB6}",
-            L"{DC6EFB56-9CFA-464D-8880-44885D7DC193}",
-            nullptr
-        };
-        for (int i = 0; pdfIds[i]; ++i) {
-            CLSID c; if (SUCCEEDED(CLSIDFromString(pdfIds[i], &c))) {
-                wcsncpy_s(clsid, cch, pdfIds[i], _TRUNCATE);
-                return TRUE;
+    struct Known { const WCHAR* ext; const WCHAR* id; };
+    static const Known known[] = {
+        /* Microsoft PDF */
+        { L".pdf",  L"{3A84F9C2-6164-485C-A7D9-4B27DDD8ACB6}" },
+        { L".pdf",  L"{DC6EFB56-9CFA-464D-8880-44885D7DC193}" },
+        /* Office preview handlers (common registrations) */
+        { L".docx", L"{84F66100-FF7C-4fb4-B0C0-02CD7FB668FE}" },
+        { L".docm", L"{84F66100-FF7C-4fb4-B0C0-02CD7FB668FE}" },
+        { L".doc",  L"{84F66100-FF7C-4fb4-B0C0-02CD7FB668FE}" },
+        { L".rtf",  L"{84F66100-FF7C-4fb4-B0C0-02CD7FB668FE}" },
+        { L".xlsx", L"{00020827-0000-0000-C000-000000000046}" },
+        { L".xlsm", L"{00020827-0000-0000-C000-000000000046}" },
+        { L".xls",  L"{00020827-0000-0000-C000-000000000046}" },
+        { L".csv",  L"{00020827-0000-0000-C000-000000000046}" },
+        { L".pptx", L"{65235197-874B-4A07-BDC5-E65EA825B718}" },
+        { L".pptm", L"{65235197-874B-4A07-BDC5-E65EA825B718}" },
+        { L".ppt",  L"{65235197-874B-4A07-BDC5-E65EA825B718}" },
+        { nullptr, nullptr }
+    };
+    for (int i = 0; known[i].ext; ++i) {
+        if (_wcsicmp(ext, known[i].ext)) continue;
+        CLSID c;
+        if (SUCCEEDED(CLSIDFromString((LPWSTR)known[i].id, &c))) {
+            /* Only accept if the COM class is actually registered */
+            HKEY k = nullptr;
+            WCHAR sub[80];
+            swprintf_s(sub, L"CLSID\\%s\\InProcServer32", known[i].id);
+            if (RegOpenKeyExW(HKEY_CLASSES_ROOT, sub, 0, KEY_READ, &k) != ERROR_SUCCESS) {
+                swprintf_s(sub, L"CLSID\\%s\\LocalServer32", known[i].id);
+                if (RegOpenKeyExW(HKEY_CLASSES_ROOT, sub, 0, KEY_READ, &k) != ERROR_SUCCESS)
+                    continue;
             }
+            RegCloseKey(k);
+            wcsncpy_s(clsid, cch, known[i].id, _TRUNCATE);
+            return TRUE;
         }
     }
     return FALSE;
@@ -367,15 +390,15 @@ static void FactoryCacheClear()
 
 static BOOL InitHandler(IPreviewHandler* ph, const WCHAR* path)
 {
-    /* Out-of-process handlers read whatever we hand them through a proxy: an
-       item or a stream keeps the object in THIS process, so every read hops
-       cross-process back to the UI thread — what makes large PDFs and Office
-       documents crawl. A path is the only mode with zero round-trips: the
-       handler opens the file itself inside prevhost.exe. In-process handlers
-       support all modes equally, so trying the file first is free. */
+    /* Office/PDF handlers need an absolute path inside prevhost.exe. */
+    WCHAR full[LONG_PATH];
+    const WCHAR* use = path;
+    DWORD n = GetFullPathNameW(path, LONG_PATH, full, nullptr);
+    if (n > 0 && n < LONG_PATH) use = full;
+
     IInitializeWithFile* iwf = nullptr;
     if (SUCCEEDED(ph->QueryInterface(IID_IInitializeWithFile, (void**)&iwf)) && iwf) {
-        HRESULT hr = iwf->Initialize(path, STGM_READ);
+        HRESULT hr = iwf->Initialize(use, STGM_READ);
         iwf->Release();
         if (SUCCEEDED(hr)) return TRUE;
     }
@@ -383,7 +406,7 @@ static BOOL InitHandler(IPreviewHandler* ph, const WCHAR* path)
     IInitializeWithItem* iwi = nullptr;
     if (SUCCEEDED(ph->QueryInterface(IID_IInitializeWithItem, (void**)&iwi)) && iwi) {
         IShellItem* psi = nullptr;
-        if (SUCCEEDED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&psi))) && psi) {
+        if (SUCCEEDED(SHCreateItemFromParsingName(use, nullptr, IID_PPV_ARGS(&psi))) && psi) {
             HRESULT hr = iwi->Initialize(psi, STGM_READ);
             psi->Release();
             iwi->Release();
@@ -396,7 +419,7 @@ static BOOL InitHandler(IPreviewHandler* ph, const WCHAR* path)
     IInitializeWithStream* iws = nullptr;
     if (SUCCEEDED(ph->QueryInterface(IID_IInitializeWithStream, (void**)&iws)) && iws) {
         IStream* stm = nullptr;
-        if (SUCCEEDED(SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_NONE,
+        if (SUCCEEDED(SHCreateStreamOnFileEx(use, STGM_READ | STGM_SHARE_DENY_NONE,
                                              0, FALSE, nullptr, &stm)) && stm) {
             HRESULT hr = iws->Initialize(stm, STGM_READ);
             stm->Release();
@@ -462,8 +485,11 @@ static void HstOpen(OpenJob* j)
         if (!IsWindowVisible(j->parent))
             ShowWindow(j->parent, SW_SHOWNOACTIVATE);
 
-        g_host = CreateHost(j->parent, &area); /* hidden until rendered */
+        g_host = CreateHost(j->parent, &area);
         if (!g_host) break;
+        /* Office/PDF handlers often refuse to paint into a hidden child; show
+           the host before DoPreview. UI still gates acceptance via READY gen. */
+        ShowWindow(g_host, SW_SHOWNOACTIVATE);
         UpdateWindow(g_host);
 
         IPreviewHandler* ph = nullptr;
@@ -497,9 +523,9 @@ static void HstOpen(OpenJob* j)
         }
 
         g_handler = ph;
-        /* NOT shown here: the viewer calls PreviewShow() when it accepts this
-           READY — a handler that finished while another file is current is
-           never visible, so old content cannot flash over the placeholder. */
+        /* Ensure visible even if the UI READY→PreviewShow path is delayed. */
+        ShowWindow(g_host, SW_SHOWNOACTIVATE);
+        UpdateWindow(g_host);
         HstSetState(HST_READY);
         if (viewer) PostMessageW(viewer, WM_HANDLER_READY, (WPARAM)j->gen, 0);
         HeapFree(GetProcessHeap(), 0, j);
@@ -619,8 +645,16 @@ void PreviewStart(HWND parent, const WCHAR* path, const RECT* clientAboveBar, LO
             return; /* old STA is still draining; never create a second owner */
         }
     }
-    const LONG state = HstGetState();
-    if (state == HST_STARTING || state == HST_READY || state == HST_STOPPING) return;
+    if (HstGetState() == HST_STOPPING) return;
+
+    /* Same path+gen already STARTING/READY: skip (timer/ContentLoaded/WARM
+       used to stack many OPEN messages and thrash the host). */
+    static WCHAR s_lastPath[LONG_PATH];
+    static LONG  s_lastGen = -1;
+    const LONG st = HstGetState();
+    if ((st == HST_STARTING || st == HST_READY) &&
+        s_lastGen == tag && s_lastPath[0] && !_wcsicmp(s_lastPath, path))
+        return;
 
     OpenJob* j = nullptr;
     if (wcslen(path) < LONG_PATH && HstEnsureThread())
@@ -630,11 +664,14 @@ void PreviewStart(HWND parent, const WCHAR* path, const RECT* clientAboveBar, LO
         j->gen = tag;
         j->area = *clientAboveBar;
         wcscpy_s(j->path, path);
+        wcsncpy_s(s_lastPath, path, _TRUNCATE);
+        s_lastGen = tag;
         HstSetState(HST_STARTING);
         if (PostThreadMessageW(g_hstTid, PVM_OPEN, 0, (LPARAM)j)) return;
         HeapFree(GetProcessHeap(), 0, j);
     }
     HstSetState(HST_FAILED);
+    s_lastGen = -1;
     PostMessageW(parent, WM_HANDLER_FAILED, (WPARAM)tag, 0);
 }
 

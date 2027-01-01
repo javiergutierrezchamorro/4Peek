@@ -11,15 +11,14 @@
 #include <map>
 #include <algorithm>
 #include <cmath>
-#include "4PeekRtfOut.h"
-#include "4PeekOoxml.h"
+#include <vector>
+#include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
 #include <wchar.h>
-#include <vector>
-#include <algorithm>
-#include <stdint.h>
+#include "4PeekRtfOut.h"
+#include "4PeekOoxml.h"
 
 namespace {
 
@@ -797,6 +796,13 @@ static bool Msg(const Cfb& c, size_t maxChars, std::wstring& out)
         if (out.size() >= maxChars || reserveTail >= maxChars - out.size()) return;
         out.append(value, 0, std::min(value.size(), maxChars - out.size() - reserveTail));
     };
+    auto line = [&](const wchar_t* label, const std::wstring& value) {
+        if (value.empty() || out.size() >= maxChars) return;
+        append(label, value.size() + 2);
+        append(value, 1);
+        append(std::wstring(1, L'\n'), 0);
+        ok = true;
+    };
     if (!subj.empty()) {
         append(std::wstring(1, L'\x0B'), 1);
         append(std::wstring(1, L'\x01'), 1);
@@ -806,18 +812,16 @@ static bool Msg(const Cfb& c, size_t maxChars, std::wstring& out)
         append(std::wstring(1, L'\n'), 0);
         ok = true;
     }
+    /* Outlook reading-pane field order */
+    line(L"From:\t", prop("0C1A", maxChars));
+    line(L"To:\t", prop("0E04", maxChars));
+    line(L"Cc:\t", prop("0E03", maxChars));
     if (out.size() < maxChars) {
-        const std::wstring from = prop("0C1A", maxChars - out.size()); /* sender name */
-        if (!from.empty()) { append(from, 1); append(std::wstring(1, L'\n'), 0); ok = true; }
-    }
-    if (out.size() < maxChars) {
-        const unsigned long long ft = propBin("0E06"); /* delivery time */
+        const unsigned long long ft = propBin("0E06");
         if (ft) {
             std::wstring d;
             FtDate(ft, d);
-            append(d, 1);
-            append(std::wstring(1, L'\n'), 0);
-            ok = true;
+            line(L"Sent:\t", d);
         }
     }
     if (out.size() < maxChars) {

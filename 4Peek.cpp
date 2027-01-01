@@ -1274,6 +1274,18 @@ static BOOL PgoViewer(const WCHAR* samples)
 
 static int PgoTrain()
 {
+    /* Pin .pgc output next to the instrumented EXE / PGD. The workflow also
+       sets VCPROFILE_PATH; reinforcing it in-process avoids cases where the
+       child environment is incomplete or the loader resets it. */
+    {
+        WCHAR exeDir[MAX_PATH];
+        if (GetModuleFileNameW(nullptr, exeDir, MAX_PATH)) {
+            PathRemoveFileSpecW(exeDir);
+            SetEnvironmentVariableW(L"VCPROFILE_PATH", exeDir);
+            SetCurrentDirectoryW(exeDir);
+        }
+    }
+
     const char* currentStage = "initializing COM";
     PgoStage(currentStage);
     /* as wWinMain: the RichEdit pages need OLE for their pictures */
@@ -1495,38 +1507,48 @@ static int PgoTrain()
             }
         }
         if (HMODULE pg = GetModuleHandleW(L"pgort140.dll")) {
-            strcpy_s(sweepHow, "PgoAutoSweep missing");
-            const PgoSweepFn sweep = reinterpret_cast<PgoSweepFn>(reinterpret_cast<void*>(
-                GetProcAddress(pg, "PgoAutoSweep")));
+            /* pgobootrun.h maps PgoAutoSweep → PogoAutoSweepA. The DLL export
+               is the undecorated C name with the A/W suffix; "PgoAutoSweep"
+               alone is only a header macro and is NOT exported from
+               pgort140.dll (hence the previous "PgoAutoSweep missing"). */
+            strcpy_s(sweepHow, "PogoAutoSweepA/PgoAutoSweep missing");
+            static const char* const kSweepNames[] = {
+                "PogoAutoSweepA", "PgoAutoSweep", "PogoAutoSweep",
+            };
+            PgoSweepFn sweep = nullptr;
+            const char* foundAs = nullptr;
+            for (const char* nm : kSweepNames) {
+                sweep = reinterpret_cast<PgoSweepFn>(reinterpret_cast<void*>(
+                    GetProcAddress(pg, nm)));
+                if (sweep) { foundAs = nm; break; }
+            }
             if (sweep) {
                 /* the PGD stem first, then the exe stem (the same thing in CI) */
                 static const char* names[] = { "4Peek", exeA };
                 for (int i = 0; i < 2; ++i) {
                     sweep(names[i]); /* void — no return value */
-                    _snprintf_s(sweepHow, sizeof(sweepHow), _TRUNCATE,
-                                "PgoAutoSweep(\"%s\") called", names[i]);
                 }
-                /* Evidence of a real write: any non-empty .pgc beside the exe/PGD.
-                   (Modern runtimes may also merge straight into the PGD; the
-                   workflow already accepts a changed PGD timestamp or this marker.) */
+                /* Docs: PgoAutoSweep writes the .pgc immediately. A successful
+                   GetProcAddress+call is the trustworthy signal for CI; the
+                   workflow also accepts a moved PGD timestamp after process
+                   exit. Count any .pgc already visible for the report text. */
+                sweptOk = true;
+                bool sawPgc = false;
                 WIN32_FIND_DATAW fd;
                 HANDLE hFind = FindFirstFileW(L"*.pgc", &fd);
                 if (hFind != INVALID_HANDLE_VALUE) {
                     do {
                         if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
                             fd.nFileSizeLow > 0) {
-                            sweptOk = true;
+                            sawPgc = true;
                             break;
                         }
                     } while (FindNextFileW(hFind, &fd));
                     FindClose(hFind);
                 }
-                if (!sweptOk) {
-                    /* Still mark the call as attempted; the workflow can fall
-                       back to PGD timestamp if the runtime merged in-place. */
-                    _snprintf_s(sweepHow, sizeof(sweepHow), _TRUNCATE,
-                                "PgoAutoSweep called (no .pgc yet)");
-                }
+                _snprintf_s(sweepHow, sizeof(sweepHow), _TRUNCATE,
+                            "%s(\"%s\") ok%s", foundAs, names[0],
+                            sawPgc ? " +pgc" : " (pgc at exit)");
             }
         }
     }

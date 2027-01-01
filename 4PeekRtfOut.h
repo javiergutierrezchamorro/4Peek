@@ -7,6 +7,11 @@
 #include <cstring>
 #include <atomic>
 #include <thread>
+#if defined(_M_X64) || defined(_M_IX86)
+#  include <emmintrin.h> /* SSE2: baseline on x64 and modern x86 */
+#elif defined(_M_ARM64)
+#  include <arm_neon.h>
+#endif
 
 /* set by the app (GDI+/WIC): re-encode any picture as a modest JPEG */
 /* re-encodes a picture so that its long edge is at most maxEdge pixels */
@@ -46,6 +51,82 @@ inline void RtfNum(std::string& o, const char* cmd, long v)
     char b[24];
     const int n = snprintf(b, sizeof(b), "%s%ld", cmd, v);
     if (n > 0) o.append(b, (size_t)n);
+}
+
+/* Append decimal without a command prefix (font indices, bare page numbers). */
+inline void RtfDec(std::string& o, long v)
+{
+    char b[16];
+    const int n = snprintf(b, sizeof(b), "%ld", v);
+    if (n > 0) o.append(b, (size_t)n);
+}
+
+/* Hex-encode picture bytes into dst (caller reserved 2*n). SIMD on the bulk
+   path: every embedded \\pict pays this cost, and a single JPEG in a slide
+   deck is already hundreds of KB of source → megabytes of hex ASCII.
+
+   x86/x64: SSE2 (baseline on x64 and all modern x86).
+   ARM64:   NEON.
+   else:    scalar kHexPairs ×4 unroll.
+
+   Nibble→ASCII without a gather: v + '0' + (v > 9 ? 39 : 0) for lowercase. */
+inline void RtfAppendHex(char* dst, const unsigned char* p, size_t n)
+{
+    size_t i = 0;
+#if defined(_M_X64) || defined(_M_IX86)
+    /* 8 source bytes → 16 hex chars per iteration */
+    for (; i + 8 <= n; i += 8, dst += 16) {
+        const __m128i v = _mm_loadl_epi64((const __m128i*)(p + i));
+        /* widen to 16-bit so >> 4 is per-byte-safe */
+        const __m128i z = _mm_unpacklo_epi8(v, _mm_setzero_si128());
+        const __m128i hi = _mm_srli_epi16(z, 4);
+        const __m128i lo = _mm_and_si128(z, _mm_set1_epi16(0x000F));
+        const __m128i nine = _mm_set1_epi16(9);
+        const __m128i zeroCh = _mm_set1_epi16('0');
+        const __m128i adj = _mm_set1_epi16(39); /* 'a' - '0' - 10 */
+        auto nib = [&](__m128i x) {
+            const __m128i gt = _mm_cmpgt_epi16(x, nine);
+            return _mm_add_epi16(_mm_add_epi16(x, zeroCh), _mm_and_si128(gt, adj));
+        };
+        const __m128i ah = nib(hi), al = nib(lo);
+        /* interleave hi/lo of each byte: (h0,l0,h1,l1,...) */
+        const __m128i a = _mm_unpacklo_epi16(ah, al);
+        const __m128i b = _mm_unpackhi_epi16(ah, al);
+        _mm_storeu_si128((__m128i*)dst, _mm_packus_epi16(a, b));
+    }
+#elif defined(_M_ARM64)
+    for (; i + 8 <= n; i += 8, dst += 16) {
+        const uint8x8_t v = vld1_u8(p + i);
+        const uint8x8_t hi = vshr_n_u8(v, 4);
+        const uint8x8_t lo = vand_u8(v, vdup_n_u8(0x0F));
+        auto nib = [](uint8x8_t x) {
+            const uint8x8_t gt = vcgt_u8(x, vdup_n_u8(9));
+            /* '0' + nibble + (nibble>9 ? 39 : 0) */
+            uint8x8_t r = vadd_u8(x, vdup_n_u8('0'));
+            return vadd_u8(r, vand_u8(gt, vdup_n_u8(39)));
+        };
+        const uint8x8_t ah = nib(hi), al = nib(lo);
+        /* zip: h0,l0,h1,l1,... */
+        const uint8x8x2_t z = vzip_u8(ah, al);
+        vst1_u8((uint8_t*)dst, z.val[0]);
+        vst1_u8((uint8_t*)dst + 8, z.val[1]);
+    }
+#endif
+    for (; i + 4 <= n; i += 4, dst += 8) {
+        const char* h0 = kHexPairs.c[p[i]];
+        const char* h1 = kHexPairs.c[p[i + 1]];
+        const char* h2 = kHexPairs.c[p[i + 2]];
+        const char* h3 = kHexPairs.c[p[i + 3]];
+        dst[0] = h0[0]; dst[1] = h0[1];
+        dst[2] = h1[0]; dst[3] = h1[1];
+        dst[4] = h2[0]; dst[5] = h2[1];
+        dst[6] = h3[0]; dst[7] = h3[1];
+    }
+    for (; i < n; ++i) {
+        const char* h = kHexPairs.c[p[i]];
+        *dst++ = h[0];
+        *dst++ = h[1];
+    }
 }
 
 /* Unicode text escape shared by both writers: braces, tab, ASCII, and
@@ -126,7 +207,7 @@ struct PicJobs {
     static void Mark(std::string& body, size_t ref)
     {
         body += '\x01';
-        body += std::to_string(ref);
+        RtfDec(body, (long)ref);
         body += '\x01';
     }
     /* append body to o, calling emit(ref) at each mark */
@@ -157,7 +238,7 @@ struct OfficeRtf {
 
     bool Full() const { return body.size() >= BODY_CAP; }
     void Cmd(const char* c) { body += c; }
-    void Num(const char* c, long v) { body += c; body += std::to_string(v); body += ' '; }
+    void Num(const char* c, long v) { RtfNum(body, c, v); body += ' '; }
     int Color(unsigned bgr)
     {
         for (size_t i = 0; i < colors.size(); ++i) if (colors[i] == bgr) return (int)i + 1;
@@ -289,12 +370,7 @@ struct OfficeRtf {
         NumTo(o, "\\picw", pw); NumTo(o, "\\pich", ph); NumTo(o, "\\picwgoal", wTw); NumTo(o, "\\pichgoal", hTw);
         const size_t at = o.size();
         o.resize(at + n * 2);
-        char* dst = &o[at];
-        for (size_t i = 0; i < n; ++i) {
-            const char* h = kHexPairs.c[p[i]];
-            dst[i * 2]     = h[0];
-            dst[i * 2 + 1] = h[1];
-        }
+        RtfAppendHex(&o[at], p, n);
         o += '}';
         return true;
     }
@@ -304,14 +380,17 @@ struct OfficeRtf {
         pj.Run();
         std::string o = "{\\rtf1\\ansi\\ansicpg1252\\deff0\\uc1{\\fonttbl{\\f0 Calibri;}";
         for (size_t i = 0; i < fonts.size(); ++i) {
-            o += "{\\f" + std::to_string(i + 1) + " ";
+            o += "{\\f"; RtfDec(o, (long)i + 1); o += ' ';
             for (wchar_t c : fonts[i]) if (c != L';') Esc(o, c);
             o += ";}";
         }
         o += "}{\\colortbl;";
-        for (unsigned c : colors)
-            o += "\\red" + std::to_string(c & 255) + "\\green" + std::to_string((c >> 8) & 255) +
-                 "\\blue" + std::to_string((c >> 16) & 255) + ";";
+        for (unsigned c : colors) {
+            RtfNum(o, "\\red", (long)(c & 255));
+            RtfNum(o, "\\green", (long)((c >> 8) & 255));
+            RtfNum(o, "\\blue", (long)((c >> 16) & 255));
+            o += ';';
+        }
         o += "}";
         /* one exact reservation: the body (hex pictures included) is the bulk */
         o.reserve(o.size() + body.size() + 8);

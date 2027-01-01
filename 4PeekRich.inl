@@ -131,28 +131,27 @@ struct RtfOut {
         if (h <= 0) h = (int)((long long)w * 3 / 4);
         if (w > 9600) { h = (int)((long long)h * 9600 / w); w = 9600; }
         o += png ? "{\\pict\\pngblip" : "{\\pict\\jpegblip";
-        o += "\\picwgoal"; o += std::to_string(w); o += "\\pichgoal"; o += std::to_string(h); o += ' ';
+        RtfNum(o, "\\picwgoal", w); RtfNum(o, "\\pichgoal", h); o += ' ';
         const size_t at = o.size();
         o.resize(at + d.size() * 2);
-        char* dst = &o[at];
-        for (size_t i = 0; i < d.size(); ++i) {
-            const char* h = kHexPairs.c[(unsigned char)d[i]];
-            dst[i * 2] = h[0]; dst[i * 2 + 1] = h[1];
-        }
+        RtfAppendHex(&o[at], (const unsigned char*)d.data(), d.size());
         o += '}';
     }
     std::string Finish() {
         pj.Run();
         std::string o = "{\\rtf1\\ansi\\uc1\\deff0{\\fonttbl";
         for (size_t k = 0; k < fonts.size(); ++k) {
-            o += "{\\f" + std::to_string(k) + " ";
+            o += "{\\f"; RtfDec(o, (long)k); o += ' ';
             Esc(o, fonts[k]);
             o += ";}";
         }
         o += "}{\\colortbl;";
-        for (int c : colors)
-            o += "\\red" + std::to_string((c >> 16) & 255) + "\\green" + std::to_string((c >> 8) & 255) +
-                 "\\blue" + std::to_string(c & 255) + ";";
+        for (int c : colors) {
+            RtfNum(o, "\\red", (c >> 16) & 255);
+            RtfNum(o, "\\green", (c >> 8) & 255);
+            RtfNum(o, "\\blue", c & 255);
+            o += ';';
+        }
         o += "}";
         PicJobs::Splice(o, body, [&](size_t k) {
             if (k >= refs.size()) return;
@@ -721,9 +720,9 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
             /* slide header: "n / total" over a rule, same look as the PPTX view */
             ++pageIdx;
             r.body += "\\pard\\sb240\\sa120\\brdrb\\brdrs\\brdrw10\\fs18 ";
-            r.body += std::to_string(pageIdx);
+            RtfDec(r.body, pageIdx);
             r.body += " / ";
-            r.body += std::to_string(pagesTotal);
+            RtfDec(r.body, pagesTotal);
             r.body += "\\par\n";
         }
         if (n == "page" && open) slideAt = r.body.size();
@@ -746,7 +745,10 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
                         const size_t at = par.rfind("outline");
                         if (at != std::string::npos) {
                             resolve(fs, p);
-                            fs = par.substr(0, at + 7) + std::to_string(std::min<size_t>(listNums.size(), 9));
+                            char lvl[8];
+                            snprintf(lvl, sizeof(lvl), "%zu",
+                                     std::min<size_t>(listNums.size(), 9));
+                            fs = par.substr(0, at + 7) + lvl;
                         }
                     }
                     resolve(fs, p);

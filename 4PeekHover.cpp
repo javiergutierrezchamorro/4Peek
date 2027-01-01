@@ -33,7 +33,7 @@ static HBRUSH g_hvBrushBg = nullptr;
 static HBRUSH g_hvBrushBorder = nullptr;
 static BackBuffer g_hvBack;
 static ScaledBitmap g_hvScaled;
-static BOOL   g_hvDark = -1;
+static int    g_hvDark = -1; /* tri-state: -1 unknown, 0 light, 1 dark */
 static int    g_hvDpi = 96;
 
 static WCHAR  g_hvItem[260] = {};      /* UIA item display name */

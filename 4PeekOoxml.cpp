@@ -2943,7 +2943,9 @@ static std::string XpsPart(Zip& z, const std::string& name, size_t cap)
     std::string r = z.Part(name.c_str(), cap);
     if (r.empty()) {
         for (int i = 0; i < 4096 && r.size() < cap; ++i) {
-            const std::string base = name + "/[" + std::to_string(i) + "]";
+            char piece[32];
+            snprintf(piece, sizeof(piece), "/[%d]", i);
+            const std::string base = name + piece;
             int at = z.Find((base + ".piece").c_str(), base.size() + 6);
             const bool last = at < 0;
             if (last) at = z.Find((base + ".last.piece").c_str(), base.size() + 11);
@@ -3255,7 +3257,14 @@ static bool XpsRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* pages
         /* Canvas-style page frame like the slide deck, so each page reads
            as one unit in the continuous document view ("n / total" too) */
         r.Cmd("\\pard\\sa120\\brdrt\\brdrs\\brdrw15\\brdrl\\brdrs\\brdrw15\\brdrr\\brdrs\\brdrw15\\brdrb\\brdrs\\brdrw15\\fs16 ");
-        r.Cmd((std::to_string(pi + 1) + " / " + std::to_string(pageParts.size()) + "\\par\n").c_str());
+        {
+            std::string hdr;
+            RtfDec(hdr, (long)(pi + 1));
+            hdr += " / ";
+            RtfDec(hdr, (long)pageParts.size());
+            hdr += "\\par\n";
+            r.Cmd(hdr.c_str());
+        }
         const long maxW = *pageTw - 2 * *marTw;
         double prevY = -1, prevEm = 0;
         for (size_t k = 0; k + 1 < lines.size() && !r.Full(); ++k) {
@@ -3662,36 +3671,43 @@ static bool EmlRtf(OoxRead read, void* ctx, unsigned long long size,
     const u8* body = buf.get() + hb;
     const size_t bn = cap - hb;
 
-    RtfOut r(L"Calibri");
-    const RStyle lbl = [&] { RStyle st; st.b = 1; st.color = 0x59636E; st.size = 19; return st; }();
-    /* header card: the RFC field names are the labels (not localized here) */
+    /* Segoe UI matches Outlook reading-pane chrome */
+    RtfOut r(L"Segoe UI");
+    const RStyle lbl = [&] { RStyle st; st.b = 1; st.color = 0x666666; st.size = 17; return st; }();
+    const RStyle val = [&] { RStyle st; st.size = 19; return st; }();
+    const RStyle fromVal = [&] { RStyle st; st.b = 1; st.size = 19; return st; }();
     {
-        struct H { const char* key; const char* label; };
-        static const H hs[4] = { {"From", "From"}, {"To", "To"}, {"Cc", "Cc"},
-                                 {"Date", "Date"} };
-        for (int k = 0; k < 4; ++k) {
-            const std::string v = MimeHdr(hdrs, hs[k].key);
-            if (v.empty()) continue;
-            r.Para(lbl);
-            r.Run(lbl, std::wstring(hs[k].label, hs[k].label + strlen(hs[k].label)) + L":  ");
-            RStyle vst; vst.size = 21;
-            r.Run(vst, Rfc2047(v));
-            r.body += "\\par\\n";
-        }
         const std::string subject = MimeHdr(hdrs, "Subject");
         if (!subject.empty()) {
-            RStyle st; st.b = 1; st.size = 32; st.sb = 160;
+            RStyle st; st.b = 1; st.size = 32; st.sb = 40; st.sa = 100;
             r.Para(st);
             r.Run(st, Rfc2047(subject));
             r.body += "\\par\\n";
         }
-        r.body += "\\pard\\brdrb\\brdrs\\brdrw10\\sa160\\par\\n";
+        struct H { const char* key; const wchar_t* label; bool emphasize; };
+        static const H hs[] = {
+            { "From", L"From", true },
+            { "To", L"To", false },
+            { "Cc", L"Cc", false },
+            { "Bcc", L"Bcc", false },
+            { "Date", L"Sent", false },
+            { "Reply-To", L"Reply-To", false },
+        };
+        for (const H& h : hs) {
+            const std::string v = MimeHdr(hdrs, h.key);
+            if (v.empty()) continue;
+            r.Para(lbl);
+            r.Run(lbl, std::wstring(h.label) + L":\t");
+            r.Run(h.emphasize ? fromVal : val, Rfc2047(v));
+            r.body += "\\par\\n";
+        }
+        r.body += "\\pard\\brdrb\\brdrs\\brdrw10\\brdrcf0\\sa240\\par\\n";
     }
 
     std::vector<EmlAtt> atts;
     int imgs = 0;
     if (pics) *pics = 0; /* exact count, not the -1 "unknown" sentinel */
-    const RStyle bodyStyle = [&] { RStyle st; st.size = 21; st.sa = 80; return st; }();
+    const RStyle bodyStyle = [&] { RStyle st; st.size = 22; st.sa = 60; return st; }();
     MimeWalk(hdrs, body, bn, 0, [&](const std::string& h, const u8* b, size_t n,
                                     const std::string& dispo) {
         const std::string ctype = MimeHdr(h, "Content-Type");
@@ -3776,10 +3792,17 @@ static bool EmlRtf(OoxRead read, void* ctx, unsigned long long size,
         r.body += "\\par\\n";
     });
 
-    /* attachments table: name, size, type */
+    /* attachments: Outlook-style section under the body */
     if (!atts.empty()) {
-        /* no labels: the converters cannot localize, and name + rendered size
-           + MIME type read on their own */
+        r.body += "\\pard\\sa80\\par\\n";
+        RStyle attHdr; attHdr.b = 1; attHdr.size = 20; attHdr.color = 0x5B5B5B; attHdr.sb = 120;
+        r.Para(attHdr);
+        {
+            wchar_t title[64];
+            swprintf(title, 64, L"Attachments (%d)", (int)atts.size());
+            r.Run(attHdr, title);
+        }
+        r.body += "\\par\\n";
         r.body += "\\trowd\\trgaph108 ";
         long right = 0;
         for (int k = 0; k < 3; ++k) {

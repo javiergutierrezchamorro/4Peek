@@ -15,6 +15,11 @@
 #include <memory>
 #include <sql.h>
 #include <sqlext.h>
+#if defined(_M_X64) || defined(_M_IX86)
+#  include <emmintrin.h>
+#elif defined(_M_ARM64)
+#  include <arm_neon.h>
+#endif
 
 #pragma comment(lib, "odbc32.lib")
 
@@ -359,7 +364,9 @@ static IStream* FileToStream(const WCHAR* lp)
         nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) return nullptr;
     LARGE_INTEGER sz = {};
-    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (2 << 20)) {
+    /* 4 MiB covers typical phone/web photos in one sequential read; larger
+       files still stream so a 40 MP RAW does not double the working set. */
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (4 << 20)) {
         if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)sz.QuadPart)) {
             DWORD got = 0;
             BOOL ok = FALSE;
@@ -622,6 +629,28 @@ static BOOL PargbFromBits(int w, int h, const BYTE* bits, size_t stride, Gdiplus
     return TRUE;
 }
 
+/* Force every alpha byte to 0xFF on a tightly packed BGRA buffer (stride = w*4).
+   OR 0xFF000000 into dword pixels — SSE2 / NEON on the bulk, scalar tail. */
+static void ForceOpaqueAlpha(BYTE* bits, size_t nbytes)
+{
+    size_t i = 0;
+#if defined(_M_X64) || defined(_M_IX86)
+    const __m128i a = _mm_set1_epi32((int)0xFF000000u);
+    for (; i + 16 <= nbytes; i += 16) {
+        __m128i v = _mm_loadu_si128((const __m128i*)(bits + i));
+        _mm_storeu_si128((__m128i*)(bits + i), _mm_or_si128(v, a));
+    }
+#elif defined(_M_ARM64)
+    const uint32x4_t a = vdupq_n_u32(0xFF000000u);
+    for (; i + 16 <= nbytes; i += 16) {
+        uint32x4_t v = vld1q_u32((const uint32_t*)(bits + i));
+        vst1q_u32((uint32_t*)(bits + i), vorrq_u32(v, a));
+    }
+#endif
+    for (; i + 4 <= nbytes; i += 4)
+        bits[i + 3] = 0xFF;
+}
+
 /* 32-bpp top-down copy of any HBITMAP; reports whether the source carries an
    alpha channel (bits stay untouched when it does). */
 static BOOL HbitmapBits32(HBITMAP hbmp, int w, int h, BYTE* bits, size_t stride, BOOL* alpha)
@@ -662,7 +691,7 @@ static BOOL HbitmapToBitmapPargb(HBITMAP hbmp, Gdiplus::Bitmap** out)
     BOOL alpha = FALSE;
     const BOOL ok = HbitmapBits32(hbmp, w, h, bits, stride, &alpha);
     if (ok && !alpha) /* widened 24-bpp content: make it opaque, not black */
-        for (size_t i = 3; i < stride * (size_t)h; i += 4) bits[i] = 0xFF;
+        ForceOpaqueAlpha(bits, stride * (size_t)h);
     bmp->UnlockBits(&bd);
     if (ok) *out = bmp;
     else delete bmp;
@@ -724,7 +753,7 @@ static BOOL HiconToBitmapPargb(HICON hico, Gdiplus::Bitmap** out)
             }
         }
         if (ok && !alpha)
-            for (size_t i = 3; i < stride * (size_t)h; i += 4) bits[i] = 0xFF;
+            ForceOpaqueAlpha(bits, stride * (size_t)h);
         if (ok) ok = PargbFromBits(w, h, bits, stride, out);
         HeapFree(GetProcessHeap(), 0, bits);
     } while (0);
@@ -786,7 +815,8 @@ struct ShellThumbEntry {
     ULONGLONG tick;
     FILETIME written;       /* a modified file must not show its old picture */
 };
-static ShellThumbEntry g_shellThumbLru[16] = {};
+/* 12 entries: enough for hover storms without holding 16 full bitmaps. */
+static ShellThumbEntry g_shellThumbLru[12] = {};
 static SRWLOCK g_shellThumbLock = SRWLOCK_INIT;
 
 static Gdiplus::Bitmap* ShellThumbLruGet(const WCHAR* path, int edge)
@@ -1299,7 +1329,34 @@ static BOOL LoadPsdThumbnail(const WCHAR* path, Gdiplus::Bitmap** out, int maxEd
                                 for (unsigned y = 0; y < height; ++y) {
                                     const BYTE* src = rgb.data() + (size_t)y * rowBytes;
                                     BYTE* dst = bgra.data() + (size_t)y * dstStride;
-                                    for (unsigned x = 0; x < width; ++x) {
+                                    unsigned x = 0;
+#if defined(_M_X64) || defined(_M_IX86)
+                                    /* 4 RGB triplets → 4 BGRA pixels (16 B out) per step.
+                                       Scalar gather of 12 input bytes; store via SSE2. */
+                                    for (; x + 4 <= width; x += 4) {
+                                        const BYTE* s = src + (size_t)x * 3;
+                                        alignas(16) BYTE pix[16] = {
+                                            s[2], s[1], s[0], 0xFF,
+                                            s[5], s[4], s[3], 0xFF,
+                                            s[8], s[7], s[6], 0xFF,
+                                            s[11], s[10], s[9], 0xFF
+                                        };
+                                        _mm_storeu_si128((__m128i*)(dst + (size_t)x * 4),
+                                                         _mm_load_si128((const __m128i*)pix));
+                                    }
+#elif defined(_M_ARM64)
+                                    for (; x + 4 <= width; x += 4) {
+                                        const BYTE* s = src + (size_t)x * 3;
+                                        const uint8_t pix[16] = {
+                                            s[2], s[1], s[0], 0xFF,
+                                            s[5], s[4], s[3], 0xFF,
+                                            s[8], s[7], s[6], 0xFF,
+                                            s[11], s[10], s[9], 0xFF
+                                        };
+                                        vst1q_u8(dst + (size_t)x * 4, vld1q_u8(pix));
+                                    }
+#endif
+                                    for (; x < width; ++x) {
                                         dst[(size_t)x * 4] = src[(size_t)x * 3 + 2];
                                         dst[(size_t)x * 4 + 1] = src[(size_t)x * 3 + 1];
                                         dst[(size_t)x * 4 + 2] = src[(size_t)x * 3];
@@ -3958,7 +4015,7 @@ BOOL HeadLooksText(const WCHAR* path)
     WCHAR lp[LONG_PATH];
     if (!ToLongPath(path, lp, LONG_PATH)) return FALSE;
     HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) return FALSE;
     BYTE head[4096];
     DWORD got = 0;

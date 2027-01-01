@@ -99,6 +99,10 @@ static void DocRuns(const std::vector<u8>& word, const std::vector<u8>& table,
 {
     if (lcb < 12 || fc > table.size() || lcb > table.size() - fc) return;
     const size_t pages = (lcb - 4) / 8;
+    if (out.capacity() < out.size() + pages) {
+        const size_t add = pages < 65536 ? pages : 65536;
+        out.reserve(out.size() + add);
+    }
     const u8* pns = table.data() + fc + (pages + 1) * 4;
     for (size_t i = 0; i < pages && out.size() < 400000; ++i) {
         const unsigned long long at = (unsigned long long)(R32(pns + i * 4) & 0x3FFFFF) * 512;
@@ -239,7 +243,9 @@ static bool FindBlip(const u8* p, size_t n, const u8*& img, size_t& len, int dep
     while (depth < 16 && i + 8 <= n) {
         const u16 vi = R16(p + i), type = R16(p + i + 2);
         const size_t cb = R32(p + i + 4);
-        if (cb > n - i - 8) return false;
+        /* Oversize/corrupt length: stop this level; a parent caller may still
+           find a valid blip in a sibling branch. */
+        if (cb > n - i - 8) break;
         const u8* body = p + i + 8;
         if (type >= 0xF018 && type <= 0xF02A) {
             if (BlipBytes(body, cb, img, len)) return true;
@@ -576,6 +582,8 @@ static bool PptRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw, int*
     std::vector<u32> ids;                  /* slides in show order */
     std::vector<std::vector<std::pair<bool, std::wstring>>> outline;
     std::vector<u32> blips;                /* picture store: offsets into Pictures */
+    ids.reserve(64);
+    blips.reserve(32);
     long slidePtW = 0;                     /* slide width in points, from DocumentAtom */
     int textType = 1; bool slideList = false;
     for (size_t at = 0; at + 8 <= d.size(); ) {
