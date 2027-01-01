@@ -27,6 +27,60 @@
 #include <unordered_map>
 #include <memory>
 
+/* cell is a plain number (optional sign, digits, one dot, thin separators):
+   Excel paints those right-aligned. Same logic the painter used to rescan
+   per visible cell per repaint. */
+static wchar_t wLo(wchar_t c) { return c >= L'A' && c <= L'Z' ? (wchar_t)(c + 32) : c; }
+static int wnicmp(const wchar_t* a, const wchar_t* b, size_t n)
+{
+    for (size_t i = 0; i < n; ++i) {
+        const wchar_t ca = wLo(a[i]), cb = wLo(b[i]);
+        if (ca != cb) return ca < cb ? -1 : 1;
+        if (!ca) return 0;
+    }
+    return 0;
+}
+
+bool OoxCellIsNumber(const wchar_t* s)
+{
+    if (!s || !*s) return false;
+    if (*s == L'-' || *s == L'+') ++s;
+    bool dig = false;
+    int dots = 0;
+    for (; *s; ++s) {
+        if (*s >= L'0' && *s <= L'9') { dig = true; continue; }
+        if (*s == L'.' && !dots) { dots = 1; continue; }
+        if (*s == L',' || *s == L' ') continue;
+        if (*s == L'%' && !s[1]) continue;
+        return false;
+    }
+    return dig;
+}
+
+/* cell is a bare URL / www-dot / mail address: the painter underlines those.
+   Returns the prefix to prepend ("" = as-is, "https://", "mailto:") or
+   nullptr when the text is not a link. */
+const wchar_t* OoxCellLink(const wchar_t* s, int len)
+{
+    if (len < 5 || len > 2000) return nullptr;
+    int at = -1, dot = -1, colon = -1;
+    for (int i = 0; i < len; ++i) {
+        const wchar_t c = s[i];
+        if (c <= L' ' || c == L'"' || c == L'<' || c == L'>') return nullptr;
+        if (c == L'@') { if (at >= 0) at = len; else at = i; }
+        else if (c == L'.') dot = i;
+        else if (c == L':' && colon < 0) colon = i;
+    }
+    if (colon > 0) {
+        if ((len > 8 && !wnicmp(s, L"https://", 8)) || (len > 7 && !wnicmp(s, L"http://", 7)) ||
+            (len > 6 && !wnicmp(s, L"ftp://", 6))) return L"";
+        return len > 7 && at > 7 && at < len && dot > at + 1 && dot < len - 1 &&
+               !wnicmp(s, L"mailto:", 7) ? L"" : nullptr;
+    }
+    if (len > 6 && !wnicmp(s, L"www.", 4) && dot > 4 && dot < len - 1) return L"https://";
+    return at > 0 && at < len && dot > at + 1 && dot < len - 1 ? L"mailto:" : nullptr;
+}
+
 namespace {
 
 typedef unsigned char u8;
@@ -64,7 +118,25 @@ static size_t PlainLen(const std::wstring& s)
 
 struct Bits {
     const u8* p; const u8* e; unsigned long long b = 0; int n = 0;
-    void Fill() { while (n <= 56 && p < e) { b |= (unsigned long long)*p++ << n; n += 8; } }
+    /* Refill from the source. Fill() runs for every Huffman symbol, so the
+       little-endian targets take one wide load instead of a byte loop; the
+       final accumulator state is bit-identical (same bytes, same shifts). */
+    void Fill()
+    {
+#if defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64) || defined(_M_ARM64EC) || \
+    defined(__x86_64__) || defined(__i386__) || defined(__aarch64__)
+        if (e - p >= 8 && n <= 56) {
+            const int k = (64 - n) >> 3;          /* whole bytes of room (1..8) */
+            unsigned long long chunk = 0;
+            memcpy(&chunk, p, (size_t)k);
+            b |= chunk << n;
+            p += k;
+            n += k * 8;
+            return;                                /* n is now in (56, 64] */
+        }
+#endif
+        while (n <= 56 && p < e) { b |= (unsigned long long)*p++ << n; n += 8; }
+    }
     bool Take(int k, u32& value) {
         if (k < 0 || k > 24) return false;
         Fill();
@@ -133,6 +205,25 @@ static bool Inflate(const u8* src, size_t n, std::string& out, size_t cap)
             u32 len = 0, nlen = 0;
             if (!in.Take(16, len) || !in.Take(16, nlen) || (len ^ 0xFFFFu) != nlen)
                 return false;
+            /* bulk copy: whole bytes already in the accumulator go out in one
+               pass (n stays a multiple of 8 here), then a direct append from
+               the source — stored blocks can be megabytes */
+            const size_t buffered = (size_t)(in.n / 8);
+            size_t take = std::min<size_t>({ (size_t)len, buffered, cap - out.size() });
+            for (size_t k = 0; k < take; ++k)
+                out.push_back((char)((in.b >> (8 * k)) & 0xFF));
+            /* take caps at 8 whole bytes (Fill stops at 64 bits): a plain
+               >>= 8*take would be a 64-bit shift for take==8 — undefined */
+            in.b = take < 8 ? in.b >> (8 * take) : 0;
+            in.n -= (int)(8 * take);
+            len -= (u32)take;
+            const size_t direct = std::min<size_t>({ (size_t)len,
+                                                     (size_t)(in.e - in.p), cap - out.size() });
+            if (direct) {
+                out.append((const char*)in.p, direct);
+                in.p += direct;
+                len -= (u32)direct;
+            }
             while (len-- && out.size() < cap) {
                 u32 byte = 0;
                 if (!in.Take(8, byte)) return false;
@@ -293,8 +384,10 @@ struct Zip {
         u8 lh[30];
         if (!read(ctx, e.off, lh, 30) || R32(lh) != 0x04034b50) return out;
         const unsigned long long data = (unsigned long long)e.off + 30 + R16(lh + 26) + R16(lh + 28);
-        /* deflate never needs more input than this for cap bytes of output */
-        const size_t want = std::min<size_t>((size_t)e.csize, cap + cap / 8 + 1024);
+        /* input needed for cap bytes of output: deflate's worst legal case is
+           5 input bytes per output byte (1-byte stored blocks), so cap/8 was
+           not enough and valid members decoded to an empty string */
+        const size_t want = std::min<size_t>((size_t)e.csize, cap + cap / 2 + 65536);
         if (data + want > size) return out;
         if (e.method == 0) { /* stored: straight into the output — no buffer
                                 memset, no second copy (media parts are big) */
@@ -371,6 +464,10 @@ static void Put(std::wstring& o, u32 c)
 {
     if (c == '\t') { o += L"    "; return; }
     if (c == '\r' || c == '\n') c = ' ';
+    /* the styled painters read \x01..\x10 as style markers: untrusted text
+       must not inject bold/italic/strike (bounded to a line, but it lies) */
+    if (c < 0x20) c = ' ';
+    if (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) c = 0xFFFD; /* char refs */
     if (sizeof(wchar_t) == 2 && c > 0xFFFF) {
         c -= 0x10000;
         o += (wchar_t)(0xD800 + (c >> 10)); o += (wchar_t)(0xDC00 + (c & 0x3FF));
@@ -387,6 +484,22 @@ static void Decode(std::wstring& o, const char* s, size_t n)
             if (z) {
                 const std::string e(s + i, z);
                 c = e == "amp" ? '&' : e == "lt" ? '<' : e == "gt" ? '>' : e == "quot" ? '"' : e == "apos" ? '\'' :
+                /* prose entities HTML/EPUB texts are full of (plain-text view too) */
+                /* Latin-1 letters: Western prose in EPUB/EML/HTML */
+                e == "aacute" ? 0xE1u : e == "eacute" ? 0xE9u : e == "iacute" ? 0xEDu :
+                e == "oacute" ? 0xF3u : e == "uacute" ? 0xFAu : e == "ntilde" ? 0xF1u :
+                e == "Ntilde" ? 0xD1u : e == "agrave" ? 0xE0u : e == "egrave" ? 0xE8u :
+                e == "ecirc" ? 0xEAu : e == "euml" ? 0xEBu : e == "iuml" ? 0xEFu :
+                e == "ocirc" ? 0xF4u : e == "ugrave" ? 0xF9u : e == "uuml" ? 0xFCu :
+                e == "ouml" ? 0xF6u : e == "auml" ? 0xE4u : e == "szlig" ? 0xDFu :
+                e == "ccedil" ? 0xE7u : e == "Aacute" ? 0xC1u : e == "Eacute" ? 0xC9u :
+                e == "Iacute" ? 0xCDu : e == "Oacute" ? 0xD3u : e == "Uacute" ? 0xDAu :
+                e == "nbsp" ? 0xA0u : e == "mdash" ? 0x2014u : e == "ndash" ? 0x2013u :
+                e == "lsquo" ? 0x2018u : e == "rsquo" ? 0x2019u : e == "ldquo" ? 0x201Cu :
+                e == "rdquo" ? 0x201Du : e == "hellip" ? 0x2026u : e == "bull" ? 0x2022u :
+                e == "copy" ? 0xA9u : e == "reg" ? 0xAEu : e == "trade" ? 0x2122u :
+                e == "euro" ? 0x20ACu : e == "pound" ? 0xA3u : e == "yen" ? 0xA5u :
+                e == "middot" ? 0xB7u : e == "laquo" ? 0xABu : e == "raquo" ? 0xBBu :
                     e.size() > 1 && e[0] == '#' ? (u32)strtoul(e.c_str() + (e[1] == 'x' ? 2 : 1), nullptr, e[1] == 'x' ? 16 : 10) : '?';
                 i = z - s + 1;
             }
@@ -532,15 +645,28 @@ static void AddSheet(OoxSheet& s, const std::wstring& name, Grid& g, bool more)
     std::vector<int> rs;
     rs.reserve(g.size() + 1);
     int cols = 0;
+    bool packed = true;
     for (auto& r : g) {
         rs.push_back(n);
         cols = std::max(cols, (int)r.size());
         for (auto& c : r) {
+            /* cell offsets are int: the caps multiply out just under 2^31 —
+               stop packing before any future cap change could wrap them */
+            if (s.text.size() > (size_t)0x7FFFFFF0 - (c.size() + 2)) {
+                packed = false;
+                break;
+            }
             s.cellOff.push_back((int)s.text.size());
             s.text.append(c.c_str()); /* up to the first NUL, as it is painted */
             s.text += L'\0';
+            /* classify once at parse time: the painter reads one byte instead
+               of rescanning the cell text on every repaint */
+            const unsigned char num = OoxCellIsNumber(c.c_str()) ? 1 : 0;
+            const unsigned char lnk = OoxCellLink(c.c_str(), (int)c.size()) ? 2 : 0;
+            s.flags.push_back((unsigned char)(num | lnk));
             ++n;
         }
+        if (!packed) break;
         std::vector<std::wstring>().swap(r);
     }
     rs.push_back(n);
@@ -548,10 +674,9 @@ static void AddSheet(OoxSheet& s, const std::wstring& name, Grid& g, bool more)
     s.rowStart.push_back(std::move(rs));
     s.sheetCols.push_back(cols);
     s.names.push_back(name);
-    s.trunc.push_back(more ? 1 : 0);
+    s.trunc.push_back(more || !packed ? 1 : 0);
     Grid().swap(g);
 }
-
 
 /* ---------- Word ---------- */
 
@@ -929,6 +1054,7 @@ static bool OdfText(const std::string& doc, bool slides, size_t maxChars, std::w
                 cell.clear();
                 cellv = n == "table-cell";
                 text = false;
+                if (t.empty && tables) row.push_back(cell); /* <table:table-cell/> */
             }
             if (!(n == "p" && t.empty)) continue; /* <text:p/> = empty para/cell */
         }
@@ -951,8 +1077,15 @@ static bool OdfText(const std::string& doc, bool slides, size_t maxChars, std::w
             para.clear(); head = 0;
         }
         else if (n == "list" && lists) --lists;
-        else if (n == "table-cell" || n == "covered-table-cell") cellv = false;
-        else if (n == "table-row") row.clear();
+        else if (n == "table-cell" || n == "covered-table-cell") {
+            if (tables) row.push_back(cell); /* covered cells push an empty slot */
+            cell.clear();
+            cellv = false;
+        }
+        else if (n == "table-row") {
+            if (tables && !row.empty() && grid.size() < 2000) grid.push_back(row);
+            row.clear();
+        }
         else if (n == "table" && tables && !--tables) {
             if (!grid.empty()) {
                 EmitGrid(out, grid, maxChars, false, false);
@@ -972,6 +1105,7 @@ static bool OdfSheet(const std::string& doc, OoxSheet& s)
     Grid grid; std::vector<std::wstring> row;
     std::wstring cell, curName;
     std::string vtype, vnum, vdate, vbool;
+    int repCell = 0, repRow = 0; /* repeat attrs live on the OPEN tag only */
     bool cellv = false, inTable = false;
     int sheets = 0;
     while (x.Next(t)) {
@@ -993,7 +1127,12 @@ static bool OdfSheet(const std::string& doc, OoxSheet& s)
                     inTable = false;
                 }
             }
-            else if (inTable && n == "table-row" && !t.empty) row.clear();
+            else if (inTable && n == "table-row") {
+                /* self-closing rows reach only this branch: clear and reset
+                   here too, or a previous repRow over-repeats the next push */
+                row.clear();
+                repRow = t.empty ? 0 : std::min(8, atoi(Attr(t, "table:number-rows-repeated").c_str()));
+            }
             else if (inTable && (n == "table-cell" || n == "covered-table-cell")) {
                 cell.clear();
                 cellv = n == "table-cell";
@@ -1001,8 +1140,9 @@ static bool OdfSheet(const std::string& doc, OoxSheet& s)
                 vnum = Attr(t, "office:value");
                 vdate = Attr(t, "office:date-value");
                 vbool = Attr(t, "office:boolean-value");
+                repCell = atoi(Attr(t, "table:number-columns-repeated").c_str());
                 if (t.empty) { /* <table:table-cell/> has no end tag: keep the column */
-                    const int rep = std::max(1, std::min(64, atoi(Attr(t, "table:number-columns-repeated").c_str())));
+                    const int rep = std::max(1, std::min(64, repCell));
                     for (int r = 0; r < rep && (int)row.size() < (int)MAX_COLS; ++r) row.emplace_back();
                     cellv = false;
                 }
@@ -1017,16 +1157,18 @@ static bool OdfSheet(const std::string& doc, OoxSheet& s)
             else if (cellv && vtype == "boolean") v = vbool == "true" ? L"TRUE" : L"FALSE";
             else if (cellv && vtype == "percentage" && !vnum.empty()) { v.assign(vnum.begin(), vnum.end()); v += L'%'; }
             else { v = cell; if (v.size() > 1024) v.resize(1024); }
-            int rep = atoi(Attr(t, "table:number-columns-repeated").c_str());
+            int rep = repCell; /* the close tag carries no attributes */
             if (v.empty()) rep = std::min(rep, 1);
             if (rep > 64) rep = 64;
             for (int r = 0; r < std::max(rep, 1) && (int)row.size() < (int)MAX_COLS; ++r) row.push_back(v);
+            repCell = 0;
             cellv = false;
         }
         else if (n == "table-row") {
-            const int rep = atoi(Attr(t, "table:number-rows-repeated").c_str());
+            const int rep = repRow;
             if (grid.size() < MAX_ROWS)
                 for (int r = 0; r < std::max(std::min(rep, 8), 1) && grid.size() < MAX_ROWS; ++r) grid.push_back(row);
+            repRow = 0;
             row.clear();
         }
         else if (n == "table") {
@@ -1360,7 +1502,9 @@ static void RtfByte(std::wstring& o, u8 c)
         0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
         0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178
     };
-    o += c >= 0x80 && c < 0xA0 ? hi[c - 0x80] : (wchar_t)c;
+    o += c >= 0x80 && c < 0xA0 ? hi[c - 0x80]
+       : c < 0x20 ? L' '                    /* the styled painters read \x01..\x10 */
+       : (wchar_t)c;
 }
 
 static u32 HexV(u8 c)
@@ -1452,7 +1596,12 @@ static bool RtfText(OoxRead read, void* ctx, unsigned long long size,
             const bool neg = p[i] == '-';
             i += neg ? 1 : 0;
             long v = 0;
-            while (i < cap && p[i] >= '0' && p[i] <= '9') { v = v * 10 + (p[i] - '0'); ++i; }
+            /* RTF parameters are 16-bit signed: stop the arithmetic at 9 digits
+               and just consume any further ones (no signed-overflow UB) */
+            while (i < cap && p[i] >= '0' && p[i] <= '9') {
+                if (v < 100000000L) v = v * 10 + (p[i] - '0');
+                ++i;
+            }
             param = neg ? -v : v;
         }
         if (i < cap && p[i] == ' ') ++i;
@@ -1570,6 +1719,12 @@ static void DecodeNl(std::wstring& o, const char* s, size_t n)
             if (z) {
                 const std::string e(s + i, z);
                 c = e == "amp" ? '&' : e == "lt" ? '<' : e == "gt" ? '>' : e == "quot" ? '"' : e == "apos" ? '\'' :
+                /* prose entities HTML/EPUB texts are full of (plain-text view too) */
+                e == "nbsp" ? 0xA0u : e == "mdash" ? 0x2014u : e == "ndash" ? 0x2013u :
+                e == "lsquo" ? 0x2018u : e == "rsquo" ? 0x2019u : e == "ldquo" ? 0x201Cu :
+                e == "rdquo" ? 0x201Du : e == "hellip" ? 0x2026u : e == "bull" ? 0x2022u :
+                e == "copy" ? 0xA9u : e == "reg" ? 0xAEu : e == "trade" ? 0x2122u :
+                e == "middot" ? 0xB7u : e == "laquo" ? 0xABu : e == "raquo" ? 0xBBu :
                     e.size() > 1 && e[0] == '#' ? (u32)strtoul(e.c_str() + (e[1] == 'x' ? 2 : 1), nullptr, e[1] == 'x' ? 16 : 10) : '?';
                 i = z - s + 1;
             }
@@ -1581,7 +1736,8 @@ static void DecodeNl(std::wstring& o, const char* s, size_t n)
         if (c == '\r') continue;
         if (c == '\t') { o += L"    "; continue; }
         if (c == '\n') { o += L'\n'; continue; }
-        if (c < 0x20) c = ' ';
+        if (c < 0x20) c = ' ';                    /* no style-marker injection */
+        if (c > 0x10FFFF || (c >= 0xD800 && c <= 0xDFFF)) c = 0xFFFD;
         o += (wchar_t)c;
     }
 }
@@ -1596,11 +1752,11 @@ static std::wstring Rfc2047(const std::string& v)
         if (a == std::string::npos) { Decode(o, v.data() + i, v.size() - i); break; }
         Decode(o, v.data() + i, a - i);
         const size_t c1 = v.find('?', a + 2);
-        if (c1 == std::string::npos) break;
+        if (c1 == std::string::npos) { Decode(o, v.data() + a, v.size() - a); break; }
         const size_t c2 = v.find('?', c1 + 1);
-        if (c2 == std::string::npos) break;
+        if (c2 == std::string::npos) { Decode(o, v.data() + a, v.size() - a); break; }
         const size_t e = v.find("?=", c2 + 1);
-        if (e == std::string::npos) break;
+        if (e == std::string::npos) { Decode(o, v.data() + a, v.size() - a); break; }
         const std::string enc = v.substr(c1 + 1, c2 - c1 - 1);
         std::string raw = v.substr(c2 + 1, e - c2 - 1);
         std::string dec;
@@ -1697,52 +1853,72 @@ static void MimeLeaf(const std::string& hdrs, const u8* body, size_t bn,
     }
 }
 
-/* multipart bodies: split on boundary lines and recurse into each part */
+/* multipart walker shared by the text and document views of EML/MHT:
+   recurses into nested multiparts and hands every LEAF part to
+   cb(partHeaders, body, bodyLen, disposition). */
+template <class Cb>
+static void MimeWalk(const std::string& hdrs, const u8* body, size_t bn, int depth, Cb&& cb)
+{
+    if (depth > 4) return;
+    const std::string ctype = MimeHdr(hdrs, "Content-Type");
+    /* the disposition check is left to the consumer: the text view skips
+       attachments, the document view lists them */
+    if (_strnicmp(ctype.c_str(), "multipart/", 10) != 0) {
+        cb(hdrs, body, bn, MimeHdr(hdrs, "Content-Disposition"));
+        return;
+    }
+    const std::string bnd = MimeParam(ctype, "boundary");
+    if (bnd.empty()) return;
+    const std::string dash = "--" + bnd;
+    const size_t dl = dash.size();
+    size_t pos = 0;
+    std::string subH;
+    size_t subB = 0;
+    bool open = false;
+    while (pos < bn) {
+        const u8* nl = (const u8*)memchr(body + pos, '\n', bn - pos);
+        const size_t e = nl ? (size_t)(nl - body) + 1 : bn;
+        if (bn - pos >= dl && !memcmp(body + pos, dash.data(), dl)) {
+            /* subB can sit behind pos when the header scan swallowed the next
+               boundary line (adjacent boundaries, no blank line between):
+               pos - subB would wrap size_t and hand the leaf a huge length */
+            const size_t partLen = pos > subB ? pos - subB : 0;
+            if (open) MimeWalk(subH, body + subB, partLen, depth + 1, cb);
+            if (bn - pos >= dl + 2 && body[pos + dl] == '-' && body[pos + dl + 1] == '-') {
+                open = false; /* the last part was just emitted: the trailing
+                                 pass below must not repeat it */
+                break;        /* closing boundary */
+            }
+            size_t h = pos + dl;
+            if (h < bn && body[h] == '\r') ++h;
+            if (h < bn && body[h] == '\n') ++h;
+            subH.clear();
+            subB = bn;
+            for (size_t k = h; k < bn; ) {
+                const u8* n2 = (const u8*)memchr(body + k, '\n', bn - k);
+                const size_t e2 = n2 ? (size_t)(n2 - body) + 1 : bn;
+                if (e2 - k <= 2) { subB = e2; break; } /* blank line */
+                subH.append((const char*)body + k, e2 - k);
+                k = e2;
+            }
+            if (subH.empty()) subB = h;
+            open = true;
+        }
+        pos = e;
+    }
+    if (open) MimeWalk(subH, body + subB, bn > subB ? bn - subB : 0, depth + 1, cb);
+}
+
+/* the plain-text view: same walker, one leaf renderer */
 static void MimePart(const std::string& hdrs, const u8* body, size_t bn,
                      int depth, size_t maxChars, std::wstring& out, bool* got)
 {
-    if (depth > 4 || out.size() >= maxChars) return;
-    const std::string ctype = MimeHdr(hdrs, "Content-Type");
-    const std::string dispo = MimeHdr(hdrs, "Content-Disposition");
-    if (dispo.find("attachment") != std::string::npos) return;
-
-    if (_strnicmp(ctype.c_str(), "multipart/", 10) == 0) {
-        const std::string bnd = MimeParam(ctype, "boundary");
-        if (bnd.empty()) return;
-        const std::string dash = "--" + bnd;
-        const size_t dl = dash.size();
-        size_t pos = 0;
-        std::string subH;
-        size_t subB = 0;
-        bool open = false;
-        while (pos < bn && out.size() < maxChars) {
-            const u8* nl = (const u8*)memchr(body + pos, '\n', bn - pos);
-            const size_t e = nl ? (size_t)(nl - body) + 1 : bn;
-            if (bn - pos >= dl && !memcmp(body + pos, dash.data(), dl)) {
-                if (open) MimePart(subH, body + subB, pos - subB, depth + 1, maxChars, out, got);
-                if (bn - pos >= dl + 2 && body[pos + dl] == '-' && body[pos + dl + 1] == '-')
-                    break;                    /* closing boundary */
-                size_t h = pos + dl;
-                if (h < bn && body[h] == '\r') ++h;
-                if (h < bn && body[h] == '\n') ++h;
-                subH.clear();
-                subB = bn;
-                for (size_t k = h; k < bn; ) {
-                    const u8* n2 = (const u8*)memchr(body + k, '\n', bn - k);
-                    const size_t e2 = n2 ? (size_t)(n2 - body) + 1 : bn;
-                    if (e2 - k <= 2) { subB = e2; break; } /* blank line */
-                    subH.append((const char*)body + k, e2 - k);
-                    k = e2;
-                }
-                if (subH.empty()) subB = h;
-                open = true;
-            }
-            pos = e;
-        }
-        if (open) MimePart(subH, body + subB, bn > subB ? bn - subB : 0, depth + 1, maxChars, out, got);
-        return;
-    }
-    MimeLeaf(hdrs, body, bn, maxChars, out, got);
+    MimeWalk(hdrs, body, bn, 0, [&](const std::string& h, const u8* b, size_t n,
+                                    const std::string& dispo) {
+        if (out.size() >= maxChars) return;
+        if (dispo.find("attachment") != std::string::npos) return;
+        MimeLeaf(h, b, n, maxChars, out, got);
+    });
 }
 
 static bool EmlText(OoxRead read, void* ctx, unsigned long long size,
@@ -1813,6 +1989,11 @@ static bool TarList(OoxRead read, void* ctx, unsigned long long size,
         name[100] = 0;
         const char type = h[156] ? (char)h[156] : '0';
         unsigned long long sz = 0;
+        if (h[124] & 0x80) {            /* GNU base-256 (large files): high bit
+                                          set, remaining 11 bytes big-endian */
+            if (h[125] & 0x80) return false; /* ≥ 2^63: nothing real is this big */
+            for (int k = 1; k < 12; ++k) sz = sz << 8 | (unsigned char)h[124 + k];
+        } else
         for (int k = 0; k < 12 && h[124 + k] >= '0' && h[124 + k] <= '7'; ++k)
             sz = sz * 8 + (unsigned long long)(h[124 + k] - '0');
         if (sz > ~0ull - 511) return false;
@@ -1913,6 +2094,9 @@ static bool GzipInflate(OoxRead read, void* ctx, unsigned long long size,
     }
     if (at >= n - 8) return false;
     const size_t deflateBytes = n - 8 - at;
+    /* one exact reservation: a 10:1 gzip of 64 MiB input otherwise grows
+       std::string through ~28 reallocation copies (up to 128 MB churn) */
+    out.reserve(std::min<size_t>(cap + 1, deflateBytes * 10));
     if (!Inflate(in.get() + at, deflateBytes, out, cap + 1)) return false;
     const bool truncated = out.size() > cap;
     if (wasTruncated) *wasTruncated = truncated;
@@ -2156,8 +2340,8 @@ struct SqDb {
     bool Open()
     {
         u8 h[100];
-        if (size < 512 || !read(ctx, 0, h, 100)) { fprintf(stderr, "db: header read fail\n"); return false; }
-        if (memcmp(h, "SQLite format 3\0", 16)) { fprintf(stderr, "db: magic fail\n"); return false; }
+        if (size < 512 || !read(ctx, 0, h, 100)) return false;
+        if (memcmp(h, "SQLite format 3\0", 16)) return false;
         u32 ps = (u32)h[16] << 8 | h[17];
         if (ps == 1) ps = 65536;
         if (ps < 512 || ps > 65536 || (ps & (ps - 1)) != 0) return false;
@@ -2336,7 +2520,7 @@ template <class F> static bool SqWalk(SqDb& db, u32 page, bool isIndex, F& emit,
 {
     if (depth > 30 || ++visits > 250000) return false;
     const u8* pg = db.Page(page, (size_t)depth);
-    if (!pg) { fprintf(stderr, "walk: page read fail\n"); return false; }
+    if (!pg) return false;
     const size_t ho = page == 1 ? 100 : 0;
     const u8* hdr = pg + ho;
     const u8 type = hdr[0];
@@ -2371,7 +2555,7 @@ template <class F> static bool SqWalk(SqDb& db, u32 page, bool isIndex, F& emit,
         }
         if (plen > (64u << 20)) return false;
         std::string rec;
-        if (!SqPayload(db, pg, at, plen, isIndex, rec)) { fprintf(stderr, "walk: payload fail\n"); return false; }
+        if (!SqPayload(db, pg, at, plen, isIndex, rec)) return false;
         if (!emit((const u8*)rec.data(), rec.size(), (long long)rowid)) return true;
     }
     return true;
@@ -2506,9 +2690,13 @@ static bool IsoWalk(OoxRead read, void* ctx, unsigned long long size, bool jolie
         bool dot = false;
         if (nameLen == 1 && rec[33] <= 1) dot = true;          /* "." ".." */
         else if (joliet && nameLen == 8) {
-            unsigned i = 0;
-            while (i < 7 && rec[33 + i] == 0) ++i;
-            if (i == 7 && rec[40] <= 1) dot = true;
+            /* UCS-2 dot record: 00 2E 00 00 … (or 00 2E 00 2E …) then NULs */
+            const unsigned first = (unsigned)rec[33] << 8 | rec[34];
+            if (first <= 1) {
+                unsigned i = 2;
+                while (i < 8 && rec[33 + i] == 0 && rec[34 + i] == 0) i += 2;
+                dot = i == 8;
+            }
         }
         at += len;
         if (dot || name.empty()) continue;
@@ -2689,7 +2877,6 @@ static bool ChmList(OoxRead read, void* ctx, unsigned long long size,
     out.swap(list);
     return true;
 }
-
 
 #include "4PeekRich.inl"
 #include "4PeekPptx.inl"
@@ -3254,6 +3441,370 @@ bool OoxChmLocate(OoxRead read, void* ctx, unsigned long long size,
 
 static bool DocPropsFromZip(Zip& z, OoxKind kind, int* pages, int* slides);
 
+/* ---------- EPUB as a document: metadata, styled text and images ---------- */
+
+/* ZIP-member path resolved against the folder of the referring document
+   ("../" segments climb, leading '/' is package-root). EPUB hrefs arrive
+   percent-escaped: the caller unescapes before resolving. */
+static std::string ZipResolve(const std::string& base, const std::string& href)
+{
+    if (href.empty()) return href;
+    if (href[0] == '/') return href.substr(1);
+    std::string cur = base, rest = href;
+    while (rest.compare(0, 3, "../") == 0) {
+        rest = rest.substr(3);
+        if (cur.size() < 2) { cur.clear(); break; }
+        const size_t slash = cur.rfind('/', cur.size() - 2);
+        if (slash == std::string::npos) { cur.clear(); break; }
+        cur = cur.substr(0, slash + 1);
+    }
+    return cur + rest;
+}
+
+/* RichEdit document view of an EPUB: OPF metadata as a title block, then
+   every spine document as styled text (headings, paragraphs, lists, tables
+   flattened to rows) with the images each one references. The document
+   requires valid XHTML, so the shared XML scanner parses it directly. */
+static bool EpubRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* pics)
+{
+    const std::string cont = z.Part("META-INF/container.xml", 64u << 10);
+    if (cont.empty()) return false;
+    std::string opf;
+    {
+        Xml x(cont); Tok t;
+        while (x.Next(t))
+            if (t.tag && !t.close && t.name == "rootfile") { opf = Attr(t, "full-path"); break; }
+    }
+    if (opf.empty()) return false;
+    const std::string od = z.Part(opf.c_str(), 1u << 20);
+    if (od.empty()) return false;
+
+    std::wstring title, creator;
+    std::vector<std::pair<std::string, std::string>> man; /* id, href */
+    std::vector<std::string> spine;
+    {
+        Xml x(od); Tok t;
+        bool inSpine = false, inTitle = false, inCreator = false;
+        while (x.Next(t)) {
+            if (!t.tag) {
+                if (inTitle && title.empty()) Decode(title, t.s, t.n);
+                else if (inCreator && creator.empty()) Decode(creator, t.s, t.n);
+                continue;
+            }
+            const std::string& n = t.name;
+            if (t.close) { inTitle = inCreator = false; if (n == "spine") inSpine = false; continue; }
+            if (n == "dc:title" || n == "title") inTitle = !t.empty;
+            else if (n == "dc:creator" || n == "creator") inCreator = !t.empty;
+            else if (n == "spine") inSpine = !t.empty;
+            else if (n == "item") man.emplace_back(Attr(t, "id"), Attr(t, "href"));
+            else if (inSpine && n == "itemref") spine.push_back(Attr(t, "idref"));
+        }
+    }
+    std::string base; /* OPF folder, what manifest hrefs resolve against */
+    const size_t sl = opf.rfind('/');
+    if (sl != std::string::npos) base = opf.substr(0, sl + 1);
+    std::unordered_map<std::string, std::string> manById;
+    manById.reserve(man.size());
+    for (auto& m : man) manById[m.first] = std::move(m.second);
+
+    RtfOut r(L"Georgia");
+    const size_t bodyCap = (24u << 20);
+    const RStyle headStyle = [&] { RStyle st; st.b = 1; return st; }();
+    if (!title.empty()) {
+        RStyle t = headStyle; t.size = 36; t.jc = 1;
+        r.Para(t); r.Run(t, title);
+        r.body += "\\par\\n";
+    }
+    if (!creator.empty()) {
+        RStyle c; c.jc = 1; c.color = 0x555555; c.size = 22;
+        r.Para(c); r.Run(c, creator);
+        r.body += "\\par\\n";
+    }
+
+    int docs = 0, paras = 0;
+    for (const auto& id : spine) {
+        if (docs >= 16 || paras >= 6000 || r.body.size() >= bodyCap) break;
+        std::string href;
+        {
+            const auto hit = manById.find(id);
+            if (hit != manById.end()) href = hit->second;
+        }
+        if (href.empty()) continue;
+        UrlUnescape(href);
+        const size_t dot = href.rfind('.');
+        if (dot == std::string::npos ||
+            (_stricmp(href.c_str() + dot, ".xhtml") && _stricmp(href.c_str() + dot, ".html") &&
+             _stricmp(href.c_str() + dot, ".htm")))
+            continue;
+        const std::string docPath = ZipResolve(base, href);
+        const std::string xml = z.Part(docPath.c_str(), 2u << 20);
+        if (xml.empty() || !memchr(xml.data(), '<', std::min<size_t>(xml.size(), 4096)))
+            continue;
+        ++docs;
+        std::string docDir;
+        {
+            const size_t dsl = docPath.rfind('/');
+            if (dsl != std::string::npos) docDir = docPath.substr(0, dsl + 1);
+        }
+        /* per-document state */
+        int head = 0, b = 0, i = 0, li = 0, quote = 0;
+        bool inP = false;
+        std::wstring run;
+        RStyle cur; /* style of the open paragraph */
+        auto flushRun = [&] {
+            if (run.empty()) return;
+            RStyle st = cur;
+            st.b = b > 0 || st.b == 1; st.i = i > 0 || st.i == 1;
+            r.Run(st, run);
+            run.clear();
+        };
+        auto closeP = [&] {
+            flushRun();
+            r.body += "\\par\\n";
+            ++paras;
+            inP = false;
+            head = 0;
+        };
+        Xml x(xml); Tok t;
+        while (x.Next(t) && paras < 6000 && r.body.size() < bodyCap) {
+            if (!t.tag) {
+                if (inP || head || li || quote) Decode(run, t.s, t.n);
+                continue;
+            }
+            const std::string& n = t.name;
+            if (t.close) {
+                if (n == "b" || n == "strong") { if (b) --b; flushRun(); }
+                else if (n == "i" || n == "em") { if (i) --i; flushRun(); }
+                else if (n == "p" || n == "h1" || n == "h2" || n == "h3" ||
+                         n == "h4" || n == "h5" || n == "h6" || n == "li" || n == "blockquote") {
+                    if (n == "li") { if (li) --li; }
+                    if (n == "blockquote") { if (quote) --quote; }
+                    closeP();
+                }
+                else if (n == "td") run += L"  ";
+                continue;
+            }
+            if (n == "img") {
+                flushRun();
+                std::string src = Attr(t, "src");
+                if (src.empty()) src = Attr(t, "xlink:href");
+                if (!src.empty()) {
+                    UrlUnescape(src);
+                    const std::string part = ZipResolve(docDir, src);
+                    const std::string img = z.Part(part.c_str(), 6u << 20);
+                    if (!img.empty()) {
+                        r.body += "\\pard\\qc ";
+                        r.Picture(std::move(img), 0, 0);
+                        if (pics) ++*pics;
+                        r.body += "\\par\\n";
+                    }
+                }
+                continue;
+            }
+            if (n == "br") { flushRun(); r.body += "\\line "; continue; }
+            if (n == "hr") { flushRun(); r.body += "\\pard\\brdrb\\brdrs\\brdrw10\\sa120\\par\\n"; continue; }
+            if (n == "b" || n == "strong") { flushRun(); ++b; continue; }
+            if (n == "i" || n == "em") { flushRun(); ++i; continue; }
+            if (n == "li") { flushRun(); ++li; }
+            else if (n == "blockquote") { flushRun(); ++quote; }
+            else if (n == "td" || n == "tr") { flushRun(); if (inP) closeP(); }
+            if (n.size() == 2 && n[0] == 'h' && n[1] >= '1' && n[1] <= '6') {
+                flushRun();
+                if (inP) closeP();
+                head = n[1] - '0';
+            } else if (n == "p") {
+                flushRun();
+                if (inP) closeP();
+                head = 0;
+            }
+            /* open the paragraph context these elements live in */
+            if (inP || head || li || quote) {
+                cur = RStyle();
+                if (head) { cur.b = 1; cur.size = head == 1 ? 36 : head == 2 ? 30 : head == 3 ? 26 : 24; cur.sb = 160; }
+                if (li) { cur.li = 360 * (li > 9 ? 9 : li); cur.fi = -240; }
+                if (quote) { cur.li = 480; cur.ri = 480; cur.color = 0x59636E; }
+                r.Para(cur);
+                if (li && !inP) { RStyle m; m.color = 0x333333; r.Run(m, L"\x2022  "); }
+                inP = true;
+                run.clear();
+            }
+        }
+        flushRun();
+        if (inP) closeP();
+        r.body += "\\pard\\sa200\\par\\n"; /* chapter gap */
+    }
+    if (!docs) return false;
+    rtf = r.Finish();
+    return true;
+}
+
+/* ---------- EML / MHT as a document: headers, inline images, attachments ---------- */
+
+struct EmlAtt { std::wstring name; unsigned long long size; std::string type; };
+
+static bool EmlRtf(OoxRead read, void* ctx, unsigned long long size,
+                   std::string& rtf, int* pageTw, int* marTw, int* pics)
+{
+    const unsigned long long cap64 = std::min<unsigned long long>(size, 8u << 20);
+    if (cap64 < 8) return false;
+    const size_t cap = (size_t)cap64;
+    std::unique_ptr<u8[]> buf(new u8[cap]); /* default-init: read() fills it */
+    if (!read(ctx, 0, buf.get(), cap)) return false;
+
+    /* headers end at the first blank line */
+    size_t hb = cap;
+    for (size_t i = 0; i + 1 < cap; ++i) {
+        if (buf[i] != '\n') continue;
+        if (buf[i + 1] == '\n') { hb = i + 2; break; }
+        if (buf[i + 1] == '\r' && i + 2 < cap && buf[i + 2] == '\n') { hb = i + 3; break; }
+    }
+    std::string hdrs((const char*)buf.get(), hb);
+    const u8* body = buf.get() + hb;
+    const size_t bn = cap - hb;
+
+    RtfOut r(L"Calibri");
+    const RStyle lbl = [&] { RStyle st; st.b = 1; st.color = 0x59636E; st.size = 19; return st; }();
+    /* header card: the RFC field names are the labels (not localized here) */
+    {
+        struct H { const char* key; const char* label; };
+        static const H hs[4] = { {"From", "From"}, {"To", "To"}, {"Cc", "Cc"},
+                                 {"Date", "Date"} };
+        for (int k = 0; k < 4; ++k) {
+            const std::string v = MimeHdr(hdrs, hs[k].key);
+            if (v.empty()) continue;
+            r.Para(lbl);
+            r.Run(lbl, std::wstring(hs[k].label, hs[k].label + strlen(hs[k].label)) + L":  ");
+            RStyle vst; vst.size = 21;
+            r.Run(vst, Rfc2047(v));
+            r.body += "\\par\\n";
+        }
+        const std::string subject = MimeHdr(hdrs, "Subject");
+        if (!subject.empty()) {
+            RStyle st; st.b = 1; st.size = 32; st.sb = 160;
+            r.Para(st);
+            r.Run(st, Rfc2047(subject));
+            r.body += "\\par\\n";
+        }
+        r.body += "\\pard\\brdrb\\brdrs\\brdrw10\\sa160\\par\\n";
+    }
+
+    std::vector<EmlAtt> atts;
+    int imgs = 0;
+    if (pics) *pics = 0; /* exact count, not the -1 "unknown" sentinel */
+    const RStyle bodyStyle = [&] { RStyle st; st.size = 21; st.sa = 80; return st; }();
+    MimeWalk(hdrs, body, bn, 0, [&](const std::string& h, const u8* b, size_t n,
+                                    const std::string& dispo) {
+        const std::string ctype = MimeHdr(h, "Content-Type");
+        const std::string cte = MimeHdr(h, "Content-Transfer-Encoding");
+        std::string raw;
+        if (_strnicmp(cte.c_str(), "base64", 6) == 0) raw = B64(b, n);
+        else if (_strnicmp(cte.c_str(), "quoted-printable", 16) == 0) raw = QP(b, n);
+        else raw.assign((const char*)b, std::min<size_t>(n, (size_t)(2u << 20)));
+
+        /* an attachment-marked part is listed whatever its type is */
+        if (dispo.find("attachment") != std::string::npos) {
+            std::wstring fn = Rfc2047(MimeParam(dispo, "filename"));
+            if (fn.empty()) fn = Rfc2047(MimeParam(ctype, "name"));
+            if (atts.size() < 64) {
+                EmlAtt a;
+                a.name = fn.empty() ? std::wstring(L"attachment") : fn;
+                a.size = raw.size();
+                a.type = ctype;
+                atts.push_back(std::move(a));
+            }
+            return;
+        }
+        if (_strnicmp(ctype.c_str(), "image/", 6) == 0 && imgs < 12) {
+            r.Picture(std::move(raw), 0, 0);
+            ++imgs;
+            if (pics) ++*pics;
+            r.body += "\\par\\n";
+            return;
+        }
+        if (_strnicmp(ctype.c_str(), "message/rfc822", 14) == 0) {
+            /* nested message: surface its subject, not its raw bytes */
+            size_t nh = n;
+            for (size_t i2 = 0; i2 + 1 < n; ++i2) {
+                if (b[i2] != '\n') continue;
+                if (b[i2 + 1] == '\n') { nh = i2 + 2; break; }
+                if (b[i2 + 1] == '\r' && i2 + 2 < n && b[i2 + 2] == '\n') { nh = i2 + 3; break; }
+            }
+            std::string nhdrs((const char*)b, std::min(nh, n));
+            const std::wstring sub = Rfc2047(MimeHdr(nhdrs, "Subject"));
+            r.Para(lbl);
+            r.Run(lbl, L"\x21B3 ");
+            r.Run(lbl, sub);
+            r.body += "\\par\\n";
+            return;
+        }
+        const bool isHtml = _strnicmp(ctype.c_str(), "text/html", 9) == 0;
+        const bool isText = ctype.empty() || _strnicmp(ctype.c_str(), "text/", 5) == 0;
+        if (!isHtml && !isText) {
+            /* anything else: list as an attachment */
+            std::wstring fn = Rfc2047(MimeParam(MimeHdr(h, "Content-Disposition"), "filename"));
+            if (fn.empty()) fn = Rfc2047(MimeParam(ctype, "name"));
+            if (atts.size() < 64) {
+                EmlAtt a;
+                a.name = fn.empty() ? std::wstring(L"attachment") : fn;
+                a.size = raw.size();
+                a.type = ctype;
+                atts.push_back(std::move(a));
+            }
+            return;
+        }
+        std::wstring w;
+        if (isHtml) {
+            if (!memchr(raw.data(), '<', std::min<size_t>(raw.size(), 4096))) return;
+            HtmlText(raw, w, 1u << 20);
+        } else {
+            const std::string cset = MimeParam(ctype, "charset");
+            if (cset.empty() || _stricmp(cset.c_str(), "utf-8") == 0 ||
+                _stricmp(cset.c_str(), "utf8") == 0 || _stricmp(cset.c_str(), "us-ascii") == 0)
+                DecodeNl(w, raw.data(), raw.size());
+            else
+                for (size_t i2 = 0; i2 < raw.size(); ++i2) {
+                    const u8 c = raw[i2];
+                    if (c == '\r') continue;
+                    if (c == '\n') { w += L'\n'; continue; }
+                    RtfByte(w, c);
+                }
+            if (w.size() > (1u << 20)) w.resize(1u << 20);
+        }
+        if (w.empty()) return;
+        r.Para(bodyStyle);
+        r.Run(bodyStyle, w); /* embedded \n -> \line (RtfOut::Esc) */
+        r.body += "\\par\\n";
+    });
+
+    /* attachments table: name, size, type */
+    if (!atts.empty()) {
+        /* no labels: the converters cannot localize, and name + rendered size
+           + MIME type read on their own */
+        r.body += "\\trowd\\trgaph108 ";
+        long right = 0;
+        for (int k = 0; k < 3; ++k) {
+            r.body += "\\clbrdrt\\brdrs\\brdrw10\\clbrdrl\\brdrs\\brdrw10\\clbrdrb\\brdrs\\brdrw10\\clbrdrr\\brdrs\\brdrw10 ";
+            right += k == 0 ? 5200 : k == 1 ? 1800 : 3300;
+            r.Num("\\cellx", right);
+        }
+        r.body += "\\pard\\intbl\\row\\pard\n";
+        for (const EmlAtt& a : atts) {
+            std::wstring sizeW;
+            HumanSize(a.size, sizeW);
+            r.body += "\\pard\\intbl ";
+            r.Esc(r.body, a.name);
+            r.body += "\\cell ";
+            r.Esc(r.body, sizeW);
+            r.body += "\\cell ";
+            r.Esc(r.body, std::wstring(a.type.begin(), a.type.end()));
+            r.body += "\\cell\\row\\pard\n";
+        }
+        r.body += "\\pard\\sa120\n";
+    }
+    rtf = r.Finish();
+    return true;
+}
+
 /* shared with the CFB reader (4PeekCfb.cpp) and the word/odf text tables */
 bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
               std::string& rtf, int* pageTw, int* marTw, int* pages, int* pics)
@@ -3282,6 +3833,13 @@ bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
             if (pages) *pages = n;
             return true;
         }
+        if (doc == DOC_EPUB) {
+            int p = 0;
+            if (!z.Open() || !EpubRtf(z, rtf, pageTw, marTw, &p)) return false;
+            if (pics) *pics = p;
+            return true;
+        }
+        if (doc == DOC_EML) return EmlRtf(read, ctx, size, rtf, pageTw, marTw, pics);
         if (doc == DOC_WORD97 || doc == DOC_PPT) {
             /* a .doc that is really RTF is common */
             char head[5] = {};
@@ -3459,6 +4017,26 @@ static std::string Utf8Of(const std::wstring& w)
     return o;
 }
 
+/* central-directory index -> OoxZipEntry list (shared by all three entries
+   entry points; names decode as UTF-8 or fall back to CP1252 bytes) */
+static void AppendZipEntries(const Zip& z, std::vector<OoxZipEntry>& out)
+{
+    out.reserve(out.size() + z.idx.size());
+    for (const auto& e : z.idx) {
+        OoxZipEntry x{}; /* isDir must start false */
+        if (e.utf8) Decode(x.name, e.name, e.nl);
+        else for (u32 k = 0; k < e.nl; ++k) x.name += (wchar_t)(u8)e.name[k];
+        while (!x.name.empty() && (x.name.back() == L'/' || x.name.back() == L'\\')) {
+            x.isDir = true;
+            x.name.pop_back();
+        }
+        x.size = e.usize;
+        x.dosTime = e.dosTime;
+        x.dosDate = e.dosDate;
+        out.push_back(std::move(x));
+    }
+}
+
 bool OoxZipEntries(OoxRead read, void* ctx, unsigned long long size,
                    std::vector<OoxZipEntry>& out)
 {
@@ -3467,20 +4045,7 @@ bool OoxZipEntries(OoxRead read, void* ctx, unsigned long long size,
         z.read = read; z.ctx = ctx; z.size = size;
         z.withName = false; /* listings never look members up by name */
         if (!z.Open()) return false;
-        out.reserve(z.idx.size());
-        for (const auto& e : z.idx) {
-            OoxZipEntry x{}; /* isDir must start false */
-            if (e.utf8) Decode(x.name, e.name, e.nl);
-            else for (u32 k = 0; k < e.nl; ++k) x.name += (wchar_t)(u8)e.name[k];
-            while (!x.name.empty() && (x.name.back() == L'/' || x.name.back() == L'\\')) {
-                x.isDir = true;
-                x.name.pop_back();
-            }
-            x.size = e.usize;
-            x.dosTime = e.dosTime;
-            x.dosDate = e.dosDate;
-            out.push_back(std::move(x));
-        }
+        AppendZipEntries(z, out);
         return true;
     } catch (...) { return false; }
 }
@@ -3519,20 +4084,7 @@ bool OoxZipEntriesPath(const WCHAR* path, OoxRead read, void* ctx, unsigned long
     try {
         Zip* z = ZipForUi(path, read, ctx, size);
         if (!z) return false;
-        out.reserve(z->idx.size());
-        for (const auto& e : z->idx) {
-            OoxZipEntry x{}; /* isDir must start false */
-            if (e.utf8) Decode(x.name, e.name, e.nl);
-            else for (u32 k = 0; k < e.nl; ++k) x.name += (wchar_t)(u8)e.name[k];
-            while (!x.name.empty() && (x.name.back() == L'/' || x.name.back() == L'\\')) {
-                x.isDir = true;
-                x.name.pop_back();
-            }
-            x.size = e.usize;
-            x.dosTime = e.dosTime;
-            x.dosDate = e.dosDate;
-            out.push_back(std::move(x));
-        }
+        AppendZipEntries(*z, out);
         return true;
     } catch (...) { return false; }
 }
@@ -3550,20 +4102,7 @@ bool OoxZipEntriesMember(OoxRead read, void* ctx, unsigned long long size,
         Zip z;
         z.read = read; z.ctx = ctx; z.size = size;
         if (!z.Open()) return false;
-        out.reserve(z.idx.size());
-        for (const auto& e : z.idx) {
-            OoxZipEntry x{}; /* isDir must start false */
-            if (e.utf8) Decode(x.name, e.name, e.nl);
-            else for (u32 k = 0; k < e.nl; ++k) x.name += (wchar_t)(u8)e.name[k];
-            while (!x.name.empty() && (x.name.back() == L'/' || x.name.back() == L'\\')) {
-                x.isDir = true;
-                x.name.pop_back();
-            }
-            x.size = e.usize;
-            x.dosTime = e.dosTime;
-            x.dosDate = e.dosDate;
-            out.push_back(std::move(x));
-        }
+        AppendZipEntries(z, out);
         const std::string utf = Utf8Of(member);
         const int ei = z.Find(utf.c_str(), utf.size());
         if (ei < 0) return true;

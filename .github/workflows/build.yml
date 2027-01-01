@@ -149,17 +149,26 @@ jobs:
           # (VCPROFILE_PATH pins it there). Current runtimes also merge the
           # counters straight into the PGD at exit and may leave no .pgc at
           # all — PgoAutoSweep inside --pgo-train writes one explicitly
-          # before teardown. Pass when either shows up: PGC files, or a PGD
-          # whose timestamp moved during training.
+          # before teardown and appends "sweep ok/FAILED (ret=…)" to the
+          # report. Pass when any of: a .pgc (any name), a PGD whose
+          # timestamp moved, or the runtime's own sweep-ok marker.
           $pgdItem = Get-Item -LiteralPath $pgd -ErrorAction SilentlyContinue
           if (-not $pgdItem -or $pgdItem.Length -eq 0) {
             throw "PGD missing or empty after instrumented training: $pgd"
           }
-          $pgcs = @(Get-ChildItem -LiteralPath $outDir -Filter '4Peek*.pgc' -File -Force -ErrorAction SilentlyContinue |
+          $pgcs = @(Get-ChildItem -LiteralPath $outDir -Filter '*.pgc' -File -Force -ErrorAction SilentlyContinue |
                     Where-Object { $_.Length -gt 0 })
-          if ($pgcs.Count -eq 0 -and $pgdItem.LastWriteTimeUtc -eq $pgdBefore) {
+          $swept = Test-Path -LiteralPath (Join-Path $outDir '4Peek.pgo-swept')
+          if ($pgcs.Count -eq 0 -and $pgdItem.LastWriteTimeUtc -eq $pgdBefore -and -not $swept) {
             Get-ChildItem -LiteralPath $outDir -File -Force | Format-Table Name, Length
-            throw "No PGC profile and the PGD was not touched by training; the instrumented runtime produced no profile data in $outDir."
+            if (Test-Path -LiteralPath $report) {
+              Write-Host "Full training report:"
+              Get-Content -LiteralPath $report -Raw | Write-Host
+            }
+            throw "No PGC profile, the PGD was not touched, and the runtime did not report a successful sweep; no profile data was produced in $outDir."
+          }
+          if ($pgcs.Count -eq 0 -and $pgdItem.LastWriteTimeUtc -eq $pgdBefore) {
+            Write-Host "::warning::No .pgc and the PGD was not touched, but the instrumented runtime reported a successful PgoAutoSweep; continuing — if the optimized relink finds no profile data it will fail with its own message."
           }
           if ($pgcs.Count -eq 0) {
             Write-Host "No per-run PGC: profile data was merged into the PGD at exit (LastWriteTime $($pgdBefore) -> $($pgdItem.LastWriteTimeUtc))."

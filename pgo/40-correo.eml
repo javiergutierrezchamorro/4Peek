@@ -1,0 +1,38 @@
+From: Remitente Ejemplo <remitente@ejemplo.invalid>
+To: Destinatario <destino@ejemplo.invalid>
+Cc: copia@ejemplo.invalid
+Subject: =?utf-8?B?UHVlYmEgw61udGVncmFkYSBjb24gaW3DoWdlbmVzIGFuZXhhcw==?=
+Date: Thu, 1 Jan 2026 10:00:00 +0100
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="=-4peek-boundary"
+
+--=-4peek-boundary
+Content-Type: multipart/alternative; boundary="=-4peek-alt"
+
+--=-4peek-alt
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+
+Hola,=20
+esto es el cuerpo en texto plano con acentos: espa=C3=B1ol, m=C3=A1s.
+--=-4peek-alt
+Content-Type: text/html; charset="utf-8"
+Content-Transfer-Encoding: base64
+
+PGh0bWw+PGJvZHk+PHA+Q3VlcnBvIDxzdHJvbmc+SFRNTDwvc3Ryb25nPiBjb24gJm50aWxkZTsgeSAmZXVybzsuPC9wPjwvYm9keT48L2h0bWw+
+--=-4peek-alt--
+
+--=-4peek-boundary
+Content-Type: image/png; name="captura.png"
+Content-Transfer-Encoding: base64
+Content-ID: <img1>
+Content-Disposition: inline; filename="captura.png"
+
+iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAABlUlEQVR4nA3LQQEAIQgAQStYwQpWsAIVqMB3n1awghWoQAUqUMG7+U9rjd4YjdlYDWlowxq7cRq34Y1oZKMar9Fap3dGZ3ZWRzrasc7unM7teCc62anO638Y9MEYzMEayEAHNtiDM7gDH8QgBzV44w+TPhmTOVkTmejEJntyJnfik5jkpCZv/mHRF2MxF2shC13YYi/O4i58EYtc1OKtPwhdGMIUliCCCiZs4QhXcCGEFEp48gelK0OZylJEUcWUrRzlKq6EkkopT/9gdGMY01iGGGqYsY1jXMONMNIo49kfNn0zNnOzNrLRjW325mzuxjexyU1t3v7DoR/GYR7WQQ56sMM+nMM9+CEOeajDO3+49Mu4zMu6yEUvdtmXc7kXv8QlL3V59w9Od4YzneWIo4452znOddwJJ51ynv8h6MEIZrACCTSwYAcnuIEHEWRQwYs/JD0ZyUxWIokmluzkJDfxJJJMKnn5h6IXo5jFKqTQwopdnOIWXkSRRRWv/vDoj/GYj/WQhz7ssR/ncR/+iEc+6vEeHzeffxDHFjUTAAAAAElFTkSuQmCC
+--=-4peek-boundary
+Content-Type: application/pdf; name="anexo.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment; filename="anexo.pdf"
+
+JVBERi0xLjQgc2FtcGxlIGF0dGFjaG1lbnQgYnl0ZXMlUERGLTEuNCBzYW1wbGUgYXR0YWNobWVudCBieXRlcyVQREYtMS40IHNhbXBsZSBhdHRhY2htZW50IGJ5dGVzJVBERi0xLjQgc2FtcGxlIGF0dGFjaG1lbnQgYnl0ZXMlUERGLTEuNCBzYW1wbGUgYXR0YWNobWVudCBieXRlcyVQREYtMS40IHNhbXBsZSBhdHRhY2htZW50IGJ5dGVzJVBERi0xLjQgc2FtcGxlIGF0dGFjaG1lbnQgYnl0ZXMlUERGLTEuNCBzYW1wbGUgYXR0YWNobWVudCBieXRlcyVQREYtMS40IHNhbXBsZSBhdHRhY2htZW50IGJ5dGVzJVBERi0xLjQgc2FtcGxlIGF0dGFjaG1lbnQgYnl0ZXMlUERGLTEuNCBzYW1wbGUgYXR0YWNobWVudCBieXRlcyVQREYtMS40IHNhbXBsZSBhdHRhY2htZW50IGJ5dGVzJVBERi0xLjQgc2FtcGxlIGF0dGFjaG1lbnQgYnl0ZXMlUERGLTEuNCBzYW1wbGUgYXR0YWNobWVudCBieXRlcyVQREYtMS40IHNhbXBsZSBhdHRhY2htZW50IGJ5dGVzJVBERi0xLjQgc2FtcGxlIGF0dGFjaG1lbnQgYnl0ZXMlUERGLTEuNCBzYW1wbGUgYXR0YWNobWVudCBieXRlcyVQREYtMS40IHNhbXBsZSBhdHRhY2htZW50IGJ5dGVzJVBERi0xLjQgc2FtcGxlIGF0dGFjaG1lbnQgYnl0ZXMlUERGLTEuNCBzYW1wbGUgYXR0YWNobWVudCBieXRlcw==
+--=-4peek-boundary--

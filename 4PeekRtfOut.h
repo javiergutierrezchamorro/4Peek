@@ -23,6 +23,50 @@ inline unsigned PictureEdge(long wTw, long hTw)
     return px <= 0 || px > 1280 ? 1280u : px < 480 ? 480u : (unsigned)px;
 }
 
+/* 256-entry nibble-pair table: two stores per byte, no shifts/masks in the
+   hex hot loop. constexpr, so the worker threads that run OfficeRtf::Emit and
+   RtfOut::Emit share one immutable table (the lazy-initialized statics used
+   to be three mutable copies shared without synchronization). */
+struct HexPairTab { char c[256][2]; };
+inline constexpr HexPairTab kHexPairs = [] {
+    HexPairTab t = {};
+    constexpr char dig[] = "0123456789abcdef";
+    for (int v = 0; v < 256; ++v) {
+        t.c[v][0] = dig[v >> 4];
+        t.c[v][1] = dig[v & 15];
+    }
+    return t;
+}();
+
+/* One number emitter shared by both RTF writers (OfficeRtf::NumTo and
+   RtfOut::Num/Para used to std::to_string a heap temporary per call —
+   thousands per document for \\fs/\\li/\\cf values). */
+inline void RtfNum(std::string& o, const char* cmd, long v)
+{
+    char b[24];
+    const int n = snprintf(b, sizeof(b), "%s%ld", cmd, v);
+    if (n > 0) o.append(b, (size_t)n);
+}
+
+/* Unicode text escape shared by both writers: braces, tab, ASCII, and
+   \\uNNNN? with fixed-buffer formatting (and surrogate pairs for astral
+   chars). Rich.inl's Esc adds \\line for '\\n' before delegating here. */
+inline void RtfEsc(std::string& o, wchar_t c)
+{
+    if (c == L'\\' || c == L'{' || c == L'}') { o += '\\'; o += (char)c; }
+    else if (c == L'\t') o += "\\tab ";
+    else if (c >= 32 && c < 127) o += (char)c;
+    else if (c >= 127) {
+        unsigned long u = (unsigned long)c;
+        auto put = [&](unsigned v) {
+            char b[16];
+            o.append(b, (size_t)snprintf(b, sizeof(b), "\\u%hd?", (short)v));
+        };
+        if (u > 0xFFFF) { u -= 0x10000; put(0xD800 + (u >> 10)); put(0xDC00 + (u & 0x3FF)); }
+        else put((unsigned)u);
+    }
+}
+
 /* Pictures to re-encode are collected while the document is parsed and then
    converted together on up to 4 threads; a picture repeated on many slides
    (logo, background) is converted once. In the RTF body each one is a
@@ -123,20 +167,7 @@ struct OfficeRtf {
     }
     static void Esc(std::string& o, wchar_t c)
     {
-        if (c == L'\\' || c == L'{' || c == L'}') { o += '\\'; o += (char)c; }
-        else if (c == L'\t') o += "\\tab ";
-        else if (c >= 32 && c < 127) o += (char)c;
-        else if (c >= 127) {
-            unsigned long u = (unsigned long)c;
-            /* fixed buffer: std::to_string heap-allocated per CJK character
-               (hundreds of thousands of temporaries per deck) */
-            auto put = [&](unsigned v) {
-                char b[16];
-                o.append(b, (size_t)snprintf(b, sizeof(b), "\\u%hd?", (short)v));
-            };
-            if (u > 0xFFFF) { u -= 0x10000; put(0xD800 + (u >> 10)); put(0xDC00 + (u & 0x3FF)); }
-            else put((unsigned)u);
-        }
+        RtfEsc(o, c); /* shared with RtfOut (Rich.inl): one unicode path */
     }
     void Text(wchar_t c) { if (!Full()) Esc(body, c); }
 
@@ -256,29 +287,18 @@ struct OfficeRtf {
         imageBytes += n;
         o += png ? "{\\pict\\pngblip" : "{\\pict\\jpegblip";
         NumTo(o, "\\picw", pw); NumTo(o, "\\pich", ph); NumTo(o, "\\picwgoal", wTw); NumTo(o, "\\pichgoal", hTw);
-        /* 256-entry nibble-pair table: two stores per byte, no shifts/masks in the hot loop. */
-        static char hx2[256][2];
-        static bool hxInit = false;
-        if (!hxInit) {
-            static const char dig[] = "0123456789abcdef";
-            for (int v = 0; v < 256; ++v) {
-                hx2[v][0] = dig[v >> 4];
-                hx2[v][1] = dig[v & 15];
-            }
-            hxInit = true;
-        }
         const size_t at = o.size();
         o.resize(at + n * 2);
         char* dst = &o[at];
         for (size_t i = 0; i < n; ++i) {
-            const char* h = hx2[p[i]];
+            const char* h = kHexPairs.c[p[i]];
             dst[i * 2]     = h[0];
             dst[i * 2 + 1] = h[1];
         }
         o += '}';
         return true;
     }
-    static void NumTo(std::string& o, const char* c, long v) { o += c; o += std::to_string(v); o += ' '; }
+    static void NumTo(std::string& o, const char* c, long v) { RtfNum(o, c, v); o += ' '; }
     std::string Finish()
     {
         pj.Run();

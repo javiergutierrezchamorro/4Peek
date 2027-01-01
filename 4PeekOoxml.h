@@ -57,7 +57,7 @@ enum OoxKind {
 };
 
 /* documents the RichEdit view renders (4PeekRich.inl) */
-enum { DOC_NONE, DOC_DOCX, DOC_ODT, DOC_RTF, DOC_MD, DOC_FB2, DOC_WORD97, DOC_PPT, DOC_PPTX, DOC_ODP, DOC_XPS };
+enum { DOC_NONE, DOC_DOCX, DOC_ODT, DOC_RTF, DOC_MD, DOC_FB2, DOC_WORD97, DOC_PPT, DOC_PPTX, DOC_ODP, DOC_XPS, DOC_EPUB, DOC_EML };
 bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
               std::string& rtf, int* pageTw, int* marTw,
               int* pages = nullptr, int* pics = nullptr);
@@ -120,6 +120,9 @@ struct OoxSheet {
     std::vector<int> sheetCols;      /* widest row of each sheet */
     std::vector<std::wstring> names; /* sheet names (1 empty entry for CSV) */
     std::vector<char> trunc;         /* row/column cap hit per sheet */
+    std::vector<unsigned char> flags; /* per global cell: bit0 numeric, bit1 link.
+        Filled by AddSheet at parse time so the painter reads one byte instead
+        of rescanning every visible cell's text per repaint. */
     bool firstRowNames = false;      /* CSV/TSV: row 1 = field-name header */
 
     int Rows(int s) const { return (int)rowStart[s].size() - 1; }
@@ -144,3 +147,9 @@ bool OoxSqliteToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet&
 
 /* append one parsed sheet + its Ctrl+F text (used by the CFB reader too) */
 void OoxSheetAdd(OoxSheet& s, const std::wstring& name, OoxGrid& g, bool more);
+
+/* cell classifiers shared by the painter and the hover/click paths (pure
+   string logic, no Windows types). OoxCellLink returns the URL prefix to
+   prepend ("" = as-is, "https://", "mailto:") or nullptr when not a link. */
+bool OoxCellIsNumber(const wchar_t* s);
+const wchar_t* OoxCellLink(const wchar_t* s, int len);

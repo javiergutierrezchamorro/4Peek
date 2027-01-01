@@ -43,6 +43,15 @@ template<typename T, typename U> static inline auto MaxVal(T a, U b)
    4PeekCode.cpp, Ctrl+F in 4PeekViewer.cpp): one definition, no TU-local dupes. */
 static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(c + 32) : c; }
 
+/* First-letter bucket of an extension (26 letters + other): shared by the
+   bucketed extension tables in 4PeekFormats.cpp and the language lists in
+   4PeekCode.cpp. Callers index begin[27]/count[27] arrays with this. */
+static inline unsigned ExtBucket(WCHAR c)
+{
+    c = FoldCh(c);
+    return c >= L'a' && c <= L'z' ? (unsigned)(c - L'a') : 26;
+}
+
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "ole32.lib")
@@ -67,7 +76,7 @@ static inline WCHAR FoldCh(WCHAR c) { return (c >= L'A' && c <= L'Z') ? (WCHAR)(
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-#define APP_VERSION     L"1.68"
+#define APP_VERSION     L"1.73"
 #define APP_NAME        L"4Peek"
 #define APP_AUTHOR      L"Javier Guti\u00E9rrez Chamorro"
 #define APP_YEAR        L"2026"
@@ -357,6 +366,9 @@ struct CodeLang;
 struct CodeRun { int start; int len; BYTE kind; }; /* 0 code 1 kw 2 str 3 cmt 4 num 5 preproc 6 add 7 del */
 const CodeLang* CodeLangForPath(const WCHAR* path);
 BYTE CodeStateAfterLine(const CodeLang* lang, const WCHAR* s, int len, BYTE in);
+/* TRUE when tokenizer state can differ across a line (strings, block comments,
+   tags, fences, directives): wrapped-row painting needs a state per row then */
+BOOL CodeCarriesState(const CodeLang* lang);
 int  CodeRuns(const CodeLang* lang, const WCHAR* s, int len, BYTE* state,
               CodeRun* runs, int maxRuns);
 

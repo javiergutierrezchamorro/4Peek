@@ -8,9 +8,6 @@
 
 Built in **C++23 with the Win32 API**, 4Peek is designed to stay lean: a compact native executable, no installer, no .NET or Java runtime, no browser engine and **no third-party runtime dependencies to install**. It uses Windows' own system components where they make sense, and its built-in readers handle many popular formats directly.
 
-<img width="612" height="890" alt="image" src="https://github.com/user-attachments/assets/d16aeb89-e7b3-436e-8cd1-15d9b484e221" />
-
-
 [4Peek is open source under the MIT License](LICENSE).
 
 ---
@@ -77,8 +74,8 @@ NDJSON and JSONL records are displayed as rows and columns, with object keys map
 - **Presentations:** PPTX, PPTM, PPSX, PPSM, POTX, POTM, PPAM and legacy PPT/PPS/POT. The built-in reader shows every slide with its title, body text, lists, tables, speaker notes and pictures — with the real bullet characters, colours and sizes and the actual numbering styles (1., a), A., i., I.) of the deck. ODP/OTP presentations open in the same document view with a "n / total" header per slide. Text colours are resolved through the theme (scheme colours with their luminance/shade/tint transforms), run fonts, underline, strike and capital styles and paragraph line spacing are honoured, and the document page mirrors the real slide size. PPTX decks also show SmartArt diagram text and the cached data of charts (title, series and categories as a table); legacy PPT picks up each picture's real shape size from its anchor. For PPTX/ODF packages, 4Peek also tries the Explorer thumbnail cache and the thumbnail embedded in the package before asking the registered Windows thumbnail provider. Legacy PPT/PPS/POT relies on the Explorer cache or an installed Windows thumbnail provider for its slide image. This gives a fast first-slide visual where a thumbnail is available without bundling PowerPoint. It is not a full slide-deck renderer and falls back to extracted text when no thumbnail source is available.
 - **OpenDocument:** ODT/OTT/ODM/OTH, ODS/OTS, ODP/OTP, ODG/OTG and the flat XML variants FODT/FODS/FODP/FODG.
 - **PDF:** native page rendering through Windows PDF APIs, continuous scrolling and zoom. Documents that open with a run of blank cover pages stay in the native viewer: cheap low-resolution probes across the whole document (not just the first pages) find the first page with real content, and the system preview handler is only used when the built-in renderer produces no content anywhere.
-- **Email:** MSG, EML, MHT and MHTML, including common encoded headers and message bodies. Attachments are not launched.
-- **Ebooks:** EPUB reading-order text.
+- **Email:** MSG, EML, MHT and MHTML, including common encoded headers and message bodies. EML/MHT/MHTML render as a document: styled header card, inline images (base64/quoted-printable), nested-message subjects and an attachment table — attachments are identified but never launched; MSG keeps its CFB reader.
+- **Ebooks:** EPUB in the document view — OPF metadata (title, author), every spine document as styled text (headings, paragraphs, lists, quotes) and the images each one references; falls back to the reading-order text walk when the package has no usable documents.
 - **XPS/OXPS:** the OPC package is walked (package rels → FixedDocumentSequence → FixedDocument → FixedPage) and each page appears in the document view with an "n / total" page frame, like presentations; the document page mirrors the real XPS page width. Phase 2 interleaves text and images by their real vertical position (Glyphs `OriginY`, image-brush `Viewport`), resolves `{StaticResource}` brushes through the page's resource dictionaries, and feeds image parts through the shared picture pipeline. Vector path art (curved geometry, gradients, glyph-index fonts) is not painted yet — that needs a dedicated page painter like the PDF one.
 
 ### Text, source code and data

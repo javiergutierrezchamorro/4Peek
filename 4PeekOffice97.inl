@@ -190,7 +190,8 @@ static void DocFonts(const std::vector<u8>& t, u32 fc, u32 lcb, std::vector<std:
         const size_t cb = p[at++];
         if (cb > lcb - at) break;
         std::wstring name;
-        for (size_t k = 39; k + 2 <= cb; k += 2) { /* FFN: the name starts at byte 39 */
+        for (size_t k = 40; k + 2 <= cb; k += 2) { /* FFN fixed header is 40 bytes; the
+            UTF-16 name starts at 40 (39 read the header pad and shifted every char) */
             const u16 c = R16(p + at + k);
             if (!c) break;
             name += (wchar_t)c;
@@ -247,7 +248,9 @@ static bool FindBlip(const u8* p, size_t n, const u8*& img, size_t& len, int dep
                two bytes) — try both, the magic sniff decides */
             if (cb > 34) {
                 const size_t nameN = body[33];
-                for (const size_t at : { 34u + nameN, 36u + nameN }) {
+                /* MS-ODRAW FBSE: cbName at 33, 3 unused bytes, then the blip:
+                   the record starts at 37 + cbName (34 was never right) */
+                for (const size_t at : { 37u + nameN, 34u + nameN }) {
                     if (at < cb && FindBlip(body + at, cb - at, img, len, depth + 1)) return true;
                 }
             }
@@ -269,7 +272,9 @@ static void DocPicture(OfficeRtf& r, const std::vector<u8>& data, long at, long 
     if (R16(p + 6) == 0x66 && start < lcb) start += 1u + p[start]; /* linked picture name */
     const u8* img = nullptr; size_t len = 0;
     if (start >= lcb || !FindBlip(p + start, lcb - start, img, len)) return;
-    const long w = (long)R16(p + 28) * R16(p + 32) / 1000, h = (long)R16(p + 30) * R16(p + 34) / 1000;
+    /* 64-bit intermediate: goal x scale can overflow a 32-bit long on Win32 */
+    const long w = (long)((long long)R16(p + 28) * R16(p + 32) / 1000);
+    const long h = (long)((long long)R16(p + 30) * R16(p + 34) / 1000);
     r.Picture(img, len, w, h, maxW);
 }
 

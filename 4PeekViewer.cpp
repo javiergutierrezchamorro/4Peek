@@ -64,6 +64,7 @@ static int     g_txtH = 0;          /* layout height (rows * lineH) */
 static int*   g_lnOff = nullptr;   /* line start offset */
 static BYTE*  g_lnState = nullptr; /* tokenizer state at line start */
 static int*   g_lnRow = nullptr;   /* first visual row of the line */
+static BYTE*  g_lnRowState = nullptr; /* tokenizer state at each visual row */
 static int    g_lnRowCap = 0;      /* row-map capacity retained across resizes */
 static int    g_lnCap = 0;         /* allocated capacity (pooled across rebuilds) */
 static int    g_lnN = 0;           /* 0 = layout dirty/absent */
@@ -126,6 +127,14 @@ static WCHAR** g_files = nullptr;
 static int     g_nFiles = 0;
 static int     g_capFiles = 0;
 static int     g_idx = -1;
+/* results posted to the viewer but not pumped yet: a WM_DESTROY discards the
+   queued message with its heap payload, so both are drained on teardown.
+   Set on the worker right before posting; cleared by the consume handler, or
+   freed by ViewerDestroy when the message died with the window. */
+struct LoadResult;
+struct PfJob;
+static LoadResult* volatile g_inFlight = nullptr;    /* WM_CONTENT_READY */
+static PfJob* volatile g_pfInFlight = nullptr;       /* WM_PREFETCH_READY */
 static BOOL    g_customList = FALSE; /* TRUE: g_files[] hold FULL paths (multi-drop) */
 static WCHAR   g_titleCached[MAX_PATH] = {};
 static volatile LONG g_loadGen = 0;
@@ -1347,10 +1356,12 @@ static DWORD WINAPI LoadWorker(LPVOID param)
     const LONG gen = r->gen;
     WCHAR* slowPath = upgrade != UP_NONE ? _wcsdup(r->path) : nullptr;
     HWND viewer = g_hwndViewer;
+    g_inFlight = r; /* consumed by ApplyLoadResult, or drained at teardown */
     if (viewer && PostMessageW(viewer, WM_CONTENT_READY, 0, (LPARAM)r)) {
         /* ownership of the result passes to the UI thread */
         if (slowPath) PostSlowThumb(slowPath, gen, upgrade);
     } else {
+        g_inFlight = nullptr;
         FreeLoadResult(r);
     }
     free(slowPath);
@@ -1435,8 +1446,10 @@ static DWORD WINAPI PrefetchWorker(LPVOID param)
     }
 
     HWND viewer = g_hwndViewer;
+    g_pfInFlight = j;
     if (!(viewer && (j->bmp || j->txt || j->pdf) &&
           PostMessageW(viewer, WM_PREFETCH_READY, 0, (LPARAM)j))) {
+        g_pfInFlight = nullptr;
         PdfClose(j->pdf);
         if (j->dib) DeleteObject(j->dib);
         delete j->bmp;
@@ -1557,6 +1570,7 @@ static void TextFreeLayoutPool()
     HeapFree(GetProcessHeap(), 0, g_lnOff); g_lnOff = nullptr;
     HeapFree(GetProcessHeap(), 0, g_lnState); g_lnState = nullptr;
     HeapFree(GetProcessHeap(), 0, g_lnRow); g_lnRow = nullptr;
+    HeapFree(GetProcessHeap(), 0, g_lnRowState); g_lnRowState = nullptr;
     g_lnRowCap = 0;
     g_lnCap = 0; g_lnN = 0; g_rowsTotal = 0;
     g_layoutReady = FALSE;
@@ -1783,16 +1797,37 @@ static void TextBuildLayout(HWND hwnd)
             : (int*)HeapAlloc(GetProcessHeap(), 0, (size_t)newCap * sizeof(int));
         if (!row) { g_layoutDirty = FALSE; return; }
         g_lnRow = row;
+        BYTE* rs = g_lnRowState
+            ? (BYTE*)HeapReAlloc(GetProcessHeap(), 0, g_lnRowState, (size_t)newCap)
+            : (BYTE*)HeapAlloc(GetProcessHeap(), 0, (size_t)newCap);
+        if (!rs) { g_layoutDirty = FALSE; return; }
+        g_lnRowState = rs;
         g_lnRowCap = newCap;
     }
     int* row = g_lnRow;
+    BYTE* rowState = g_lnRowState;
+    const BOOL carries = g_cpl && CodeCarriesState(g_code);
     int rows = 0;
-    for (int i = 0; i < n; ++i) {
+    for (int i = 0; i < n && rowState; ++i) {
         int end = (i + 1 < n) ? g_lnOff[i + 1] - 1 : (int)g_txtN;
         if (end > g_lnOff[i] && g_txt[end - 1] == L'\r') --end; /* ignore CR */
         int len = end - g_lnOff[i];
         row[i] = rows;
-        rows += g_cpl ? MaxVal(1, (len + g_cpl - 1) / g_cpl) : 1;
+        const int nRows = g_cpl ? MaxVal(1, (len + g_cpl - 1) / g_cpl) : 1;
+        /* wrapped rows need the state at their own start, or continuation rows
+           of a string / block comment paint in code colour */
+        if (!carries) {
+            for (int k = 0; k < nRows; ++k) rowState[rows + k] = g_lnState[i];
+        } else {
+            BYTE st = g_lnState[i];
+            const WCHAR* base = g_txt + g_lnOff[i];
+            for (int k = 0; k < nRows; ++k) {
+                rowState[rows + k] = st;
+                const int cl = MinVal(g_cpl, len - k * g_cpl);
+                if (cl > 0) st = CodeStateAfterLine(g_code, base + (size_t)k * g_cpl, cl, st);
+            }
+        }
+        rows += nRows;
     }
     g_rowsTotal = rows;
     g_txtH = rows * g_lineH;
@@ -2983,7 +3018,9 @@ static int RichWidthTo(HDC dc, const WCHAR* line, int rowOff, int rowLen,
         if (s.start >= upto) break;
         HFONT of = (HFONT)SelectObject(dc, RichFont(kind, s.fi));
         SIZE sz;
-        GetTextExtentPoint32W(dc, line + s.start, upto - s.start, &sz);
+        /* segment starts are relative to the row slice; callers may pass the
+           whole-buffer pointer with rowOff separately (DrawFindRectsRich) */
+        GetTextExtentPoint32W(dc, line + rowOff + s.start, upto - s.start, &sz);
         SelectObject(dc, of);
         w += sz.cx;
         break;
@@ -3064,23 +3101,7 @@ static void DrawFindBar(HDC dc, const RECT& cr)
    can result, whatever the file says. */
 static const WCHAR* CellLink(const WCHAR* s, int len)
 {
-    if (len < 5 || len > 2000) return nullptr;
-    int at = -1, dot = -1, colon = -1;
-    for (int i = 0; i < len; ++i) {
-        const WCHAR c = s[i];
-        if (c <= L' ' || c == L'"' || c == L'<' || c == L'>') return nullptr;
-        if (c == L'@') { if (at >= 0) at = len; else at = i; }
-        else if (c == L'.') dot = i;
-        else if (c == L':' && colon < 0) colon = i;
-    }
-    if (colon > 0) {
-        if ((len > 8 && !_wcsnicmp(s, L"https://", 8)) || (len > 7 && !_wcsnicmp(s, L"http://", 7)) ||
-            (len > 6 && !_wcsnicmp(s, L"ftp://", 6))) return L"";
-        return len > 7 && at > 7 && at < len && dot > at + 1 && dot < len - 1 &&
-               !_wcsnicmp(s, L"mailto:", 7) ? L"" : nullptr;
-    }
-    if (len > 6 && !_wcsnicmp(s, L"www.", 4) && dot > 4 && dot < len - 1) return L"https://";
-    return at > 0 && at < len && dot > at + 1 && dot < len - 1 ? L"mailto:" : nullptr;
+    return OoxCellLink(s, len); /* shared classifier (4PeekOoxml.cpp) */
 }
 
 /* grid mode: a parsed spreadsheet drives the painter instead of the text rows */
@@ -3127,36 +3148,44 @@ static void SheetColName(size_t c, WCHAR* out, size_t cch)
 /* Excel right-aligns numbers */
 static BOOL SheetNumCell(const WCHAR* p)
 {
-    if (!*p) return FALSE;
-    if (*p == L'-' || *p == L'+') ++p;
-    BOOL dig = FALSE;
-    int dots = 0;
-    for (; *p; ++p) {
-        if (*p >= L'0' && *p <= L'9') { dig = TRUE; continue; }
-        if (*p == L'.' && !dots) { dots = 1; continue; }
-        if (*p == L',' || *p == L' ') continue;
-        if (*p == L'%' && !p[1]) continue;
-        return FALSE;
-    }
-    return dig;
+    return OoxCellIsNumber(p) ? TRUE : FALSE; /* shared classifier (4PeekOoxml.cpp) */
 }
 
 /* sheet tab at a content-relative x (-1 = none) */
+/* regular-font width of each sheet tab, cached per load + DPI: paint and
+   hit-test measured all 16 names with two GDI round trips per repaint */
+static const SIZE* TabWidths()
+{
+    static SIZE w[16] = {};
+    static unsigned long long gen = 0;
+    static int dpi = 0;
+    if (gen != g_loadGen || dpi != g_dpi) {
+        HDC dc = GetDC(g_hwndViewer);
+        HFONT of = dc ? (HFONT)SelectObject(dc, g_fontStrip) : nullptr;
+        if (of && g_sheet) {
+            const size_t n = g_sheet->names.size() < 16 ? g_sheet->names.size() : 16;
+            for (size_t i = 0; i < n; ++i)
+                GetTextExtentPoint32W(dc, g_sheet->names[i].c_str(),
+                                      (int)g_sheet->names[i].size(), &w[i]);
+            SelectObject(dc, of);
+        }
+        if (dc) ReleaseDC(g_hwndViewer, dc);
+        gen = g_loadGen;
+        dpi = g_dpi;
+    }
+    return w;
+}
+
 static int SheetTabAt(int x)
 {
     if (g_sheet->names.size() <= 1) return -1;
-    HDC dc = GetDC(g_hwndViewer);
-    HFONT of = (HFONT)SelectObject(dc, g_fontStrip);
+    const SIZE* w = TabWidths();
     int at = 0, hit = -1;
     for (size_t i = 0; i < g_sheet->names.size() && i < 16; ++i) {
-        SIZE sz;
-        GetTextExtentPoint32W(dc, g_sheet->names[i].c_str(), (int)g_sheet->names[i].size(), &sz);
-        const int w = sz.cx + MulDiv(28, g_dpi, 96);
-        if (x >= at && x < at + w) { hit = (int)i; break; }
-        at += w;
+        const int tw = w[i].cx + MulDiv(28, g_dpi, 96);
+        if (x >= at && x < at + tw) { hit = (int)i; break; }
+        at += tw;
     }
-    SelectObject(dc, of);
-    ReleaseDC(g_hwndViewer, dc);
     return hit;
 }
 
@@ -3271,6 +3300,9 @@ static COLORREF SelTint()
 static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps)
 {
     (void)hwnd;
+    /* a failed sheet-layout allocation left the geometry at zero: dividing by
+       it would crash the paint path (TextBuildLayout bailed on g_colW) */
+    if (g_shRowH <= 0) return;
     const int si = MinVal(g_sheetIdx, 15);
     const int rows = g_sheet->Rows(si);
     /* CSV/TSV: row 1 carries the field names and is pinned as the header */
@@ -3306,9 +3338,11 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
     const int c0 = SheetColAt(g_scrollX);
     int c1 = MinVal(cols, SheetColAt(g_scrollX + viewW - g_shGutW) + 2);
     const int defW = MulDiv(64, g_dpi, 96); /* Excel default column width */
-    int vx = g_colX[MinVal(cols, 60)] - g_scrollX; /* x of the first virtual col */
+    /* screen-space x of the first virtual column, kept (vx advances below in
+       the old code and every consumer re-offset it differently) */
+    const int vx0 = x0 + g_colX[MinVal(cols, 60)] - g_scrollX;
     int vcols = 0;
-    while (vx < viewW - g_shGutW && cols + vcols < 200) { vx += defW; ++vcols; }
+    while (vx0 + vcols * defW < cr.right && cols + vcols < 200) ++vcols;
 
     /* gridlines under everything, across the whole viewport like Excel */
     HGDIOBJ open = SelectObject(mem, g_penGrid);
@@ -3318,7 +3352,7 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
         if (x >= x0 && x <= cr.right) { MoveToEx(mem, x, y0, nullptr); LineTo(mem, x, gridBottom); }
     }
     for (int j = 0; j < vcols; ++j) { /* virtual columns past the used range */
-        const int xx = vx + j * defW;
+        const int xx = vx0 + j * defW;
         if (xx >= x0 && xx <= cr.right) { MoveToEx(mem, xx, y0, nullptr); LineTo(mem, xx, gridBottom); }
     }
     for (int r = visR0; r <= visR1; ++r) {
@@ -3365,14 +3399,18 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
             const int cx = x0 + g_colX[c] - g_scrollX;
             int cw = g_colW[g_sheetIdx * 60 + c];
             /* as in Excel, only text spills over empty neighbours; a number stays in its cell */
-            const UINT a = SheetNumCell(s) ? TA_RIGHT : TA_LEFT;
+            /* parse-time flags (OoxSheet::flags): bit0 numeric, bit1 link — the
+               painter used to rescan the cell text for both on every repaint */
+            const size_t ci = (size_t)g_sheet->rowStart[si][r] + c;
+            const unsigned fl = ci < g_sheet->flags.size() ? g_sheet->flags[ci] : 0;
+            const UINT a = (fl & 1) ? TA_RIGHT : TA_LEFT;
             for (int c2 = c + 1; a == TA_LEFT && c2 < cols && cx + cw < cr.right &&
                  !g_sheet->Len(si, r, c2); ++c2)
                 cw += g_colW[g_sheetIdx * 60 + c2];
             RECT rc = { cx + pad, y, cx + cw - 2, y + g_shRowH };
             if (rc.right <= rc.left) continue;
             if (a != align) { align = a; SetTextAlign(mem, TA_TOP | align); }
-            const BOOL link = CellLink(s, len) != nullptr;
+            const BOOL link = (fl & 2) != 0;
             if (link) {
                 SelectObject(mem, g_fontCellLink);
                 SetTextColor(mem, ThemeDark() ? RGB(0x6C, 0xB6, 0xFF) : RGB(0x05, 0x63, 0xC1));
@@ -3440,7 +3478,7 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
         WCHAR lbl[8];
         for (int c = c0; c < c1 && c <= cols; ++c) { /* letters continue virtually */
             const int w = c < cols ? g_colW[g_sheetIdx * 60 + c] : defW;
-            const int x = c < cols ? x0 + g_colX[c] - g_scrollX : x0 + vx + (c - cols) * defW;
+            const int x = c < cols ? x0 + g_colX[c] - g_scrollX : vx0 + (c - cols) * defW;
             if (x > cr.right) break;
             SheetColName(c, lbl, 8);
             RECT rc = { x, cr.top, x + w, y0 };
@@ -3462,7 +3500,7 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
     SelectObject(mem, g_penGrid);
     for (int c = c0 + 1; c <= cols + vcols; ++c) { /* incl. virtual columns */
         const int x = c <= cols ? x0 + g_colX[MinVal(c, 60)] - g_scrollX
-                                : vx + (c - cols) * defW;
+                                : vx0 + (c - cols) * defW;
         if (x > x0 && x < cr.right) { MoveToEx(mem, x, cr.top + 3, nullptr); LineTo(mem, x, y0 - 3); }
     }
     for (int r = visR0 + 1; r < visR1; ++r) {
@@ -3479,13 +3517,19 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
     if (g_sheet->names.size() > 1) {
         RECT tb = { cr.left, cr.bottom - tabs, cr.right, cr.bottom };
         FillRect(mem, &tb, g_brHeadBg);
+        const SIZE* tw = TabWidths();
         int at = cr.left;
         for (size_t i = 0; i < g_sheet->names.size() && i < 16; ++i) {
             const BOOL act = (int)i == g_sheetIdx;
             SelectObject(mem, act ? g_fontStripB : g_fontStrip); /* active tab: bold */
-            SIZE sz;
-            GetTextExtentPoint32W(mem, g_sheet->names[i].c_str(), (int)g_sheet->names[i].size(), &sz);
-            const int w = sz.cx + MulDiv(28, g_dpi, 96);
+            int w;
+            if (act) {
+                SIZE sz; /* bold runs wider: one measure per repaint stays */
+                GetTextExtentPoint32W(mem, g_sheet->names[i].c_str(), (int)g_sheet->names[i].size(), &sz);
+                w = sz.cx + MulDiv(28, g_dpi, 96);
+            } else {
+                w = tw[i].cx + MulDiv(28, g_dpi, 96);
+            }
             RECT tr = { at, cr.bottom - tabs, at + w, cr.bottom };
             if (act) {
                 FillRect(mem, &tr, g_brBg);
@@ -3596,26 +3640,32 @@ static void PaintContent(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& 
                 int end = (li + 1 < g_lnN) ? g_lnOff[li + 1] - 1 : (int)g_txtN;
                 int len = end - (g_lnOff[li] + off);
                 if (len <= 0) continue;
+                if (g_cpl && len > g_cpl) len = g_cpl; /* wrapped row: its cpl chars only,
+                    never the whole remaining line (a 2 MB minified line cost ~40 MB
+                    of tokenize + text-out per frame before this clamp) */
                 if (!g_cpl && len > maxChars) len = maxChars;
                 const WCHAR* sl = g_txt + g_lnOff[li] + off;
                 const int y = y0 + r * g_lineH;
                 RECT fr = cr; OffsetRect(&fr, -g_scrollX, 0);
                 DrawFindRects(mem, fr, g_lnOff[li] + off, len, y);
-                BYTE st = g_lnState[li];
+                const unsigned slot = (unsigned)li % _countof(g_runCache);
+                CodeRunCacheEntry& ce = g_runCache[slot];
+                /* tokenizer state at this visual row, computed by the layout
+                   walk: continuation rows of a wrapped string / block comment
+                   keep their colour regardless of the repaint order */
+                BYTE st = (g_lnRowState && r < g_rowsTotal) ? g_lnRowState[r] : g_lnState[li];
                 /* Reuse a previously tokenized slice when the same line is
                    still on screen (typical during scroll / partial invalidates). */
                 const CodeRun* runs = nullptr;
                 int nRuns = 0;
                 CodeRun local[64];
-                const unsigned slot = (unsigned)li % _countof(g_runCache);
-                CodeRunCacheEntry& ce = g_runCache[slot];
                 if (ce.line == li && ce.off == off && ce.len == len && ce.stIn == st) {
                     runs = ce.runs;
                     nRuns = ce.nRuns;
                 } else {
                     nRuns = CodeRuns(g_code, sl, len, &st, local, 64);
                     runs = local;
-                    ce.line = li; ce.off = off; ce.len = len; ce.stIn = g_lnState[li];
+                    ce.line = li; ce.off = off; ce.len = len; ce.stIn = st;
                     ce.nRuns = nRuns;
                     for (int k = 0; k < nRuns; ++k) ce.runs[k] = local[k];
                 }
@@ -4075,7 +4125,13 @@ static void ApplyLoadResult(LoadResult* r)
         g_docRtf = (char*)r->rtf;
         g_docRtfN = r->rtfN;
         r->rtf = nullptr; /* ownership moved; FreeLoadResult's rtf is gone */
-        PostMessageW(g_hwndViewer, WM_DOC_CREATE, 0, 0);
+        /* a failed post would strand g_docRtf until the next DocDestroy — the
+           window is going away, free it here instead */
+        if (!g_hwndViewer || !PostMessageW(g_hwndViewer, WM_DOC_CREATE, 0, 0)) {
+            HeapFree(GetProcessHeap(), 0, g_docRtf);
+            g_docRtf = nullptr;
+            g_docRtfN = 0;
+        }
     }
     HeapFree(GetProcessHeap(), 0, r);
     /* native view failed: hand over to the system handler */
@@ -4339,14 +4395,25 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
     InterlockedIncrement(&g_loadGen);
     FreeContent();
     g_loading = TRUE;
+    PdfDoc* prePdf = nullptr; /* adopted from g_pfPdf below for PDF neighbors */
 
-    if (!path || !path[0]) { g_loading = FALSE; return; }
+    /* the ownership of the prefetch result moved here with the call: every
+       early return below must free it or one decoded image + text leak */
+    auto dropPre = [&]() {
+        if (prePdf) { PdfClose(prePdf); prePdf = nullptr; }
+        delete preBmp; preBmp = nullptr;
+        if (preTxt) { HeapFree(GetProcessHeap(), 0, preTxt); preTxt = nullptr; }
+        preKind = K_NONE;
+    };
+
+    if (!path || !path[0]) { dropPre(); g_loading = FALSE; return; }
     /* comic ZIP: the page position only survives when the same file reloads */
     if (_wcsicmp(path, g_path)) g_cbzPage = 0;
     wcsncpy_s(g_path, path, _TRUNCATE);
 
     WCHAR lpa[LONG_PATH];
     if (!ToLongPath(path, lpa, LONG_PATH)) {
+        dropPre();
         g_kind = K_FALLBACK;
         g_loading = FALSE;
         if (g_hwndViewer) InvalidateRect(g_hwndViewer, nullptr, FALSE);
@@ -4356,6 +4423,7 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
     const BOOL haveMeta = GetFileAttributesExW(lpa, GetFileExInfoStandard, &fa);
     const DWORD attr = haveMeta ? fa.dwFileAttributes : INVALID_FILE_ATTRIBUTES;
     if (!haveMeta) {
+        dropPre();
         g_kind = K_FALLBACK;
         g_loading = FALSE;
         if (g_hwndViewer) InvalidateRect(g_hwndViewer, nullptr, FALSE);
@@ -4373,10 +4441,12 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
     const BOOL isLister = (attr & FILE_ATTRIBUTE_DIRECTORY) || IsZipListPath(path);
     SetViewerFileIcon(g_hwndViewer, path, isLister);
     if (attr & FILE_ATTRIBUTE_DIRECTORY) {
+        dropPre();
         LoadFolderCard(path);
         return;
     }
     if (IsZipListPath(path)) {
+        dropPre();
         CollectDir(path);
         g_zipDir[0] = 0;
         LoadZipCard(path);
@@ -4414,7 +4484,6 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
     lastLoad = now;
 
     /* Peekie cache hit: the prefetched neighbor is already decoded */
-    PdfDoc* prePdf = nullptr;
     if (kind == K_PDF && g_pfPdf && !_wcsicmp(g_pfPath, path)) {
         prePdf = g_pfPdf; g_pfPdf = nullptr; g_pfPath[0] = 0; preKind = K_PDF;
     }
@@ -5123,6 +5192,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             }
             if (y > g_shHeadH && x > g_shGutW && y < viewH - tabs) {
+                if (g_shRowH <= 0) return 0; /* layout never ran: nothing to hit */
                 const int r = (y - g_shHeadH + g_scrollY) / g_shRowH;
                 const int c = SheetColAt(x - g_shGutW + g_scrollX);
                 const BOOL names2 = g_sheet->firstRowNames;
@@ -5201,6 +5271,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_CONTENT_READY:
+        g_inFlight = nullptr; /* single load lane: this result was tracked */
         ApplyLoadResult((LoadResult*)lp);
         return 0;
 
@@ -5284,6 +5355,7 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_PREFETCH_READY: {
         PfJob* r = (PfJob*)lp;
+        g_pfInFlight = nullptr;
         if (r->gen == LoadGeneration() && (r->bmp || r->txt || r->pdf)) {
             PdfClose(g_pfPdf); g_pfPdf = r->pdf;
             if (g_pfBmp) { delete g_pfBmp; g_pfBmp = nullptr; }
@@ -5479,6 +5551,19 @@ void ViewerHide()
 void ViewerDestroy()
 {
     InterlockedIncrement(&g_loadGen); /* same in-flight discipline as hide */
+    /* a queued WM_CONTENT_READY / WM_PREFETCH_READY dies with the window:
+       free the payload it was carrying, or the decode leaks wholesale */
+    if (LoadResult* r = (LoadResult*)InterlockedExchangePointer(
+            (PVOID volatile*)&g_inFlight, nullptr))
+        FreeLoadResult(r);
+    if (PfJob* j = (PfJob*)InterlockedExchangePointer(
+            (PVOID volatile*)&g_pfInFlight, nullptr)) {
+        PdfClose(j->pdf);
+        if (j->dib) DeleteObject(j->dib);
+        delete j->bmp;
+        if (j->txt) HeapFree(GetProcessHeap(), 0, j->txt);
+        HeapFree(GetProcessHeap(), 0, j);
+    }
     FreeContent();
     FreeFiles();
     FreeDib();

@@ -30,7 +30,7 @@ struct RtfOut {
     size_t pictBytes = 0;
 
     RtfOut(const wchar_t* def) { fonts.push_back(def); fonts.push_back(L"Consolas"); fonts.push_back(L"Symbol"); }
-    void Num(const char* w, int v) { body += w; body += std::to_string(v); }
+    void Num(const char* w, int v) { RtfNum(body, w, v); }
     int Font(const std::wstring& f) {
         if (f.empty()) return 0;
         for (size_t k = 0; k < fonts.size(); ++k) if (fonts[k] == f) return (int)k;
@@ -47,11 +47,8 @@ struct RtfOut {
     }
     static void Esc(std::string& o, const std::wstring& t) {
         for (wchar_t c : t) {
-            if (c == L'\\' || c == L'{' || c == L'}') { o += '\\'; o += (char)c; }
-            else if (c == L'\t') o += "\\tab ";
-            else if (c == L'\n') o += "\\line ";
-            else if (c >= 32 && c < 127) o += (char)c;
-            else if (c >= 127) { o += "\\u"; o += std::to_string((int)(short)c); o += '?'; }
+            if (c == L'\n') o += "\\line ";           /* paragraphs stay paragraphs */
+            else RtfEsc(o, c); /* shared unicode/brace/tab escape (4PeekRtfOut.h) */
         }
     }
     void Para(const RStyle& p) {
@@ -124,23 +121,22 @@ struct RtfOut {
         const bool jpg = d.size() > 4 && (u8)d[0] == 0xFF && (u8)d[1] == 0xD8;
         if ((!png && !jpg) || pictBytes + d.size() > (8u << 20)) return;
         pictBytes += d.size();
+        /* no size given: use the picture's own pixel size at 96 dpi, so the
+           page shows the real aspect instead of a 4:3 guess */
+        unsigned pw = 0, ph = 0; bool isPng = false;
+        OfficeRtf::ImageSize((const unsigned char*)d.data(), d.size(), pw, ph, isPng);
+        if (w <= 0) w = (int)std::min<long>(9600, (long)pw * 15);
+        if (h <= 0) h = (int)std::min<long>(9600, (long)ph * 15);
         if (w <= 0) w = 4320;
-        if (h <= 0) h = w * 3 / 4;
+        if (h <= 0) h = (int)((long long)w * 3 / 4);
         if (w > 9600) { h = (int)((long long)h * 9600 / w); w = 9600; }
         o += png ? "{\\pict\\pngblip" : "{\\pict\\jpegblip";
         o += "\\picwgoal"; o += std::to_string(w); o += "\\pichgoal"; o += std::to_string(h); o += ' ';
-        static char hx2[256][2];
-        static bool hxInit = false;
-        if (!hxInit) {
-            static const char dig[] = "0123456789abcdef";
-            for (int v = 0; v < 256; ++v) { hx2[v][0] = dig[v >> 4]; hx2[v][1] = dig[v & 15]; }
-            hxInit = true;
-        }
         const size_t at = o.size();
         o.resize(at + d.size() * 2);
         char* dst = &o[at];
         for (size_t i = 0; i < d.size(); ++i) {
-            const char* h = hx2[(unsigned char)d[i]];
+            const char* h = kHexPairs.c[(unsigned char)d[i]];
             dst[i * 2] = h[0]; dst[i * 2 + 1] = h[1];
         }
         o += '}';
@@ -764,7 +760,9 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
                 paraAt = r.body.size();
                 r.Para(p);
                 if (!tables.empty()) r.body += "\\intbl ";
-                if (bullet) {
+                /* a bare <text:list-item> outside any <text:list> must not
+                   read the empty list stack (fuzzer-found OOB read) */
+                if (bullet && !listNums.empty()) {
                     const int lv = (int)std::min<size_t>(listNums.size(), 9);
                     marker = listNums.back() ? std::to_wstring(++counters[lv]) + L".\t" : std::wstring(L"\x2022\t");
                     if (frameStyle.empty()) { r.Run(p, marker); marker.clear(); }

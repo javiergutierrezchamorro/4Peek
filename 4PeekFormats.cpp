@@ -12,6 +12,7 @@
 #include <string>
 #include <vector>
 #include <algorithm>
+#include <memory>
 #include <sql.h>
 #include <sqlext.h>
 
@@ -19,6 +20,45 @@
 
 
 #pragma comment(lib, "windowscodecs.lib")
+
+/* First-letter bucket index over a static dotted-extension table. DetectKind
+   and friends scanned 20-250 entries case-insensitively per opened file (UI
+   thread: open + prefetch + film strip + hover). Lookup folds the first
+   letter and scans only that bucket (~1/26th); the final match still uses
+   the table's own compare in table order, so first-match-wins semantics are
+   byte-identical to the linear scans they replace. Built once per table
+   (thread-safe magic static at each call site). */
+struct ExtBucketIndex {
+    unsigned short begin[27] = {}, count[27] = {};
+    std::vector<unsigned short> order;   /* entry indices grouped by bucket */
+    ExtBucketIndex(const WCHAR* const* exts, size_t n)
+    {
+        unsigned short at[27] = {};
+        for (size_t i = 0; i < n; ++i) ++at[ExtBucket(exts[i][1])]; /* [1]: past the dot */
+        unsigned short run = 0;
+        for (unsigned b = 0; b < 27; ++b) {
+            begin[b] = run;
+            count[b] = at[b];
+            run = (unsigned short)(run + at[b]);
+        }
+        order.resize(n);
+        unsigned short cur[27] = {};
+        for (size_t i = 0; i < n; ++i) {
+            const unsigned b = ExtBucket(exts[i][1]);
+            order[begin[b] + cur[b]++] = (unsigned short)i;
+        }
+    }
+    /* first table entry whose ext matches (case-insensitive), or nullptr */
+    template <class T>
+    const T* Find(const T* table, const WCHAR* ext) const
+    {
+        const unsigned b = ExtBucket(ext[1]);
+        const unsigned short stop = (unsigned short)(begin[b] + count[b]);
+        for (unsigned short k = begin[b]; k < stop; ++k)
+            if (!_wcsicmp(ext, table[order[k]].ext)) return &table[order[k]];
+        return nullptr;
+    }
+};
 
 /* GdiplusBase defines a class-specific operator new and does not provide the
    std::nothrow placement overload. Keep all Bitmap allocations behind these
@@ -169,12 +209,26 @@ static const WCHAR* coreImg[] = {
     nullptr
 };
 
+static const ExtBucketIndex& CoreImgIdx()
+{
+    static const ExtBucketIndex idx = [] {
+        size_t n = 0;
+        while (coreImg[n]) ++n;
+        return ExtBucketIndex(coreImg, n);
+    }();
+    return idx;
+}
+
 BOOL IsImageKindPath(const WCHAR* path)
 {
     const WCHAR* e = PathFindExtensionW(path);
-    if (!e || !*e) return FALSE;
-    for (int i = 0; coreImg[i]; ++i)
-        if (!_wcsicmp(e, coreImg[i])) return TRUE;
+    if (!e || !e[0]) return FALSE;
+    /* coreImg is a bare pointer list, not {ext,value} pairs: scan its bucket */
+    const ExtBucketIndex& idx = CoreImgIdx();
+    const unsigned b = ExtBucket(e[1]);
+    const unsigned short stop = (unsigned short)(idx.begin[b] + idx.count[b]);
+    for (unsigned short k = idx.begin[b]; k < stop; ++k)
+        if (!_wcsicmp(e, coreImg[idx.order[k]])) return TRUE;
     /* Optional codecs (HEIF, AVIF, RAW…) — only if WIC lists them. */
     return WicKnowsExt(e);
 }
@@ -183,9 +237,12 @@ BOOL IsImageKindPath(const WCHAR* path)
 BOOL IsCoreImageExt(const WCHAR* path)
 {
     const WCHAR* e = PathFindExtensionW(path);
-    if (!e || !*e) return FALSE;
-    for (int i = 0; coreImg[i]; ++i)
-        if (!_wcsicmp(e, coreImg[i])) return TRUE;
+    if (!e || !e[0]) return FALSE;
+    const ExtBucketIndex& idx = CoreImgIdx();
+    const unsigned b = ExtBucket(e[1]);
+    const unsigned short stop = (unsigned short)(idx.begin[b] + idx.count[b]);
+    for (unsigned short k = idx.begin[b]; k < stop; ++k)
+        if (!_wcsicmp(e, coreImg[idx.order[k]])) return TRUE;
     return FALSE;
 }
 
@@ -252,8 +309,17 @@ Kind DetectKind(const WCHAR* path)
         L".vcxproj", L".filters", L".axaml", L".fxml", L".storyboard", L".xib", L".nuspec", L".appxmanifest",
         nullptr
     };
-    for (int i = 0; txt[i]; ++i)
-        if (!_wcsicmp(e, txt[i])) return K_TEXT;
+    static const ExtBucketIndex txtIdx = [] {
+        size_t n = 0;
+        while (txt[n]) ++n;
+        return ExtBucketIndex(txt, n);
+    }();
+    {
+        const unsigned b = ExtBucket(e[1]);
+        const unsigned short stop = (unsigned short)(txtIdx.begin[b] + txtIdx.count[b]);
+        for (unsigned short k = txtIdx.begin[b]; k < stop; ++k)
+            if (!_wcsicmp(e, txt[txtIdx.order[k]])) return K_TEXT;
+    }
 
     if (HasPreviewHandler(path))
         return K_HANDLER;
@@ -282,14 +348,18 @@ static Gdiplus::Bitmap* NewLockedPargb(int w, int h, Gdiplus::BitmapData* bd)
 
 /* The whole file in one sequential read, decoded from memory: the codecs'
    many small reads and seeks no longer reach the disk or the network. */
+/* Stream for a WIC decode. Small files are copied into memory (one upfront
+   read, no disk latency inside the decode); larger ones stream from disk —
+   copying a 64 MB photo into an HGLOBAL first doubled the working set of
+   every big-image preview for nothing, WIC buffers file streams itself. */
 static IStream* FileToStream(const WCHAR* lp)
 {
+    IStream* s = nullptr;
     HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) return nullptr;
-    IStream* s = nullptr;
     LARGE_INTEGER sz = {};
-    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (64 << 20)) {
+    if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart <= (2 << 20)) {
         if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)sz.QuadPart)) {
             DWORD got = 0;
             BOOL ok = FALSE;
@@ -299,8 +369,12 @@ static IStream* FileToStream(const WCHAR* lp)
             }
             if (!ok || FAILED(CreateStreamOnHGlobal(g, TRUE, &s))) { GlobalFree(g); s = nullptr; }
         }
+        CloseHandle(h);
+        return s;
     }
     CloseHandle(h);
+    SHCreateStreamOnFileEx(lp, STGM_READ | STGM_SHARE_DENY_NONE, FILE_ATTRIBUTE_NORMAL,
+                           FALSE, nullptr, &s);
     return s;
 }
 
@@ -512,6 +586,17 @@ static BOOL GdipLoadScaled(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge
     gfx.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
     gfx.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
     gfx.DrawImage(full, 0, 0, dw, dh);
+    /* a DrawImage copy carries no property items: move the EXIF orientation
+       over, or the caller's orientOut sees 0 and photos show rotated */
+    UINT psz = full->GetPropertyItemSize(PropertyTagOrientation);
+    if (psz) {
+        Gdiplus::PropertyItem* pi = (Gdiplus::PropertyItem*)HeapAlloc(GetProcessHeap(), 0, psz);
+        if (pi) {
+            if (full->GetPropertyItem(PropertyTagOrientation, psz, pi) == Gdiplus::Ok)
+                scaled->SetPropertyItem(pi);
+            HeapFree(GetProcessHeap(), 0, pi);
+        }
+    }
     delete full;
     *out = scaled;
     return TRUE;
@@ -967,7 +1052,8 @@ static Gdiplus::Bitmap* DecodeEmbeddedImage(const void* data, size_t bytes, int 
                         Gdiplus::Rect r(0, 0, (INT)dw, (INT)dh);
                         if (out && out->GetLastStatus() == Gdiplus::Ok &&
                             out->LockBits(&r, Gdiplus::ImageLockModeWrite, PixelFormat32bppPARGB, &bd) == Gdiplus::Ok) {
-                            const HRESULT hr = conv->CopyPixels(nullptr, bd.Stride, bd.Stride * dh, (BYTE*)bd.Scan0);
+                            const UINT cb = (UINT)((ULONGLONG)bd.Stride * dh); /* no 32-bit wrap */
+                            const HRESULT hr = conv->CopyPixels(nullptr, bd.Stride, cb, (BYTE*)bd.Scan0);
                             out->UnlockBits(&bd);
                             if (SUCCEEDED(hr)) { target = out; out = nullptr; }
                         }
@@ -1444,7 +1530,9 @@ static void TgaPixel(const BYTE* s, unsigned cpp, bool colormapped, bool gray,
         return;
     }
     dst4[2] = s[2];                                   /* R */
-    dst4[3] = (desc & 0x0F) ? s[3] : 255;             /* trust alpha only if declared */
+    /* trust alpha only when declared AND a fourth byte is in bounds
+       (24-bpp pixels carry none — callers check src + cpp) */
+    dst4[3] = (cpp == 4 && (desc & 0x0F)) ? s[3] : 255;
 }
 
 static BOOL LoadTgaFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
@@ -1487,31 +1575,37 @@ static BOOL LoadTgaFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
                    index minus cmapFirst. */
                 size_t at = 18u + idLen;
                 std::vector<BYTE> cmap;
-                if (cmapType == 1 && cmapLen && cmapBpp >= 15) {
+                if (cmapType == 1 && cmapLen) {
                     const unsigned ce = cmapBpp >= 32 ? 4 : cmapBpp >= 24 ? 3 : 2;
                     if (at + (size_t)cmapLen * ce > f.size()) break;
-                    cmap.resize((size_t)cmapLen * 4);
-                    for (unsigned i = 0; i < cmapLen; ++i) {
-                        const BYTE* e = f.data() + at + (size_t)i * ce;
-                        BYTE r, g, b;
-                        if (ce == 2) {
-                            const unsigned v = (unsigned)e[0] | (unsigned)e[1] << 8;
-                            r = (BYTE)((v >> 10) & 0x1F) * 255 / 31;
-                            g = (BYTE)((v >> 5) & 0x1F) * 255 / 31;
-                            b = (BYTE)(v & 0x1F) * 255 / 31;
-                        } else {
-                            b = e[0]; g = e[1]; r = e[2];   /* maps are BGR(A) */
+                    if (cmapBpp >= 15) {
+                        cmap.resize((size_t)cmapLen * 4);
+                        for (unsigned i = 0; i < cmapLen; ++i) {
+                            const BYTE* e = f.data() + at + (size_t)i * ce;
+                            BYTE r, g, b;
+                            if (ce == 2) {
+                                const unsigned v = (unsigned)e[0] | (unsigned)e[1] << 8;
+                                r = (BYTE)((v >> 10) & 0x1F) * 255 / 31;
+                                g = (BYTE)((v >> 5) & 0x1F) * 255 / 31;
+                                b = (BYTE)(v & 0x1F) * 255 / 31;
+                            } else {
+                                b = e[0]; g = e[1]; r = e[2];   /* maps are BGR(A) */
+                            }
+                            cmap[i * 4] = b; cmap[i * 4 + 1] = g;
+                            cmap[i * 4 + 2] = r; cmap[i * 4 + 3] = 255;
                         }
-                        cmap[i * 4] = b; cmap[i * 4 + 1] = g;
-                        cmap[i * 4 + 2] = r; cmap[i * 4 + 3] = 255;
-                    }
+                    } else if (colormapped) break;  /* indexable but undecodable map */
+                    /* the map follows the ID field for EVERY type: skip its
+                       bytes even when this image does not use it */
                     at += (size_t)cmapLen * ce;
                 } else if (colormapped) break;
 
                 const bool rle = imgType >= 9;
                 const bool topDown = (desc & 0x20) != 0;
                 const size_t rowBytes = (size_t)w * 4;
-                std::vector<BYTE> bgra(rowBytes * (size_t)hpx);
+                /* every pixel is written before PargbFromBits runs (decode
+                   requires dst == total), so skip zero-filling up to 64 MB */
+                const std::unique_ptr<BYTE[]> bgra(new BYTE[rowBytes * (size_t)hpx]);
                 BYTE cur[4] = {};
                 unsigned rep = 0;
                 size_t src = at, dst = 0;
@@ -1553,7 +1647,7 @@ static BOOL LoadTgaFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
                     put(cur);
                 }
                 if (dst == total &&
-                    PargbFromBits((int)w, (int)hpx, bgra.data(), rowBytes, out)) {
+                    PargbFromBits((int)w, (int)hpx, bgra.get(), rowBytes, out)) {
                     *out = FitEdgePargb(*out, maxEdge);
                     ok = TRUE;
                 }
@@ -1586,9 +1680,12 @@ static BOOL LoadPcxFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
                 const unsigned xmax = le16(8), ymax = le16(10);
                 const unsigned planes = f[65], bpl = le16(66);
                 const unsigned w = xmax - xmin + 1, hpx = ymax - ymin + 1;
-                if (!w || !hpx || w > 20000 || hpx > 20000 ||
-                    (ULONGLONG)w * hpx > 16ull << 20 || bpl < (w + 7) / 8 || bpl > 8192) break;
                 const unsigned bpp = f[3];
+                /* 8-bpp planes carry w bytes per plane; the (w+7)/8 floor only
+                   covers 1-bpp — a short bpl would read past the row buffer */
+                const unsigned minBpl = bpp == 8 ? w : (w + 7) / 8;
+                if (!w || !hpx || w > 20000 || hpx > 20000 ||
+                    (ULONGLONG)w * hpx > 16ull << 20 || bpl < minBpl || bpl > 8192) break;
                 const bool rgb24 = planes == 3 && bpp == 8;
                 const bool pal8 = planes == 1 && bpp == 8;
                 const bool mono = planes == 1 && bpp == 1;
@@ -1618,9 +1715,10 @@ static BOOL LoadPcxFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
 
                 /* RLE-decode the whole raster: planes * bpl bytes per row */
                 const size_t rowRaw = (size_t)planes * bpl;
-                std::vector<BYTE> raw(rowRaw * (size_t)hpx);
+                const size_t rawBytes = rowRaw * (size_t)hpx;
+                const std::unique_ptr<BYTE[]> raw(new BYTE[rawBytes]);
                 size_t src = 128, dst = 0;
-                while (dst < raw.size()) {
+                while (dst < rawBytes) {
                     if (src >= f.size()) break;
                     const BYTE b = f[src++];
                     unsigned run = 1;
@@ -1630,14 +1728,14 @@ static BOOL LoadPcxFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
                         run = (unsigned)(b & 0x3F);
                         v = f[src++];
                     }
-                    if (run > raw.size() - dst) run = (unsigned)(raw.size() - dst);
+                    if (run > rawBytes - dst) run = (unsigned)(rawBytes - dst);
                     memset(&raw[dst], v, run);
                     dst += run;
                 }
-                if (dst != raw.size()) break;
+                if (dst != rawBytes) break;
 
                 const size_t rowBytes = (size_t)w * 4;
-                std::vector<BYTE> bgra(rowBytes * (size_t)hpx);
+                const std::unique_ptr<BYTE[]> bgra(new BYTE[rowBytes * (size_t)hpx]);
                 for (unsigned y = 0; y < hpx; ++y) {
                     const BYTE* row = &raw[(size_t)y * rowRaw];
                     BYTE* out4 = &bgra[(size_t)y * rowBytes];
@@ -1665,7 +1763,7 @@ static BOOL LoadPcxFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge)
                         }
                     }
                 }
-                if (PargbFromBits((int)w, (int)hpx, bgra.data(), rowBytes, out)) {
+                if (PargbFromBits((int)w, (int)hpx, bgra.get(), rowBytes, out)) {
                     *out = FitEdgePargb(*out, maxEdge);
                     ok = TRUE;
                 }
@@ -1787,8 +1885,16 @@ BOOL IsZipListPath(const WCHAR* path)
         nullptr
     };
     const WCHAR* e = PathFindExtensionW(path);
-    for (int i = 0; exts[i]; ++i)
-        if (!_wcsicmp(e, exts[i])) return TRUE;
+    if (!e || !e[0]) return FALSE;
+    static const ExtBucketIndex idx = [] {
+        size_t n = 0;
+        while (exts[n]) ++n;
+        return ExtBucketIndex(exts, n);
+    }();
+    const unsigned b = ExtBucket(e[1]);
+    const unsigned short stop = (unsigned short)(idx.begin[b] + idx.count[b]);
+    for (unsigned short k = idx.begin[b]; k < stop; ++k)
+        if (!_wcsicmp(e, exts[idx.order[k]])) return TRUE;
     return FALSE;
 }
 
@@ -1807,8 +1913,16 @@ BOOL IsSheetPath(const WCHAR* path)
     if ((pathLen >= 7 && !_wcsicmp(path + pathLen - 7, L".dbf.gz")) ||
         (pathLen >= 9 && !_wcsicmp(path + pathLen - 9, L".dbf.gzip"))) return TRUE;
     const WCHAR* e = PathFindExtensionW(path);
-    for (int i = 0; exts[i]; ++i)
-        if (!_wcsicmp(e, exts[i])) return TRUE;
+    if (!e || !e[0]) return FALSE;
+    static const ExtBucketIndex idx = [] {
+        size_t n = 0;
+        while (exts[n]) ++n;
+        return ExtBucketIndex(exts, n);
+    }();
+    const unsigned b = ExtBucket(e[1]);
+    const unsigned short stop = (unsigned short)(idx.begin[b] + idx.count[b]);
+    for (unsigned short k = idx.begin[b]; k < stop; ++k)
+        if (!_wcsicmp(e, exts[idx.order[k]])) return TRUE;
     return FALSE;
 }
 
@@ -1828,10 +1942,18 @@ int DocKindForPath(const WCHAR* path)
         { L".ppsm", DOC_PPTX }, { L".potx", DOC_PPTX }, { L".potm", DOC_PPTX },
         { L".sldx", DOC_PPTX }, { L".sldm", DOC_PPTX },
         { L".xps", DOC_XPS }, { L".oxps", DOC_XPS },
+        { L".epub", DOC_EPUB },
+        { L".eml", DOC_EML }, { L".mht", DOC_EML }, { L".mhtml", DOC_EML }, { L".nws", DOC_EML },
     };
     const WCHAR* e = PathFindExtensionW(path);
-    for (const auto& x : t)
-        if (!_wcsicmp(e, x.ext)) return x.k;
+    if (!e || !e[0]) return DOC_NONE;
+    /* the index needs a dense pointer list: build it from the struct table */
+    static const ExtBucketIndex idx = [] {
+        const WCHAR* firsts[_countof(t)];
+        for (size_t i = 0; i < _countof(t); ++i) firsts[i] = t[i].ext;
+        return ExtBucketIndex(firsts, _countof(t));
+    }();
+    if (const auto* x = idx.Find(t, e)) return x->k;
     return DOC_NONE;
 }
 
@@ -1879,8 +2001,14 @@ OoxKind OoxKindForPath(const WCHAR* path)
         { L".iso", OOX_ISO }, { L".chm", OOX_CHM },
     };
     const WCHAR* e = PathFindExtensionW(path);
-    for (const auto& x : t)
-        if (!_wcsicmp(e, x.ext)) return x.k;
+    if (!e || !e[0]) return OOX_NONE;
+    /* the index needs a dense pointer list: build it from the struct table */
+    static const ExtBucketIndex idx = [] {
+        const WCHAR* firsts[_countof(t)];
+        for (size_t i = 0; i < _countof(t); ++i) firsts[i] = t[i].ext;
+        return ExtBucketIndex(firsts, _countof(t));
+    }();
+    if (const auto* x = idx.Find(t, e)) return x->k;
     return OOX_NONE;
 }
 
@@ -2635,7 +2763,7 @@ BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marT
     const BOOL deck = doc == DOC_PPT || doc == DOC_PPTX;
     g_officeShrink = ShrinkForRtf;
     const BOOL random = doc == DOC_DOCX || doc == DOC_ODT || doc == DOC_ODP ||
-                        doc == DOC_WORD97 || doc == DOC_XPS || deck;
+                        doc == DOC_WORD97 || doc == DOC_XPS || doc == DOC_EPUB || deck;
     const DWORD scanHint = random
         ? FILE_FLAG_RANDOM_ACCESS : FILE_FLAG_SEQUENTIAL_SCAN;
     HANDLE h = CreateFileW(lp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -2781,7 +2909,10 @@ static bool BenInt(const char*& p, const char* end, long long& v)
     ++p; v = 0; bool neg = false;
     if (p < end && *p == '-') { neg = true; ++p; }
     if (p >= end || *p < '0' || *p > '9') return false;
-    while (p < end && *p >= '0' && *p <= '9') { v = v * 10 + (*p - '0'); ++p; }
+    while (p < end && *p >= '0' && *p <= '9') {
+        if (v > (0x7FFFFFFFFFFFFFFFLL - (*p - '0')) / 10) return false; /* no wrap */
+        v = v * 10 + (*p - '0'); ++p;
+    }
     if (p >= end || *p != 'e') return false; ++p;
     if (neg) v = -v;
     return true;
@@ -3167,15 +3298,26 @@ int CollectFolderEntries(const WCHAR* dir, FolderEntry* out, int cap, BOOL* trun
 /* ---------- shared formatting helpers ---------- */
 
 /* swprintf prints '.' in the C locale, so "1.5 MB" ignored the region
-   format (de: 1,5 MB · nl: 1,5 MB · en: 1.5 MB). Read LOCALE_SDECIMAL once
-   and cache it — FormatSizeW runs on every paint/hover; WM_SETTINGCHANGE
-   calls LocaleCacheRefresh. */
-static WCHAR g_decSep[8] = L".";
-static BOOL g_decSepInit = FALSE;
+   format (de: 1,5 MB · nl: 1,5 MB · en: 1.5 MB). LOCALE_SDECIMAL is read
+   into the inactive buffer and published with one aligned-pointer store —
+   FormatSizeW runs on every paint/hover thread, so the fast path reads the
+   pointer with no lock and never sees a half-written separator. */
+static WCHAR g_decSepBuf[2][8] = { L".", L"." };
+static const WCHAR* volatile g_decSep = g_decSepBuf[0];
 
 void LocaleCacheRefresh(void)
 {
-    g_decSepInit = FALSE;
+    /* FormatSizeW's fast path never initializes lazily: keep the default in
+       both buffers so the very first call before any refresh is correct too. */
+    const WCHAR* cur = g_decSep;
+    WCHAR* other = g_decSepBuf[cur == g_decSepBuf[0] ? 1 : 0];
+    other[0] = L'.';
+    other[1] = 0;
+    if (!GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SDECIMAL, other, 8) || !other[0]) {
+        other[0] = L'.';
+        other[1] = 0;
+    }
+    g_decSep = other; /* publish: aligned-pointer store, readers see old or new */
 }
 
 void FormatSizeW(ULONGLONG bytes, WCHAR* out, size_t cch)
@@ -3185,24 +3327,15 @@ void FormatSizeW(ULONGLONG bytes, WCHAR* out, size_t cch)
     if (bytes < 1 << 20)         { div = 1024.0;       dig = 1; unit = L"KB"; }
     else if (bytes < 1ULL << 30) { div = 1048576.0;    dig = 1; unit = L"MB"; }
     else                         { div = 1073741824.0; dig = 2; unit = L"GB"; }
-    if (!g_decSepInit) {
-        g_decSepInit = TRUE;
-        g_decSep[0] = L'.';
-        g_decSep[1] = 0;
-        if (!GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SDECIMAL,
-                             g_decSep, _countof(g_decSep)) || !g_decSep[0]) {
-            g_decSep[0] = L'.';
-            g_decSep[1] = 0;
-        }
-    }
-    if (g_decSep[0] == L'.' && !g_decSep[1]) { /* C-locale twin: plain path */
+    const WCHAR* const sep = g_decSep;
+    if (sep[0] == L'.' && !sep[1]) { /* C-locale twin: plain path */
         swprintf_s(out, cch, L"%.*f %s", dig, bytes / div, unit);
         return;
     }
     WCHAR raw[40];
     swprintf_s(raw, _countof(raw), L"%.*f", dig, bytes / div);
     const WCHAR* dot = wcschr(raw, L'.');
-    if (dot) swprintf_s(out, cch, L"%.*s%s %s", (int)(dot - raw), raw, g_decSep, unit);
+    if (dot) swprintf_s(out, cch, L"%.*s%s %s", (int)(dot - raw), raw, sep, unit);
     else     swprintf_s(out, cch, L"%s %s", raw, unit);
 }
 
@@ -3225,17 +3358,23 @@ void GetTypeDescW(const WCHAR* path, WCHAR* out, size_t cch)
     out[0] = 0;
     if (!path || !path[0] || !cch) return;
     /* Extension-keyed LRU: SHGetFileInfo with USEFILEATTRIBUTES is a registry
-       walk — cheap per call, but TipsUpdate/cards hit it often while paging. */
+       walk — cheap per call, but TipsUpdate/cards hit it often while paging.
+       The lock keeps the insert path (memmove shift) off the read path: this
+       runs on paint and worker threads at once. */
     const WCHAR* e = PathFindExtensionW(path);
     static struct { WCHAR ext[32]; WCHAR desc[128]; } cache[32] = {};
     static int cacheN = 0;
+    static SRWLOCK s_lock = SRWLOCK_INIT;
     if (e && e[0] && e[0] == L'.') {
+        AcquireSRWLockShared(&s_lock);
         for (int i = 0; i < cacheN; ++i) {
             if (!_wcsicmp(cache[i].ext, e)) {
                 wcsncpy_s(out, cch, cache[i].desc, _TRUNCATE);
+                ReleaseSRWLockShared(&s_lock);
                 return;
             }
         }
+        ReleaseSRWLockShared(&s_lock);
     }
     SHFILEINFOW sfi = {};
     /* Registry lookup by extension only: do not touch the actual file again. */
@@ -3243,6 +3382,7 @@ void GetTypeDescW(const WCHAR* path, WCHAR* out, size_t cch)
                        &sfi, sizeof(sfi), SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) && sfi.szTypeName[0]) {
         wcsncpy_s(out, cch, sfi.szTypeName, _TRUNCATE);
         if (e && e[0] == L'.' && wcslen(e) < 32) {
+            AcquireSRWLockExclusive(&s_lock);
             if (cacheN >= 32) {
                 memmove(&cache[0], &cache[1], sizeof(cache[0]) * 31);
                 cacheN = 31;
@@ -3250,6 +3390,7 @@ void GetTypeDescW(const WCHAR* path, WCHAR* out, size_t cch)
             wcsncpy_s(cache[cacheN].ext, e, _TRUNCATE);
             wcsncpy_s(cache[cacheN].desc, sfi.szTypeName, _TRUNCATE);
             ++cacheN;
+            ReleaseSRWLockExclusive(&s_lock);
         }
         return;
     }
@@ -3772,11 +3913,12 @@ BOOL LoadPeCard(const WCHAR* path, PeCardInfo* out, WCHAR* fmt, size_t fmtCch)
                         if (nSections > 10 && left > 2) wcscpy_s(p, left, L" \x2026");
                     }
 
-                    /* overlay: bytes appended after the last section's raw data */
+                    /* overlay: bytes appended after the last section's raw data
+                       (64-bit math: a crafted section table must not wrap) */
                     {
-                        DWORD endRaw = 0;
+                        ULONGLONG endRaw = 0;
                         for (WORD i = 0; i < nSec; ++i)
-                            endRaw = MaxVal(endRaw, sec[i].rptr + sec[i].raw);
+                            endRaw = MaxVal(endRaw, (ULONGLONG)sec[i].rptr + sec[i].raw);
                         ULONGLONG ov = 0;
                         if (nSec && (ULONGLONG)endRaw < (ULONGLONG)sz.QuadPart)
                             ov = (ULONGLONG)sz.QuadPart - endRaw;

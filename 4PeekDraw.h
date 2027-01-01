@@ -124,15 +124,22 @@ struct ScaledBitmap {
     void Adopt(HBITMAP d, int cx, int cy, const Gdiplus::Bitmap* b)
     {
         Drop();
-        dib = d; w = cx; h = cy; src = b; opaque = SourceOpaque(b) || DibOpaque(d);
+        dib = d; w = cx; h = cy; src = b; SetOpaque(b, d);
     }
     bool Build(Gdiplus::Bitmap* b, int cx, int cy)
     {
         Drop();
         HBITMAP d = nullptr;
         if (!BuildScaledDib(&d, b, cx, cy)) return false;
-        dib = d; w = cx; h = cy; src = b; opaque = SourceOpaque(b) || DibOpaque(d);
+        dib = d; w = cx; h = cy; src = b; SetOpaque(b, d);
         return true;
+    }
+    /* SourceOpaque (24/48-bpp RGB and friends) already proves the DIB is
+       opaque: skip the full-pixel alpha scan (up to 16 MP of reads on the
+       paint thread before every first blit) */
+    void SetOpaque(const Gdiplus::Bitmap* b, HBITMAP d)
+    {
+        opaque = SourceOpaque(b) ? true : DibOpaque(d);
     }
     /* cache=false: nearest-neighbour straight from the source, for transient frames */
     void Draw(HDC dc, const RECT& clip, Gdiplus::Bitmap* b, int x, int y, int cx, int cy, bool cache = true)

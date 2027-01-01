@@ -236,7 +236,11 @@ static BOOL PathFromDataObject(IDataObject* dao, WCHAR* out, size_t cch)
     }
     CIDA* pida = (CIDA*)GlobalLock(stg.hGlobal);
     BOOL ok = FALSE;
-    if (pida && pida->cidl >= 1) {
+    /* a clipboard carrying a hand-made CIDA must never send us past the
+       allocation: both PIDL offsets are validated against GlobalSize */
+    const SIZE_T cidaBytes = GlobalSize(stg.hGlobal);
+    if (pida && pida->cidl >= 1 && cidaBytes >= sizeof(CIDA) &&
+        pida->aoffset[0] < cidaBytes && pida->aoffset[1] < cidaBytes) {
         ITEMIDLIST* folder = (ITEMIDLIST*)((BYTE*)pida + pida->aoffset[0]);
         ITEMIDLIST* item   = (ITEMIDLIST*)((BYTE*)pida + pida->aoffset[1]);
         PIDLIST_ABSOLUTE full = ILCombine(folder, item);

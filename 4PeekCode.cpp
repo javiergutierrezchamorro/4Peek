@@ -14,6 +14,8 @@
 #include "4Peek.h"
 #include <wchar.h>
 #include <string.h>
+#include <string>
+#include <vector>
 
 /* ---------- keyword tables (verbatim from 4More) ---------- */
 
@@ -636,29 +638,94 @@ static const CodeLang g_perl  = { kKwPerl,  NKW(kKwPerl), FALSE, L"#",1, nullptr
 static const CodeLang g_diff  = { nullptr, 0, FALSE, nullptr,0, nullptr,0, nullptr,0, nullptr,0, FALSE, 6, FALSE, FALSE };
 static const CodeLang g_plain = { nullptr,   0, FALSE, nullptr,0, nullptr,0, nullptr,0, nullptr,0, FALSE, 0, FALSE, FALSE };
 
-/* extension mapping (same extensions as 4More's SynLangFromExt) */
-static BOOL ExtIs(const WCHAR* e, const WCHAR* list)
-{
-    /* list entries are lowercase ASCII; fold the extension once */
-    WCHAR buf[16]; int n = 0;
-    while (e[n] && n < 15) {
-        WCHAR c = e[n];
-        buf[n++] = FoldCh(c);
-    }
-    buf[n] = 0;
-    const WCHAR* p = list;
-    while (*p) {
-        const WCHAR* q = p;
-        while (*q && *q != L',') ++q;
-        if ((int)(q - p) == n) {
-            int i = 0;
-            while (i < n && buf[i] == p[i]) ++i;
-            if (i == n) return TRUE;
+/* Extension list -> language, in the same order the if-chain had (the first
+   list that carries the extension wins). Drives the bucket index below. */
+static const struct { const WCHAR* list; const CodeLang* lang; } g_langExts[] = {
+    { L"c,h,cpp,cxx,cc,hpp,hxx,hh,ipp,inl,tpp,ixx,mm,m,cu,cuh,hlsl,hlsli,glsl,vert,frag,geom,tesc,tese,comp", &g_cpp },
+    { L"cs", &g_csh },
+    { L"js,mjs,cjs,ts,tsx,jsx,mts,cts", &g_js },
+    { L"py,pyw,pyi,pyx,pxd", &g_py },
+    { L"json,geojson,jsonl,ndjson,ipynb,webmanifest,har,topojson", &g_json },
+    { L"jsonc,json5", &g_jsonc },
+    { L"md,markdown,mdown,mkd,mkdn,mdx,rst,adoc,org,textile", &g_md },
+    { L"log,out,err,trace,stacktrace", &g_log },
+    { L"ini,inf,cfg,conf,properties,editorconfig,desktop,theme,npmrc", &g_ini },
+    { L"toml", &g_toml },
+    { L"yaml,yml", &g_yaml },
+    { L"ps1,ps1xml,psd1,psm1", &g_ps },
+    { L"sh,bash,zsh,ksh,fish,bat,cmd", &g_sh },
+    { L"java", &g_java },
+    { L"go", &g_go },
+    { L"rs", &g_rust },
+    { L"rb", &g_ruby },
+    { L"php,phtml", &g_php },
+    { L"pl,pm,t,perl", &g_perl },
+    { L"lua", &g_lua },
+    { L"sql", &g_sql },
+    { L"kt,kts", &g_kot },
+    { L"swift", &g_swift },
+    { L"pas,pp,dpr,lpr", &g_pas },
+    { L"bas,vb,vbs,frm,cls,bi", &g_basic },
+    { L"asm,s,inc", &g_asm },
+    { L"css,scss,sass,less", &g_css },
+    { L"diff,patch", &g_diff },
+    { L"html,htm,xhtml,xml,xsl,xslt,xsd,dtd,svg,xaml,axaml,fxml,csproj,"
+      L"vbproj,fsproj,vcxproj,props,targets,resx,plist,storyboard,xib,"
+      L"wsdl,rss,atom,rdf,nuspec,config,iml,gpx,kml,musicxml,opf,ncx,"
+      L"ui,glade,policy,manifest,vue,svelte,astro", &g_html },
+};
+
+/* First-letter bucket over every item of every language list: CodeLangForPath
+   scanned up to 29 comma lists per text open (a full walk for unknown
+   extensions, which are the majority of plain-text files). Items carry their
+   list index; the lookup returns the LOWEST matching list, exactly what the
+   chain answered. Built once (thread-safe static). */
+struct LangExtIdx {
+    unsigned short begin[27] = {}, count[27] = {};
+    std::vector<std::wstring> item;       /* folded item text */
+    std::vector<unsigned short> itemLang; /* list index per item, bucket order */
+    LangExtIdx()
+    {
+        struct Tmp { unsigned short b; unsigned short lang; std::wstring t; };
+        std::vector<Tmp> all;
+        for (unsigned short li = 0; li < (unsigned short)_countof(g_langExts); ++li) {
+            const WCHAR* p = g_langExts[li].list;
+            while (*p) {
+                const WCHAR* q = p;
+                while (*q && *q != L',') ++q;
+                std::wstring t;
+                for (const WCHAR* r = p; r < q; ++r) t += FoldCh(*r);
+                all.push_back({ (unsigned short)ExtBucket(p[0]), li, std::move(t) });
+                p = *q ? q + 1 : q;
+            }
         }
-        p = *q ? q + 1 : q;
+        unsigned short at[27] = {};
+        for (const Tmp& t : all) ++at[t.b];
+        unsigned short run = 0;
+        for (unsigned b = 0; b < 27; ++b) { begin[b] = run; count[b] = at[b]; run = (unsigned short)(run + at[b]); }
+        item.resize(all.size());
+        itemLang.resize(all.size());
+        unsigned short cur[27] = {};
+        for (const Tmp& t : all) {
+            const unsigned short k = (unsigned short)(begin[t.b] + cur[t.b]++);
+            item[k] = std::move(t.t);
+            itemLang[k] = t.lang;
+        }
     }
-    return FALSE;
-}
+    /* lowest list index carrying `fold` (already case-folded), or -1 */
+    int Find(const WCHAR* fold) const
+    {
+        int best = -1;
+        const unsigned b = ExtBucket(fold[0]);
+        const unsigned short stop = (unsigned short)(begin[b] + count[b]);
+        for (unsigned short k = begin[b]; k < stop; ++k)
+            if ((int)itemLang[k] < best || best < 0) {
+                if (item[k].size() == wcslen(fold) && !item[k].compare(fold))
+                    best = itemLang[k];
+            }
+        return best;
+    }
+};
 
 const CodeLang* CodeLangForPath(const WCHAR* path)
 {
@@ -670,40 +737,14 @@ const CodeLang* CodeLangForPath(const WCHAR* path)
     const WCHAR* e = PathFindExtensionW(path);
     if (!e || !e[0]) return &g_plain;
     ++e;
-
-    if (ExtIs(e, L"c,h,cpp,cxx,cc,hpp,hxx,hh,ipp,inl,tpp,ixx,mm,m,cu,cuh,hlsl,hlsli,glsl,vert,frag,geom,tesc,tese,comp")) return &g_cpp;
-    if (ExtIs(e, L"cs")) return &g_csh;
-    if (ExtIs(e, L"js,mjs,cjs,ts,tsx,jsx,mts,cts")) return &g_js;
-    if (ExtIs(e, L"py,pyw,pyi,pyx,pxd")) return &g_py;
-    if (ExtIs(e, L"json,geojson,jsonl,ndjson,ipynb,webmanifest,har,topojson")) return &g_json;
-    if (ExtIs(e, L"jsonc,json5")) return &g_jsonc;
-    if (ExtIs(e, L"md,markdown,mdown,mkd,mkdn,mdx,rst,adoc,org,textile")) return &g_md;
-    if (ExtIs(e, L"log,out,err,trace,stacktrace")) return &g_log;
-    if (ExtIs(e, L"ini,inf,cfg,conf,properties,editorconfig,desktop,theme,npmrc")) return &g_ini;
-    if (ExtIs(e, L"toml")) return &g_toml;
-    if (ExtIs(e, L"yaml,yml")) return &g_yaml;
-    if (ExtIs(e, L"ps1,ps1xml,psd1,psm1")) return &g_ps;
-    if (ExtIs(e, L"sh,bash,zsh,ksh,fish,bat,cmd")) return &g_sh;
-    if (ExtIs(e, L"java")) return &g_java;
-    if (ExtIs(e, L"go")) return &g_go;
-    if (ExtIs(e, L"rs")) return &g_rust;
-    if (ExtIs(e, L"rb")) return &g_ruby;
-    if (ExtIs(e, L"php,phtml")) return &g_php;
-    if (ExtIs(e, L"pl,pm,t,perl")) return &g_perl;
-    if (ExtIs(e, L"lua")) return &g_lua;
-    if (ExtIs(e, L"sql")) return &g_sql;
-    if (ExtIs(e, L"kt,kts")) return &g_kot;
-    if (ExtIs(e, L"swift")) return &g_swift;
-    if (ExtIs(e, L"pas,pp,dpr,lpr")) return &g_pas;
-    if (ExtIs(e, L"bas,vb,vbs,frm,cls,bi")) return &g_basic;
-    if (ExtIs(e, L"asm,s,inc")) return &g_asm;
-    if (ExtIs(e, L"css,scss,sass,less")) return &g_css;
-    if (ExtIs(e, L"diff,patch")) return &g_diff;
-    if (ExtIs(e, L"html,htm,xhtml,xml,xsl,xslt,xsd,dtd,svg,xaml,axaml,fxml,csproj,"
-                 L"vbproj,fsproj,vcxproj,props,targets,resx,plist,storyboard,xib,"
-                 L"wsdl,rss,atom,rdf,nuspec,config,iml,gpx,kml,musicxml,opf,ncx,"
-                 L"ui,glade,policy,manifest,vue,svelte,astro")) return &g_html;
-    return &g_plain;
+    static const LangExtIdx idx; /* built once, thread-safe */
+    /* same 15-char fold the old ExtIs applied to the candidate */
+    WCHAR fold[16];
+    int n = 0;
+    while (e[n] && n < 15) { fold[n] = FoldCh(e[n]); ++n; }
+    fold[n] = 0;
+    const int hit = idx.Find(fold);
+    return hit >= 0 ? g_langExts[hit].lang : &g_plain;
 }
 
 /* ---------- keyword lookup (sorted tables → binary search) ---------- */
@@ -764,6 +805,13 @@ static BOOL IsHex(WCHAR c)
 static BOOL HasStrings(const CodeLang* L)
 {
     return L != &g_plain && L != &g_log && L != &g_md; /* apostrophes are prose there */
+}
+
+/* Same condition CodeStateAfterLine uses to skip the character walk: when it
+   answers FALSE, every slice of a line carries the line-start state. */
+BOOL CodeCarriesState(const CodeLang* L)
+{
+    return L && (L->bsN || L->preproc || L->mode == 2 || L->mode == 3 || HasStrings(L));
 }
 
 static BOOL IsPreprocessorLine(const WCHAR* s, int len)

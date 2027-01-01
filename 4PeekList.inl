@@ -11,7 +11,9 @@ static void LoadZipCard(const WCHAR* path);
 static void ListZipGo(HWND hwnd, const WCHAR* dir, size_t len)
 {
     WCHAR d[MAX_PATH];
-    wcsncpy_s(d, dir, len);
+    /* joined paths can exceed MAX_PATH: an explicit count that does not fit
+       trips the CRT invalid-parameter handler instead of truncating */
+    wcsncpy_s(d, dir, MinVal(len, (size_t)MAX_PATH - 1));
     wcsncpy_s(g_zipDir, d, _TRUNCATE);
     g_fldScroll = 0;
     LoadZipCard(g_path);

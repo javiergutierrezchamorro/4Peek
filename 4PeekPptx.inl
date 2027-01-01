@@ -836,8 +836,10 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
                             std::wstring w;
                             AppendText(w, ct.s, ct.n);
                             if (sec == 1) {
-                                if (!w.empty() && names.size() == vals.size()
-                                    && (names.empty() || names.back().empty()))
+                                /* chart text before any <ser>: the name stack
+                                   is empty and back() must not run on it */
+                                if (!w.empty() && !names.empty() && names.size() == vals.size()
+                                    && names.back().empty())
                                     names.back() = w;
                             } else if (sec == 2) {
                                 /* categories from the first series only */
@@ -921,37 +923,28 @@ static bool PptxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw, int* coun
             }
         }
 
-        /* Speaker notes: notesSlide target in the slide .rels. */
-        if (!r.Full() && !rels.empty()) {
-            size_t pos = 0;
-            while (pos < rels.size()) {
-                const size_t t0 = rels.find("notesSlide", pos);
-                if (t0 == std::string::npos) break;
-                const size_t tg = rels.rfind("Target=\"", t0);
-                if (tg != std::string::npos && t0 > tg && t0 - tg < 160) {
-                    const size_t a = tg + 8, b = rels.find('"', a);
-                    if (b != std::string::npos && b > a) {
-                        std::string np = rels.substr(a, b - a);
-                        if (np.compare(0, 3, "../") == 0) np = "ppt/" + np.substr(3);
-                        else if (!np.empty() && np[0] == '/') np.erase(0, 1);
-                        else np = parts[s].substr(0, slash + 1) + np;
-                        const std::string nx = z.Part(np.c_str(), 2u << 20);
-                        if (!nx.empty()) {
-                            r.Cmd("\\pard\\sa60\\i\\fs16 ");
-                            Xml nxm(nx); Tok nt;
-                            bool inT = false;
-                            while (!r.Full() && nxm.Next(nt)) {
-                                if (!nt.tag && inT) {
-                                    std::wstring w; Decode(w, nt.s, nt.n);
-                                    for (wchar_t ch : w) OfficeRtf::Esc(r.body, ch);
-                                } else if (nt.tag && nt.name == "t") inT = !nt.close && !nt.empty;
-                            }
-                            r.Cmd("\\i0\\par\\n");
-                        }
-                        break;
-                    }
+        /* Speaker notes. Match the Target path, never the bare "notesSlide":
+           that also hits the Type URL, and the Target before it there belongs
+           to the previous relationship (a picture, parsed as notes text). */
+        if (!r.Full()) {
+            size_t rp = 0;
+            std::string tgt;
+            if (RelTarget(rels, rp, "notesSlides/", tgt)) {
+                const std::string nx = z.Part(RelPartPath(tgt, slideDir).c_str(), 2u << 20);
+                Xml nxm(nx); Tok nt;
+                bool inT = false, field = false, open = false;
+                while (!r.Full() && nxm.Next(nt)) {
+                    if (!nt.tag) {
+                        if (!inT || field) continue; /* fld = the slide number */
+                        std::wstring w; Decode(w, nt.s, nt.n);
+                        if (w.empty()) continue;
+                        if (!open) { r.Cmd("\\pard\\sa60\\i\\fs16 "); open = true; }
+                        for (wchar_t ch : w) OfficeRtf::Esc(r.body, ch);
+                    } else if (nt.name == "t") inT = !nt.close && !nt.empty;
+                    else if (nt.name == "fld") field = !nt.close && !nt.empty;
+                    else if (nt.name == "p" && nt.close && open) { r.Cmd("\\i0\\par\n"); open = false; }
                 }
-                pos = t0 + 10;
+                if (open) r.Cmd("\\i0\\par\n");
             }
         }
     }

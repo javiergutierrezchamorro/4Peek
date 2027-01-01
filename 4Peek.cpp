@@ -1181,11 +1181,13 @@ static void PgoPump(DWORD ms)
     }
 }
 
-/* one line per sample: did the native reader take it? CI prints the file */
+/* one line per sample: did the native reader take it? CI prints the file.
+   MAX_PATH * 3 held every ANSI name but a 259-char CJK name needs up to
+   778 UTF-8 bytes, and the conversion silently failed there (empty name). */
 static void PgoReport(HANDLE report, const WCHAR* name, BOOL ok)
 {
     if (report == INVALID_HANDLE_VALUE) return;
-    char line[MAX_PATH * 3 + 16], utf[MAX_PATH * 3] = {};
+    char line[1024 + 16], utf[1024] = {};
     WideCharToMultiByte(CP_UTF8, 0, name, -1, utf, sizeof(utf) - 1, nullptr, nullptr);
     const int n = sprintf_s(line, "%s %s\r\n", ok ? "ok  " : "FAIL", utf);
     DWORD written = 0;
@@ -1445,6 +1447,7 @@ static int PgoTrain()
             GetFileMeta(p, &meta);
             WCHAR sizeText[64], dateText[128];
             if (!meta.valid) ok = FALSE;
+            LocaleCacheRefresh(); /* FormatSizeW no longer initializes lazily */
             for (int i = 0; i < 256 && ok; ++i) {
                 FormatSizeW((ULONGLONG)i * 987654321ULL, sizeText, _countof(sizeText));
                 FormatDateW(&meta.modified, dateText, _countof(dateText));
@@ -1470,13 +1473,63 @@ static int PgoTrain()
        run. The sweep lands in the working directory (beside the PGD) under
        the "4Peek*" name /USEPROFILE merges. PgoAutoSweep lives in pgort140.dll,
        which only loads in /GENPROFILE builds — resolve it at run time so the
-       plain and optimized builds link without the PGO runtime at all. */
+       plain and optimized builds link without the PGO runtime at all.
+       Every step is reported: a silent zero-sweep left CI with no profile,
+       no PGC and no idea why (new MSVC 14.5x runtimes especially). */
     PgoStage("writing PGO profile");
     typedef unsigned int (__cdecl* PgoSweepFn)(const char*);
-    if (HMODULE pg = GetModuleHandleW(L"pgort140.dll")) {
-        const PgoSweepFn sweep = reinterpret_cast<PgoSweepFn>(reinterpret_cast<void*>(
-            GetProcAddress(pg, "PgoAutoSweep")));
-        if (sweep) sweep("4Peek");
+    unsigned sweepRet = 0xFFFFFFFFu;
+    char sweepHow[64] = "module not loaded";
+    char exeA[MAX_PATH] = "4Peek"; /* profile name of the embedded PGD */
+    {
+        WCHAR exeW[MAX_PATH];
+        if (GetModuleFileNameW(nullptr, exeW, MAX_PATH)) {
+            WCHAR* base = PathFindFileNameW(exeW); /* "4Peek.exe" */
+            if (base && base[0]) {
+                PathRemoveExtensionW(base); /* "4Peek" */
+                if (WideCharToMultiByte(CP_ACP, 0, base, -1, exeA, sizeof(exeA), nullptr, nullptr) == 0)
+                    strcpy_s(exeA, "4Peek");
+            }
+        }
+        if (HMODULE pg = GetModuleHandleW(L"pgort140.dll")) {
+            strcpy_s(sweepHow, "PgoAutoSweep missing");
+            const PgoSweepFn sweep = reinterpret_cast<PgoSweepFn>(reinterpret_cast<void*>(
+                GetProcAddress(pg, "PgoAutoSweep")));
+            if (sweep) {
+                /* the PGD stem first, then the exe stem (the same thing in CI) */
+                static const char* names[] = { "4Peek", exeA };
+                for (int i = 0; i < 2 && sweepRet != 0; ++i) {
+                    sweepRet = sweep(names[i]);
+                    _snprintf_s(sweepHow, sizeof(sweepHow), _TRUNCATE,
+                                "PgoAutoSweep(\"%s\") ret=%u", names[i], sweepRet);
+                }
+            }
+        }
+    }
+    {
+        /* CI reads this: a zero return is the only trustworthy "saved" signal */
+        HANDLE rep = CreateFileW(L"4Peek.pgo-report", FILE_APPEND_DATA,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                 OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (rep != INVALID_HANDLE_VALUE) {
+            char line[128];
+            const int n = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                                      "sweep %s (ret=%u)\r\n",
+                                      sweepRet == 0 ? "ok" : "FAILED", sweepRet);
+            DWORD put = 0;
+            if (n > 0) {
+                SetFilePointer(rep, 0, nullptr, FILE_END);
+                WriteFile(rep, line, (DWORD)n, &put, nullptr);
+            }
+            CloseHandle(rep);
+        }
+        if (sweepRet == 0) {
+            /* a successful sweep must have written a .pgc beside the PGD;
+               the workflow takes this marker as the trustworthy signal */
+            HANDLE m = CreateFileW(L"4Peek.pgo-swept", GENERIC_WRITE, FILE_SHARE_READ,
+                                   nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
+            if (m != INVALID_HANDLE_VALUE) CloseHandle(m);
+        }
     }
     PgoStage("cleaning training samples");
     PgoCleanup(dir);
@@ -1531,6 +1584,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
     /* GDI+ starts lazily on first image — keeps idle tray WS low. */
 
     LoadSettings();
+    LocaleCacheRefresh(); /* the decimal separator before any WM_SETTINGCHANGE */
     ApplyLanguage();
     ApplyBuiltinSpanish();
     TrRebuildIndex(); /* after both: ApplyLanguage early-returns for English */

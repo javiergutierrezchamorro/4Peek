@@ -241,6 +241,8 @@ struct Cfb {
         if (!want) return false;
         if (e.size >= 4096) return Chain(e.start, want, out);
         u32 s = e.start;
+        out.reserve(out.size() + want); /* 2M+ single inserts copied the whole
+                                           buffer on every capacity doubling */
         for (u32 guard = 0; out.size() < want; ++guard) {
             if (guard >= ((1u << 21) + 1u) || s >= miniFat.size()) return false;
             const unsigned long long off = (unsigned long long)s * 64;
@@ -385,7 +387,18 @@ struct Sst {
     }
     bool U16(u16& v) { u8 a, b; if (!U8(a) || !U8(b)) return false; v = (u16)((u16)a | (u16)((u16)b << 8)); return true; }
     bool U32(u32& v) { u16 a, b; if (!U16(a) || !U16(b)) return false; v = a | (u32)b << 16; return true; }
-    bool Skip(size_t n) { u8 t; while (n--) if (!U8(t)) return false; return true; }
+    /* part-wise: a crafted 4 GB rich/ext tail must not walk one U8 call per
+       byte through every CONTINUE part */
+    bool Skip(size_t n) {
+        while (n) {
+            if (ci >= p.size()) return false;
+            if (co >= p[ci].second) { ++ci; co = 0; fresh = inChars; continue; }
+            const size_t step = std::min(n, p[ci].second - co);
+            co += step;
+            n -= step;
+        }
+        return true;
+    }
 };
 
 /* one BIFF string; newlines become spaces so lines stay whole.
@@ -558,7 +571,8 @@ static bool XlsGrid(const std::vector<u8>& s, OoxSheet& out)
     auto BiffStr = [&](const u8* p, size_t n, std::wstring& v) {
         if (!biff8) { /* BIFF5: cch byte + raw bytes */
             if (!n) return;
-            const u8 cch = std::min<u8>(p[0], (u8)(n - 1));
+            /* length in size_t: a u8 cast truncated record bodies > 255 */
+            const size_t cch = std::min<size_t>(p[0], n - 1);
             Cp1252(v, p + 1, cch);
             return;
         }
@@ -770,7 +784,9 @@ static bool Msg(const Cfb& c, size_t maxChars, std::wstring& out)
     };
     auto propBin = [&](const char* tag) -> unsigned long long {
         wchar_t nm[40];
-        swprintf(nm, 40, L"__substg1.0_%hs0007", tag);
+        /* PidTagMessageDeliveryTime is PT_SYSTIME (0x0040), not PT_APPTIME:
+           the 0007 suffix matched no stream and the line never showed */
+        swprintf(nm, 40, L"__substg1.0_%hs0040", tag);
         std::vector<u8> s;
         if (!c.Stream(nm, s) || s.size() < 8) return 0;
         return R64(s.data());

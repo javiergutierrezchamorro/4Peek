@@ -14,7 +14,17 @@ static int  g_docPageTw = 11906, g_docMarTw = 1440;
 
 /* documents are untrusted: never let RichEdit create an OLE object */
 struct DocNoOle : IRichEditOleCallback {
-    STDMETHODIMP QueryInterface(REFIID, void** p) override { *p = this; return S_OK; }
+    /* only hand out the pair this object implements: a blanket S_OK gives
+       callers a wrong vtable for anything else they ask for */
+    STDMETHODIMP QueryInterface(REFIID id, void** p) override
+    {
+        if (IsEqualIID(id, IID_IUnknown) || IsEqualIID(id, IID_IRichEditOleCallback)) {
+            *p = static_cast<IRichEditOleCallback*>(this);
+            return S_OK; /* static lifetime: AddRef/Release are no-ops */
+        }
+        *p = nullptr;
+        return E_NOINTERFACE;
+    }
     STDMETHODIMP_(ULONG) AddRef() override { return 1; }
     STDMETHODIMP_(ULONG) Release() override { return 1; }
     /* RichEdit needs a storage for every picture it reads from RTF */
