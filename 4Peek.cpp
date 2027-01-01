@@ -1474,12 +1474,15 @@ static int PgoTrain()
        the "4Peek*" name /USEPROFILE merges. PgoAutoSweep lives in pgort140.dll,
        which only loads in /GENPROFILE builds — resolve it at run time so the
        plain and optimized builds link without the PGO runtime at all.
-       Every step is reported: a silent zero-sweep left CI with no profile,
-       no PGC and no idea why (new MSVC 14.5x runtimes especially). */
+       PgoAutoSweep is void (see <pgobootrun.h> / MSVC docs). Treating it as
+       returning unsigned produced the spurious "ret=4294967295" and blocked
+       the 4Peek.pgo-swept marker on every modern MSVC 14.5x run. Success is
+       decided by whether a .pgc actually appeared (or the workflow's own
+       PGD-timestamp / marker checks). */
     PgoStage("writing PGO profile");
-    typedef unsigned int (__cdecl* PgoSweepFn)(const char*);
-    unsigned sweepRet = 0xFFFFFFFFu;
-    char sweepHow[64] = "module not loaded";
+    typedef void (__cdecl* PgoSweepFn)(const char*);
+    bool sweptOk = false;
+    char sweepHow[96] = "module not loaded";
     char exeA[MAX_PATH] = "4Peek"; /* profile name of the embedded PGD */
     {
         WCHAR exeW[MAX_PATH];
@@ -1498,24 +1501,44 @@ static int PgoTrain()
             if (sweep) {
                 /* the PGD stem first, then the exe stem (the same thing in CI) */
                 static const char* names[] = { "4Peek", exeA };
-                for (int i = 0; i < 2 && sweepRet != 0; ++i) {
-                    sweepRet = sweep(names[i]);
+                for (int i = 0; i < 2; ++i) {
+                    sweep(names[i]); /* void — no return value */
                     _snprintf_s(sweepHow, sizeof(sweepHow), _TRUNCATE,
-                                "PgoAutoSweep(\"%s\") ret=%u", names[i], sweepRet);
+                                "PgoAutoSweep(\"%s\") called", names[i]);
+                }
+                /* Evidence of a real write: any non-empty .pgc beside the exe/PGD.
+                   (Modern runtimes may also merge straight into the PGD; the
+                   workflow already accepts a changed PGD timestamp or this marker.) */
+                WIN32_FIND_DATAW fd;
+                HANDLE hFind = FindFirstFileW(L"*.pgc", &fd);
+                if (hFind != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) &&
+                            fd.nFileSizeLow > 0) {
+                            sweptOk = true;
+                            break;
+                        }
+                    } while (FindNextFileW(hFind, &fd));
+                    FindClose(hFind);
+                }
+                if (!sweptOk) {
+                    /* Still mark the call as attempted; the workflow can fall
+                       back to PGD timestamp if the runtime merged in-place. */
+                    _snprintf_s(sweepHow, sizeof(sweepHow), _TRUNCATE,
+                                "PgoAutoSweep called (no .pgc yet)");
                 }
             }
         }
     }
     {
-        /* CI reads this: a zero return is the only trustworthy "saved" signal */
         HANDLE rep = CreateFileW(L"4Peek.pgo-report", FILE_APPEND_DATA,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                  OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (rep != INVALID_HANDLE_VALUE) {
-            char line[128];
+            char line[160];
             const int n = _snprintf_s(line, sizeof(line), _TRUNCATE,
-                                      "sweep %s (ret=%u)\r\n",
-                                      sweepRet == 0 ? "ok" : "FAILED", sweepRet);
+                                      "sweep %s (%s)\r\n",
+                                      sweptOk ? "ok" : "FAILED", sweepHow);
             DWORD put = 0;
             if (n > 0) {
                 SetFilePointer(rep, 0, nullptr, FILE_END);
@@ -1523,9 +1546,9 @@ static int PgoTrain()
             }
             CloseHandle(rep);
         }
-        if (sweepRet == 0) {
-            /* a successful sweep must have written a .pgc beside the PGD;
-               the workflow takes this marker as the trustworthy signal */
+        if (sweptOk) {
+            /* Workflow treats this marker as a trustworthy "profile data written"
+               signal when no .pgc is left or the PGD timestamp is ambiguous. */
             HANDLE m = CreateFileW(L"4Peek.pgo-swept", GENERIC_WRITE, FILE_SHARE_READ,
                                    nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, nullptr);
             if (m != INVALID_HANDLE_VALUE) CloseHandle(m);
