@@ -76,7 +76,7 @@ static inline unsigned ExtBucket(WCHAR c)
 #define DWMWA_BORDER_COLOR 34
 #endif
 
-#define APP_VERSION     L"1.74"
+#define APP_VERSION     L"1.79"
 #define APP_NAME        L"4Peek"
 #define APP_AUTHOR      L"Javier Guti\u00E9rrez Chamorro"
 #define APP_YEAR        L"2026"
@@ -88,6 +88,8 @@ static inline unsigned ExtBucket(WCHAR c)
 #define APP_ARCH        L"x86"
 #endif
 #define LONG_PATH       32768  /* Win32 max path with the \\?\ prefix */
+
+#include "4PeekLimits.h"
 #define APP_MUTEX       L"Local\\4Peek_SingleInstance"
 #define APP_CLASS_TRAY  L"4PeekTray"
 #define APP_CLASS_VIEW  L"4PeekViewer"
@@ -258,6 +260,7 @@ Kind DetectKind(const WCHAR* path);
    handler probe, so it is safe on the UI thread at open time. TRUE is exactly
    "DetectKind would answer K_IMAGE". */
 BOOL IsImageKindPath(const WCHAR* path);
+BOOL IsMediaPath(const WCHAR* path);  /* audio/video: shell card + thumb */
 BOOL IsCoreImageExt(const WCHAR* path);
 void WicPrewarmCodecs();
 BOOL HasPreviewHandler(const WCHAR* path);
@@ -278,9 +281,9 @@ void PreviewZoom(int dir);          /* Ctrl+wheel to the handler's window */
 /* Warm-up (PDF/Office): start the handler's surrogate + DLL on a worker while
    the placeholder paints; posts WM_WARM_READY when done. "path" may be a real
    file or a bare extension (L".pdf") — only its extension is read. */
-void PreviewWarm(const WCHAR* path);
-void PreviewWarmComplete(BOOL success, LONG gen); /* UI-thread completion from WM_WARM_READY */
-BOOL PreviewWarmPending();          /* TRUE while the warm-up worker runs */
+void PreviewWarm(const WCHAR* path); /* no-op: host OPEN creates the handler */
+void PreviewWarmComplete(BOOL success, LONG gen);
+BOOL PreviewWarmPending();          /* always FALSE since warm path retired */
 /* maxEdge: decode so the longest side is <= maxEdge (0 = full size) */
 BOOL LoadImageFile(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, int* exifOrientation = nullptr);
 BOOL LoadImageFileNoShell(const WCHAR* path, Gdiplus::Bitmap** out, int maxEdge, int* exifOrientation = nullptr);

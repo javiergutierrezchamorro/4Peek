@@ -833,8 +833,8 @@ static BOOL HvItemAt(POINT pt, WCHAR* item, size_t icch, int* index, WCHAR* hint
    own decoders; on a total miss the ICON-ONLY request answers at once and
    NEVER invokes the thumbnail provider, so the card paints immediately
    instead of showing "…" for the seconds an Adobe/Office provider can spend
-   parsing an uncached document. Stage 1: the real 320 px thumbnail (the slow
-   provider run) as its own job, so it can never delay the stage-0 result;
+   parsing an uncached document. Stage 1: a 256 px thumbnail (enough for the
+   card, never full-res) as its own job, so it can never delay stage-0;
    adopted only while the same card is still up (gen unchanged). */
 static DWORD WINAPI HvWorker(LPVOID param)
 {
@@ -842,20 +842,21 @@ static DWORD WINAPI HvWorker(LPVOID param)
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     const LONG gen0 = r->gen;
     BOOL fresh = FALSE; /* cache miss: the fresh-thumbnail job is still pending */
+    const int kHoverEdge = PEEK_HOVER_THUMB_EDGE;
 
     if (SUCCEEDED(co) && gen0 == HvGeneration()) {
         if (r->stage == 0) {
             /* Anything that answers WITHOUT a provider: Explorer's cache, the
                package's own thumbnail (Office/ODF), our decoders (images/PSD).
                The Shell provider is the 1-4 s path and stays a last resort. */
-            if (!LoadQuickThumbnail(r->path, &r->bmp, 320) ||
+            if (!LoadQuickThumbnail(r->path, &r->bmp, kHoverEdge) ||
                 (r->bmp && r->bmp->GetWidth() < 64 && r->bmp->GetHeight() < 64)) {
                 delete r->bmp; r->bmp = nullptr;
-                LoadShellThumbnail(r->path, &r->bmp, 320, FALSE, FALSE, TRUE);
+                LoadShellThumbnail(r->path, &r->bmp, kHoverEdge, FALSE, FALSE, TRUE);
                 fresh = TRUE;
             }
         } else { /* stage 1: the fresh thumbnail (provider run possible) */
-            LoadShellThumbnail(r->path, &r->bmp, 320);
+            LoadShellThumbnail(r->path, &r->bmp, kHoverEdge);
         }
     }
 
@@ -1168,7 +1169,7 @@ static void HvPoll()
         g_hvPeriod = wantPeriod;
         SetTimer(nullptr, g_hvTimer, g_hvPeriod, nullptr);
     }
-    if (still && (g_hvPath[0] || !g_hvItem[0] || g_hvTicks >= 2) && s_still % 10) return;
+    if (still && (g_hvPath[0] || !g_hvItem[0] || g_hvTicks >= 3) && s_still % 10) return;
 
     WCHAR item[260] = {};
     WCHAR alt[260] = {};
@@ -1190,15 +1191,23 @@ static void HvPoll()
     }
     if (!found) { HvHideNow(); return; }
     if (root != g_hvRoot || _wcsicmp(item, g_hvItem)) {
-        /* another item: restart the dwell timer (hide first, it clears these) */
+        /* another item: restart the dwell timer. Hiding clears the row cache
+           HvRowName has just filled for this item: keep it, or the next tick
+           repeats the whole UIA walk */
+        const RECT row = g_hvRowRect;
+        const int rowIndex = g_hvIndex;
         HvHideNow();
+        g_hvRowRect = row;
+        g_hvIndex = rowIndex;
+        wcsncpy_s(g_hvAlt, alt, _TRUNCATE);
+        wcsncpy_s(g_hvHint, hint, _TRUNCATE);
         wcsncpy_s(g_hvItem, item, _TRUNCATE);
         g_hvRoot = root;
         g_hvTicks = 1;
         return;
     }
     if (g_hvPath[0]) return; /* already showing it */
-    if (++g_hvTicks != 2) return; /* ~150 ms at 100 ms poll; one attempt per item */
+    if (++g_hvTicks != 3) return; /* ~250–300 ms debounce at 100 ms poll */
 
     static WCHAR full[LONG_PATH]; /* hover thread only */
     BOOL resolved = HvResolve(root, item, index, hint, full, _countof(full));

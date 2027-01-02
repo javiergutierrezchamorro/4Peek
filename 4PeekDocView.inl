@@ -226,12 +226,13 @@ static BOOL DocCreate(HWND hwnd, const char* rtf, size_t n)
     DragAcceptFiles(g_hDoc, TRUE);
     g_docPlacedZ = 0;
     DocPlace(hwnd); /* width first: the text is laid out once */
-    /* PNG/JPEG pictures never reach the RTF reader: each becomes a text mark
-       that is swapped for a PicObject afterwards (4PeekPicObj.inl). Nothing is
-       decoded here, so the page is up before the first picture is. */
+    /* Stream via EDITSTREAM: RichEdit pulls chunks from DocStreamIn. A second
+       buffer is only built when embedded \pict must be lifted to OLE objects. */
     std::vector<RtfPict> pics;
     std::string lean;
-    RtfLiftPictures(rtf, n, lean, pics);
+    /* memchr-backed search: the stream can be megabytes of text */
+    if (std::string_view(rtf, n).find("\\pict") != std::string_view::npos)
+        RtfLiftPictures(rtf, n, lean, pics);
     DocStream s = { pics.empty() ? rtf : lean.data(), pics.empty() ? n : lean.size() };
     EDITSTREAM es = { (DWORD_PTR)&s, 0, DocStreamIn };
     SendMessageW(g_hDoc, EM_STREAMIN, SF_RTF, (LPARAM)&es);

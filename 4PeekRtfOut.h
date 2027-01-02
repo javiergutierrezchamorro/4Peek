@@ -7,6 +7,7 @@
 #include <cstring>
 #include <atomic>
 #include <thread>
+#include <charconv>
 #if defined(_M_X64) || defined(_M_IX86)
 #  include <emmintrin.h> /* SSE2: baseline on x64 and modern x86 */
 #elif defined(_M_ARM64)
@@ -48,17 +49,16 @@ inline constexpr HexPairTab kHexPairs = [] {
    thousands per document for \\fs/\\li/\\cf values). */
 inline void RtfNum(std::string& o, const char* cmd, long v)
 {
-    char b[24];
-    const int n = snprintf(b, sizeof(b), "%s%ld", cmd, v);
-    if (n > 0) o.append(b, (size_t)n);
+    char b[24]; /* to_chars: no format string parsed per \\fs / \\cf / \\u */
+    o += cmd;
+    o.append(b, std::to_chars(b, b + sizeof(b), v).ptr);
 }
 
 /* Append decimal without a command prefix (font indices, bare page numbers). */
 inline void RtfDec(std::string& o, long v)
 {
-    char b[16];
-    const int n = snprintf(b, sizeof(b), "%ld", v);
-    if (n > 0) o.append(b, (size_t)n);
+    char b[24];
+    o.append(b, std::to_chars(b, b + sizeof(b), v).ptr);
 }
 
 /* Hex-encode picture bytes into dst (caller reserved 2*n). SIMD on the bulk
@@ -140,8 +140,10 @@ inline void RtfEsc(std::string& o, wchar_t c)
     else if (c >= 127) {
         unsigned long u = (unsigned long)c;
         auto put = [&](unsigned v) {
-            char b[16];
-            o.append(b, (size_t)snprintf(b, sizeof(b), "\\u%hd?", (short)v));
+            char b[16] = { '\\', 'u' };
+            char* end = std::to_chars(b + 2, b + sizeof(b) - 1, (int)(short)v).ptr;
+            *end++ = '?';
+            o.append(b, end);
         };
         if (u > 0xFFFF) { u -= 0x10000; put(0xD800 + (u >> 10)); put(0xDC00 + (u & 0x3FF)); }
         else put((unsigned)u);
@@ -164,8 +166,15 @@ struct PicJobs {
        runs on hash+size matches, so worst case stays near one byte pass. */
     static unsigned long long SrcHash(const unsigned char* p, size_t n)
     {
+        /* 8 bytes per step: only buckets candidates, memcmp confirms */
         unsigned long long h = 1469598103934665603ull;
-        for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            unsigned long long v;
+            memcpy(&v, p + i, 8);
+            h ^= v; h *= 1099511628211ull; h ^= h >> 29;
+        }
+        for (; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
         return h;
     }
 

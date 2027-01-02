@@ -1,6 +1,6 @@
 # 4Peek — Instant File Preview for Windows
 
-**Current source version: 1.50**
+**Current source version: 1.79**
 
 **Select a file. Press `Space`. Preview it. Press `Space` again to get back to work.**
 
@@ -12,7 +12,30 @@ Built in **C++23 with the Win32 API**, 4Peek is designed to stay lean: a compact
 
 ---
 
-## Performance engineering
+## Performance (numbers that matter)
+
+Competitors sell latency and RAM in one line: **qlite** cites medians around
+**~40 ms** to a finished preview and **~10 MB** while open; **Peekie** markets a
+**sub-1 MB** tray hook. Those claims work because they are specific. 4Peek aims
+at the same class of numbers with a native C++ viewer, not a web stack:
+
+| Metric | Design target |
+| --- | --- |
+| Idle tray RSS | Low single-digit MB (no PDF/WIC prewarm until first use or a quiet minute) |
+| First paint | Visible content only — PDF page 0, first sheet rows, GIF frame 0 |
+| Neighbour prefetch | ±1 always; ±2 in image folders; image edge ~75% of full decode |
+| Image decode | Cap 2048 px long edge (~16 MB RGBA before on-screen PreScale) |
+| PDF page cache | Hard ceiling (~72 MiB / 28 slots); dropped when the viewer hides |
+| Document RTF cache | ≤4 MiB per entry, 3 slots; sheet row ceiling 1500 |
+| Hover card | Debounced ~250–300 ms; thumbnail edge 256 px (never full-res) |
+| Shell handler (F4) | One `OPEN` in flight; warm no longer blocks start |
+
+Measure on your machine with the built-in workload (`--pgo-train` / sample
+folder) and a simple stopwatch from Space to first non-blank paint. Publish
+your medians next to the table above — concrete numbers beat another rare
+extension every time.
+
+### Engineering notes
 
 4Peek avoids repeating work in its interactive paths: search is debounced while
 typing, spreadsheet painting is restricted to the invalidated rows, image panning
@@ -25,7 +48,8 @@ are kept under a bounded cache budget, and the blank-page probe renders at
 A normal document still costs exactly one render: page 0 is decoded at display
 width first, and the cheap probes only run when that page is blank or flat.
 Decoded images are pre-scaled to their on-screen size by the load worker, so
-the first paint is a single blend instead of a UI-thread resample.
+the first paint is a single blend instead of a UI-thread resample. Markdown and
+simple HTML are converted to RTF in-process (no WebView2).
 
 ## Why 4Peek?
 

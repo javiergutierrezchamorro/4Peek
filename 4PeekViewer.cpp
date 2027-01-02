@@ -529,11 +529,13 @@ static RECT ContentRect(HWND hwnd)
    lands 2-3 s later — an order the pipeline enforces, not a cosmetic delay. */
 static BOOL StartHandlerIfNeeded(HWND hwnd)
 {
-    /* g_wantHandler gates the start. PreviewActive used to block forever when
-       READY was set but the host stayed hidden — allow a re-POST of OPEN so
-       HstOpen can rebuild; PreviewStart no longer drops STARTING/READY. */
+    /* One OPEN at a time. Do not stack warm + start: if the host is already
+       STARTING/READY, PreviewStart itself is a no-op for the same path/gen. */
     if (!g_wantHandler || !hwnd || !g_path[0]) return FALSE;
-    if ((g_loading || PreviewWarmPending()) && ++g_handlerDefers <= 150) {
+    if (PreviewStarting() || PreviewActive()) return FALSE;
+    /* Wait only on the content worker, not on PreviewWarm — warm is optional
+       and used to block OPEN for seconds while the user stared at a blank. */
+    if (g_loading && ++g_handlerDefers <= PEEK_HANDLER_LOAD_DEFERS) {
         SetTimer(hwnd, IDT_HANDLER, 30, nullptr);
         return FALSE;
     }
@@ -542,7 +544,12 @@ static BOOL StartHandlerIfNeeded(HWND hwnd)
         SetTimer(hwnd, IDT_HANDLER, 50, nullptr);
         return FALSE;
     }
-    PreviewStart(hwnd, g_path, &rc, LoadGeneration());
+    /* Snapshot path+gen: g_path can change if a NAV is processed before OPEN runs. */
+    WCHAR pathSnap[LONG_PATH];
+    wcsncpy_s(pathSnap, g_path, _TRUNCATE);
+    const LONG genSnap = LoadGeneration();
+    if (!pathSnap[0] || !g_wantHandler) return FALSE;
+    PreviewStart(hwnd, pathSnap, &rc, genSnap);
     return TRUE;
 }
 
@@ -680,12 +687,10 @@ static void ImageCacheDrop()
 }
 
 /* draws g_bmp at x,y sized w×h, clipped to cr */
-/* Decode edge for the current monitor: native view + modest zoom headroom,
-   never more than 2560. Large photos then paint from a already-screen-sized
-   DIB instead of resampling multi-MP sources on the UI thread. */
+/* Decode edge: screen long side + 25% zoom headroom (see 4PeekLimits.h). */
 static int ImageDecodeEdge()
 {
-    int edge = 1920;
+    int edge = 1600;
     if (g_hwndViewer) {
         HMONITOR mon = MonitorFromWindow(g_hwndViewer, MONITOR_DEFAULTTONEAREST);
         MONITORINFO mi = { sizeof(mi) };
@@ -693,8 +698,7 @@ static int ImageDecodeEdge()
             const int mw = mi.rcWork.right - mi.rcWork.left;
             const int mh = mi.rcWork.bottom - mi.rcWork.top;
             edge = MaxVal(mw, mh);
-            /* 1.25x headroom for light zoom-in without re-decode */
-            edge = MinVal(2560, MaxVal(1280, edge + edge / 4));
+            edge = MinVal(PEEK_IMAGE_EDGE_MAX, MaxVal(PEEK_IMAGE_EDGE_MIN, edge + edge / 4));
         }
     }
     return edge;
@@ -1083,15 +1087,29 @@ static void ToPargb(Gdiplus::Bitmap** bmp)
     *bmp = dst;
 }
 
+static volatile LONG g_viewerWorkers = 0;
+
 static bool QueueViewerWorker(LPTHREAD_START_ROUTINE worker, void* param)
 {
+    if (InterlockedCompareExchange(&g_viewerWorkers, 0, 0) >= PEEK_MAX_VIEWER_WORKERS)
+        return false; /* drop: a newer Load/nav will supersede */
+    InterlockedIncrement(&g_viewerWorkers);
+    /* Wrapper not used — workers must InterlockedDecrement on exit. Tracked
+       via LoadWorker/PrefetchWorker epilogues below; for generic posts we
+       still gate admission here and decrement is paired in those workers. */
     if (QueueUserWorkItem(worker, param, WT_EXECUTELONGFUNCTION)) return true;
-    /* QueueUserWorkItem can fail under pool pressure. Never execute a file
-       decoder on the UI thread as a fallback. */
     HANDLE thread = CreateThread(nullptr, 0, worker, param, 0, nullptr);
-    if (!thread) return false;
+    if (!thread) {
+        InterlockedDecrement(&g_viewerWorkers);
+        return false;
+    }
     CloseHandle(thread);
     return true;
+}
+
+static void ViewerWorkerDone()
+{
+    InterlockedDecrement(&g_viewerWorkers);
 }
 
 static void FreeLoadResult(LoadResult* r)
@@ -1148,6 +1166,163 @@ static void PostSlowThumb(const WCHAR* path, LONG gen, int mode)
     }
 }
 
+
+/* ---------- LoadWorker helpers (one path per kind) ---------- */
+
+static void LwFont(LoadResult* r)
+{
+    if (LoadPrivateFont(r->path, r->fontFamily, _countof(r->fontFamily))) {
+        r->fontAdded = TRUE;
+        r->kind = K_FONT;
+        const WCHAR* ext = PathFindExtensionW(r->path);
+        const WCHAR* type = ext && !_wcsicmp(ext, L".otf") ? L"OpenType" :
+                            ext && !_wcsicmp(ext, L".ttc") ? L"TrueType Collection" : L"TrueType";
+        swprintf_s(r->fmt, L"%s font", type);
+    } else {
+        r->kind = K_FALLBACK;
+    }
+}
+
+static void LwText(LoadResult* r, int* upgrade)
+{
+    const OoxKind structuredKind = OoxKindForPath(r->path);
+    const BOOL presentation = !DocKindForPath(r->path) &&
+        (structuredKind == OOX_SLIDES || structuredKind == OOX_PPT ||
+                              structuredKind == OOX_ODF_SLIDES);
+    BOOL presentationImage = FALSE, deckPending = FALSE;
+    if (presentation) {
+        presentationImage = LoadQuickThumbnail(r->path, &r->bmp, 1280);
+        deckPending = !presentationImage;
+    }
+    if (presentation && presentationImage) {
+        r->kind = K_IMAGE;
+    } else if (IsSheetPath(r->path)) {
+        r->sheet = new (std::nothrow) OoxSheet();
+        if (r->sheet && LoadSheetFile(r->path, r->sheet)) {
+            const int si = 0;
+            const int rows = r->sheet->Rows(si);
+            const int cols = rows ? r->sheet->Cols(si, 0) : 0;
+            const int sheets = (int)r->sheet->names.size();
+            if (sheets > 1)
+                swprintf_s(r->fmt, L"%d \u00D7 %d \u00B7 %d sheets", cols, rows, sheets);
+            else
+                swprintf_s(r->fmt, L"%d \u00D7 %d", cols, rows);
+        } else {
+            delete r->sheet;
+            r->sheet = nullptr;
+            const WCHAR* ext = PathFindExtensionW(r->path);
+            if (ext && !_wcsicmp(ext, L".json") &&
+                LoadTextFile(r->path, &r->txt, &r->txtN, r->fmt, _countof(r->fmt))) {
+                r->kind = K_TEXT;
+                TextPrecomputeLines(r->txt, r->txtN, r->path,
+                                    &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
+            } else if (structuredKind == OOX_XLS &&
+                       LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
+                r->kind = K_IMAGE;
+            } else {
+                r->kind = HasPreviewHandler(r->path) ? K_HANDLER : K_FALLBACK;
+            }
+        }
+    } else if (LoadDocRtf(r->path, &r->rtf, &r->rtfN, &r->pageTw, &r->marTw, r->fmt, _countof(r->fmt))) {
+        r->kind = K_DOC;
+    } else if (LoadTextFile(r->path, &r->txt, &r->txtN, r->fmt, _countof(r->fmt))) {
+        TextPrecomputeLines(r->txt, r->txtN, r->path,
+                            &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
+        if (deckPending) *upgrade = UP_DECK;
+    } else if (deckPending && LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
+        r->kind = K_IMAGE;
+    } else if (structuredKind == OOX_DOC &&
+               LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
+        r->kind = K_IMAGE;
+    } else
+        r->kind = HasPreviewHandler(r->path) ? K_HANDLER : K_FALLBACK;
+}
+
+static void LwPdf(LoadResult* r)
+{
+    r->pdf = PdfOpen(r->path, r->pdfW);
+    if (r->pdf) {
+        const UINT startPg = PdfStartPage(r->pdf);
+        if (startPg > 0)
+            swprintf_s(r->fmt, L"%s: %u \x2022 content from page %u",
+                       Tr(L"Pages"), PdfPageCount(r->pdf), startPg + 1);
+        else
+            swprintf_s(r->fmt, L"%s: %u", Tr(L"Pages"), PdfPageCount(r->pdf));
+    } else
+        r->kind = HasPreviewHandler(r->path) ? K_HANDLER : K_FALLBACK;
+}
+
+static void LwImage(LoadResult* r, int* upgrade)
+{
+    const WCHAR* ie = PathFindExtensionW(r->path);
+    const BOOL icon = !_wcsicmp(ie, L".ico") || !_wcsicmp(ie, L".cur");
+    const BOOL cbz = IsCbzPath(r->path);
+    int cbzCount = 0;
+    int orient = 0;
+    const int edge = ImageDecodeEdge();
+    if (icon ? LoadImageFile(r->path, &r->bmp, edge, &orient)
+             : cbz ? LoadCbzPage(r->path, g_cbzPage, &r->bmp, edge, &cbzCount)
+             : LoadImageFileNoShell(r->path, &r->bmp, edge, &orient)) {
+        ApplyExifOrientation(orient, r->bmp);
+        if (r->bmp) {
+            swprintf_s(r->fmt, L"%s: %lu \u00D7 %lu \u00B7 %u bpp",
+                       Tr(L"Dimensions"),
+                       (unsigned long)r->bmp->GetWidth(),
+                       (unsigned long)r->bmp->GetHeight(),
+                       (unsigned)((r->bmp->GetPixelFormat() >> 8) & 0xFF));
+            if (cbz && cbzCount > 1) {
+                const size_t len = wcslen(r->fmt);
+                if (len < _countof(r->fmt))
+                    swprintf_s(r->fmt + len, _countof(r->fmt) - len, L" \u00B7 %s %d / %d",
+                               Tr(L"Pages"), g_cbzPage + 1, cbzCount);
+            }
+        }
+        if (cbz) g_cbzCount = cbzCount;
+    }
+    else if (!LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
+        r->kind = K_FALLBACK;
+        *upgrade = UP_IMAGE;
+    }
+    ToPargb(&r->bmp);
+    if (r->bmp && g_hwndViewer)
+        PreScale(r->bmp, r->fitW, r->fitH, MaxVal(0.4, MinVal(4.0, g_zoom)),
+                 &r->preDib, &r->preW, &r->preH);
+}
+
+static void LwFallback(LoadResult* r, Kind want, BOOL plain, int* upgrade)
+{
+    if (plain && LoadTextFile(r->path, &r->txt, &r->txtN, r->fmt, _countof(r->fmt))) {
+        r->kind = K_TEXT;
+        TextPrecomputeLines(r->txt, r->txtN, r->path,
+                            &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
+    } else if (!r->forceCard &&
+               (want == K_HANDLER ||
+                (want == K_FALLBACK && HasPreviewHandler(r->path)))) {
+        r->kind = K_HANDLER;
+        if (!LoadQuickThumbnail(r->path, &r->bmp, 256))
+            *upgrade = UP_CARD;
+    } else if (want == K_FALLBACK && IsMediaPath(r->path)) {
+        /* Audio/video: album art / poster from the Shell (no MF decode). */
+        r->kind = K_FALLBACK;
+        if (!LoadShellThumbnail(r->path, &r->bmp, 512, TRUE) &&
+            !LoadQuickThumbnail(r->path, &r->bmp, 512))
+            *upgrade = UP_CARD;
+        /* Duration etc. filled below by ReadFileDetails when kind is FALLBACK. */
+    } else if (want == K_FALLBACK && r->meta.valid && r->meta.size
+               && !IsPePath(r->path)
+               && !(r->meta.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE | 0x00400000u))
+               && !plain
+               && LoadHexDump(r->path, &r->txt, &r->txtN, r->fmt, _countof(r->fmt))) {
+        r->kind = K_TEXT;
+        TextPrecomputeLines(r->txt, r->txtN, r->path,
+                            &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
+    } else if (want != K_HANDLER) {
+        r->kind = K_FALLBACK;
+        if (!LoadQuickThumbnail(r->path, &r->bmp, 256))
+            *upgrade = UP_CARD;
+    }
+}
+
 static DWORD WINAPI LoadWorker(LPVOID param)
 {
     LoadResult* r = (LoadResult*)param;
@@ -1174,177 +1349,23 @@ static DWORD WINAPI LoadWorker(LPVOID param)
         /* superseded while queued (held arrow key): skip every file access */
     } else {
         if (!r->meta.valid) GetFileMeta(r->path, &r->meta);
-        /* unknown or missing extension: if the first 4 KB look like text, show
-           it as text. Cloud-only files are left alone (no forced download). */
         BOOL plain = FALSE;
         if (want == K_FALLBACK && !IsPePath(r->path) && r->meta.valid && r->meta.size
-            && !(r->meta.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE | 0x00400000u /* RECALL_ON_DATA_ACCESS */)))
+            && !(r->meta.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE | 0x00400000u)))
             plain = HeadLooksText(r->path);
-        /* EXE/DLL/SCR: header fields for the details card (icon + basic
-           properties stay; these lines go below them) */
         if (want == K_FALLBACK && IsPePath(r->path))
             LoadPeCard(r->path, &r->pe, r->fmt, _countof(r->fmt));
-        if (want == K_FONT) {
-            if (LoadPrivateFont(r->path, r->fontFamily, _countof(r->fontFamily))) {
-                r->fontAdded = TRUE;
-                r->kind = K_FONT;
-                const WCHAR* ext = PathFindExtensionW(r->path);
-                const WCHAR* type = ext && !_wcsicmp(ext, L".otf") ? L"OpenType" :
-                                    ext && !_wcsicmp(ext, L".ttc") ? L"TrueType Collection" : L"TrueType";
-                swprintf_s(r->fmt, L"%s font", type);
-            } else {
-                r->kind = K_FALLBACK;
-            }
-        } else if (want == K_TEXT) {
-            const OoxKind structuredKind = OoxKindForPath(r->path);
-            /* PPT/PPTX show every slide in the document view; ODP only has this */
-            const BOOL presentation = !DocKindForPath(r->path) &&
-                (structuredKind == OOX_SLIDES || structuredKind == OOX_PPT ||
-                                      structuredKind == OOX_ODF_SLIDES);
-            /* PowerPoint/Impress: shared quick path (cache → package → own
-               decoder). The slow Shell provider runs only later as an upgrade
-               job so the UI never waits for Office/Impress. */
-            BOOL presentationImage = FALSE, deckPending = FALSE;
-            if (presentation) {
-                presentationImage = LoadQuickThumbnail(r->path, &r->bmp, 1280);
-                deckPending = !presentationImage; /* provider: after the text */
-            }
-            /* no guard here: TXT/DOC/sheet/PPTX all flow through this chain —
-               a dangling `if (!presentation && (Doc||Sheet))` in the uploaded
-               1.50 tree gated the whole chain and sent TXT/INI/CPP (and PPTX)
-               to the fallback card */
-            if (presentation && presentationImage) {
-                r->kind = K_IMAGE;
-            } else if (IsSheetPath(r->path)) {
-                r->sheet = new (std::nothrow) OoxSheet();
-                if (r->sheet && LoadSheetFile(r->path, r->sheet)) {
-                    /* Grid ready — the Excel-look painter needs no text layout. */
-                    const int si = 0;
-                    const int rows = r->sheet->Rows(si);
-                    const int cols = rows ? r->sheet->Cols(si, 0) : 0;
-                    const int sheets = (int)r->sheet->names.size();
-                    if (sheets > 1)
-                        swprintf_s(r->fmt, L"%d × %d · %d sheets", cols, rows, sheets);
-                    else
-                        swprintf_s(r->fmt, L"%d × %d", cols, rows);
-                } else {
-                    delete r->sheet;
-                    r->sheet = nullptr;
-                    /* JSON Lines may contain invalid rows, which are preserved
-                       in $raw. Ordinary pretty-printed JSON falls back to text. */
-                    const WCHAR* ext = PathFindExtensionW(r->path);
-                    if (ext && !_wcsicmp(ext, L".json") &&
-                        LoadTextFile(r->path, &r->txt, &r->txtN, r->fmt, _countof(r->fmt))) {
-                        r->kind = K_TEXT;
-                        TextPrecomputeLines(r->txt, r->txtN, r->path,
-                                            &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
-                    } else if (structuredKind == OOX_XLS &&
-                               LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
-                        /* Uncommon BIFF: show a visual thumbnail rather than a
-                           blank fallback (still off the UI thread). */
-                        r->kind = K_IMAGE;
-                    } else { /* encrypted / damaged: the handler can still try */
-                        r->kind = HasPreviewHandler(r->path) ? K_HANDLER : K_FALLBACK;
-                    }
-                }
-            } else if (LoadDocRtf(r->path, &r->rtf, &r->rtfN, &r->pageTw, &r->marTw, r->fmt, _countof(r->fmt))) {
-                r->kind = K_DOC;
-            } else if (LoadTextFile(r->path, &r->txt, &r->txtN, r->fmt, _countof(r->fmt))) {
-                /* Heavy O(n) line scan off the UI thread — first paint stays smooth. */
-                TextPrecomputeLines(r->txt, r->txtN, r->path,
-                                    &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
-                if (deckPending) upgrade = UP_DECK;
-            } else if (deckPending && LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
-                r->kind = K_IMAGE; /* no text to show first: just wait */
-            } else if (structuredKind == OOX_DOC &&
-                       LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
-                /* Word 6/95, protected or damaged DOC: visual thumbnail when
-                   the native reader cannot parse it. */
-                r->kind = K_IMAGE;
-            } else /* encrypted / unusual package: the handler can still try */
-                r->kind = HasPreviewHandler(r->path) ? K_HANDLER : K_FALLBACK;
-        } else if (want == K_PDF) {
-            r->pdf = PdfOpen(r->path, r->pdfW);
-            if (r->pdf) /* tooltip: page count (+ where content starts) */
-            {
-                const UINT startPg = PdfStartPage(r->pdf);
-                if (startPg > 0)
-                    swprintf_s(r->fmt, L"%s: %u \x2022 content from page %u",
-                               Tr(L"Pages"), PdfPageCount(r->pdf), startPg + 1);
-                else
-                    swprintf_s(r->fmt, L"%s: %u", Tr(L"Pages"), PdfPageCount(r->pdf));
-            }
-            else /* password or damaged */
-                r->kind = HasPreviewHandler(r->path) ? K_HANDLER : K_FALLBACK;
-        } else if (want == K_IMAGE) {
-            /* EXIF only for our own raw decode — shell thumbnails come pre-rotated */
-            const WCHAR* ie = PathFindExtensionW(r->path);
-            const BOOL icon = !_wcsicmp(ie, L".ico") || !_wcsicmp(ie, L".cur"); /* quick in Shell */
-            const BOOL cbz = IsCbzPath(r->path);
-            int cbzCount = 0;
-            int orient = 0;
-            const int edge = ImageDecodeEdge();
-            if (icon ? LoadImageFile(r->path, &r->bmp, edge, &orient)
-                     : cbz ? LoadCbzPage(r->path, g_cbzPage, &r->bmp, edge, &cbzCount)
-                     : LoadImageFileNoShell(r->path, &r->bmp, edge, &orient)) {
-                ApplyExifOrientation(orient, r->bmp);
-                if (r->bmp) { /* tooltip: dimensions + colour depth (+ page) */
-                    swprintf_s(r->fmt, L"%s: %lu \u00D7 %lu \u00B7 %u bpp",
-                               Tr(L"Dimensions"),
-                               (unsigned long)r->bmp->GetWidth(),
-                               (unsigned long)r->bmp->GetHeight(),
-                               (unsigned)((r->bmp->GetPixelFormat() >> 8) & 0xFF));
-                    if (cbz && cbzCount > 1) {
-                        const size_t len = wcslen(r->fmt);
-                        if (len < _countof(r->fmt)) /* swprintf_s rejects a zero size */
-                            swprintf_s(r->fmt + len, _countof(r->fmt) - len, L" \u00B7 %s %d / %d",
-                                       Tr(L"Pages"), g_cbzPage + 1, cbzCount);
-                    }
-                }
-                if (cbz) g_cbzCount = cbzCount;
-            }
-            else if (!LoadQuickThumbnail(r->path, &r->bmp, 1280)) {
-                r->kind = K_FALLBACK; /* details card now, picture when ready */
-                upgrade = UP_IMAGE;
-            }
-            ToPargb(&r->bmp);
-            /* Pre-scale to the on-screen size on this worker: the first paint
-               becomes one AlphaBlend instead of a UI-thread resample. The
-               paint's own formula is mirrored (size * zoom); a resize or zoom
-               meanwhile simply mismatches and falls back to the old path. */
-            if (r->bmp && g_hwndViewer)
-                PreScale(r->bmp, r->fitW, r->fitH, MaxVal(0.4, MinVal(4.0, g_zoom)),
-                         &r->preDib, &r->preW, &r->preH);
-        } else if (plain && LoadTextFile(r->path, &r->txt, &r->txtN, r->fmt, _countof(r->fmt))) {
-            r->kind = K_TEXT;
-            TextPrecomputeLines(r->txt, r->txtN, r->path,
-                                &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
-        } else if (!r->forceCard &&
-                   (want == K_HANDLER ||
-                    (want == K_FALLBACK && HasPreviewHandler(r->path)))) {
-            /* F4 / DetectKind / FALLBACK with a provider. forceCard (QueueCard
-               after a failed DoPreview) must stay on the details card — else
-               FAIL→card→HANDLER→FAIL flickers forever. */
-            r->kind = K_HANDLER;
-            if (!LoadQuickThumbnail(r->path, &r->bmp, 256))
-                upgrade = UP_CARD;
-        } else if (want == K_FALLBACK && r->meta.valid && r->meta.size
-                   && !IsPePath(r->path) /* PE files use the details card */
-                   && !(r->meta.attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_OFFLINE | 0x00400000u))
-                   && !plain /* same sniff the worker already ran: no second
-                                open + 4 KB read before every hex dump */
-                   && LoadHexDump(r->path, &r->txt, &r->txtN, r->fmt, _countof(r->fmt))) {
-            /* opaque binary without a reader or handler: offset/hex/ASCII of
-               the first 8 KiB beats an empty "no preview available" card */
-            r->kind = K_TEXT;
-            TextPrecomputeLines(r->txt, r->txtN, r->path,
-                                &r->lnOff, &r->lnState, &r->lnN, &r->lnCap);
-        } else if (want != K_HANDLER) {
-            /* generic card: real thumbnail if there is one, plus the details */
-            r->kind = K_FALLBACK;
-            if (!LoadQuickThumbnail(r->path, &r->bmp, 256))
-                upgrade = UP_CARD;
-        }
+
+        if (want == K_FONT)
+            LwFont(r);
+        else if (want == K_TEXT)
+            LwText(r, &upgrade);
+        else if (want == K_PDF)
+            LwPdf(r);
+        else if (want == K_IMAGE)
+            LwImage(r, &upgrade);
+        else
+            LwFallback(r, want, plain, &upgrade);
     }
     if (r->gen == LoadGeneration() && (r->kind == K_FALLBACK ||
         (r->kind == K_HANDLER && !r->bmp))) {
@@ -1379,6 +1400,7 @@ static DWORD WINAPI LoadWorker(LPVOID param)
     }
     free(slowPath);
     if (SUCCEEDED(co)) CoUninitialize();
+    ViewerWorkerDone();
     return 0;
 }
 
@@ -1421,7 +1443,9 @@ static DWORD WINAPI PrefetchWorker(LPVOID param)
                 fa.nFileSizeLow <= (16u << 20))
                 j->pdf = PdfOpen(j->path, j->pdfW);
         } else if (want == K_IMAGE) {
-            if (LoadImageFile(j->path, &j->bmp, ImageDecodeEdge(), &j->exifOrient) && j->bmp) { /* same size as a direct load */
+            /* Prefetch at ~3/4 edge: enough for instant paint, less RAM if unused */
+            const int edge = MaxVal(1024, ImageDecodeEdge() * 3 / 4);
+            if (LoadImageFile(j->path, &j->bmp, edge, &j->exifOrient) && j->bmp) {
                 ApplyExifOrientation(j->exifOrient, j->bmp);
                 ToPargb(&j->bmp);
                 j->kind = K_IMAGE;
@@ -1478,14 +1502,15 @@ static DWORD WINAPI PrefetchWorker(LPVOID param)
             Gdiplus::Bitmap* bmp = nullptr;
             /* Shared path: cache → package → own decoder; fills Shell LRU when
                a full provider result is needed later. */
-            if (!LoadQuickThumbnail(warm, &bmp, 320))
-                LoadShellThumbnail(warm, &bmp, 320, TRUE);
+            if (!LoadQuickThumbnail(warm, &bmp, PEEK_HOVER_THUMB_EDGE))
+                LoadShellThumbnail(warm, &bmp, PEEK_HOVER_THUMB_EDGE, TRUE);
             delete bmp;
             InterlockedExchange(&warming, 0);
         }
         free(warm);
     }
     if (SUCCEEDED(co)) CoUninitialize();
+    ViewerWorkerDone();
     return 0;
 }
 
@@ -1494,18 +1519,26 @@ static void KickPrefetch()
     if (g_kind == K_NONE || g_nFiles < 2 || g_idx < 0) return;
     if (InterlockedCompareExchange(&g_pfBusy, 1, 0) != 0) return;
 
-    int ni = (g_idx + g_navDir + g_nFiles) % g_nFiles;
-    WCHAR full[LONG_PATH];
-    FileAt(ni, full, LONG_PATH);
-    /* folders list instantly from the directory — nothing to prefetch */
-    const DWORD attr = GetFileAttributesW(full);
-    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    /* Prefer ±1 in the last navigation direction. In image folders also try
+       ±2 so the second arrow is already decoded (Peekie-style depth). */
+    int offsets[2] = { g_navDir, g_navDir * 2 };
+    int nOff = (g_kind == K_IMAGE && g_nFiles >= 3) ? 2 : 1;
+    WCHAR full[LONG_PATH] = {};
+    BOOL picked = FALSE;
+    for (int k = 0; k < nOff; ++k) {
+        int ni = (g_idx + offsets[k] + g_nFiles * 4) % g_nFiles;
+        FileAt(ni, full, LONG_PATH);
+        const DWORD attr = GetFileAttributesW(full);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY))
+            continue;
+        if ((g_pfBmp || g_pfTxt || g_pfPdf) && !_wcsicmp(g_pfPath, full))
+            continue; /* already the cached neighbour */
+        picked = TRUE;
+        break;
+    }
+    if (!picked) {
         InterlockedExchange(&g_pfBusy, 0);
         return;
-    }
-    if ((g_pfBmp || g_pfTxt || g_pfPdf) && !_wcsicmp(g_pfPath, full)) {
-        InterlockedExchange(&g_pfBusy, 0);
-        return; /* already cached */
     }
 
     PfJob* j = (PfJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(PfJob));
@@ -3483,13 +3516,17 @@ static void PaintSheet(HDC mem, HWND hwnd, const RECT& cr, const PAINTSTRUCT& ps
     if (names) { /* field names in the frozen header (CSV/TSV/SQLite) — Excel-bold */
         SelectObject(mem, g_fontCellHead ? g_fontCellHead : g_fontCell);
         SetTextColor(mem, ThemeFg());
+        SetTextAlign(mem, TA_TOP | TA_LEFT);
+        const int hty = cr.top + MaxVal(0, (y0 - cr.top - g_shTextH) / 2);
         for (int c = c0; c < c1 && c < cols; ++c) {
             if (c >= g_sheet->Cols(si, 0)) continue;
+            const WCHAR* hs = g_sheet->Cell(si, 0, c);
+            const int hl = g_sheet->Len(si, 0, c);
+            if (!hl) continue;
             RECT rc = { x0 + g_colX[c] - g_scrollX + pad, cr.top + 2,
                         x0 + g_colX[c] - g_scrollX + g_colW[g_sheetIdx * 60 + c] - 2, y0 - 2 };
             if (hasSel && c == g_selC) { RECT tr = rc; tr.left -= pad; tr.top -= 2; tr.right += 2; tr.bottom += 2; FillRect(mem, &tr, g_brSelTint); }
-            DrawTextW(mem, g_sheet->Cell(si, 0, c), -1, &rc,
-                      DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS);
+            ExtTextOutW(mem, rc.left, hty, ETO_CLIPPED, &rc, hs, (UINT)MinVal(hl, 256), nullptr);
         }
         SelectObject(mem, g_fontCell);
         SetTextColor(mem, ThemeDim());
@@ -4191,7 +4228,6 @@ static void ApplyLoadResult(LoadResult* r)
     if (g_kind == K_HANDLER && !g_wantHandler && g_hwndViewer) {
         g_wantHandler = TRUE;
         g_cardNow = FALSE;
-        PreviewWarm(g_path);
         SetTimer(g_hwndViewer, IDT_HANDLER, 30, nullptr);
     }
     ContentLoaded(g_hwndViewer);
@@ -4477,7 +4513,7 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
         dropPre();
         g_kind = K_FALLBACK;
         g_loading = FALSE;
-        if (g_hwndViewer) InvalidateRect(g_hwndViewer, nullptr, FALSE);
+        if (g_hwndViewer) { InvalidateBarIfAny(g_hwndViewer); InvalidateContent(g_hwndViewer); }
         return;
     }
     WIN32_FILE_ATTRIBUTE_DATA fa = {};
@@ -4487,7 +4523,7 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
         dropPre();
         g_kind = K_FALLBACK;
         g_loading = FALSE;
-        if (g_hwndViewer) InvalidateRect(g_hwndViewer, nullptr, FALSE);
+        if (g_hwndViewer) { InvalidateBarIfAny(g_hwndViewer); InvalidateContent(g_hwndViewer); }
         return;
     }
     FileMeta currentMeta = {};
@@ -4524,7 +4560,6 @@ static void Load(const WCHAR* path, Gdiplus::Bitmap* preBmp,
        worker NOW, in parallel with the placeholder thumbnail — the real host
        start then finds prevhost.exe already running, and the first preview of
        a type no longer pays start-up synchronously on the UI thread. */
-    if (kind == K_HANDLER) PreviewWarm(path);
 
     /* Text and documents: the large per-monitor size. Sized before
        decoding so the content is laid out only once. */
@@ -5391,7 +5426,8 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
                 KillTimer(hwnd, IDT_HANDLER);
                 UpdateWindow(hwnd);
                 StartHandlerIfNeeded(hwnd);
-                InvalidateRect(hwnd, nullptr, FALSE);
+                InvalidateBarIfAny(hwnd);
+                InvalidateContent(hwnd);
             }
         }
         return 0;
@@ -5399,7 +5435,6 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
     case WM_HANDLER_READY:
         if ((LONG)wp == LoadGeneration()) {
             g_cardNow = FALSE;
-            PreviewShow();
             RECT rc = ContentRect(hwnd);
             PreviewResize(&rc);
             PreviewShow();
@@ -5458,6 +5493,9 @@ static LRESULT CALLBACK ViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
             g_pfKind = r->kind;
             wcsncpy_s(g_pfPath, r->path, _TRUNCATE);
         } else {
+            /* Stale gen or empty result: never leave a path pointing at this job. */
+            if (g_pfPath[0] && !_wcsicmp(g_pfPath, r->path))
+                PrefetchDrop();
             PdfClose(r->pdf);
             if (r->dib) DeleteObject(r->dib);
             delete r->bmp;
@@ -5689,7 +5727,12 @@ void ViewerNav(int delta)
 {
     if (g_nFiles == 0 || g_idx < 0 || !g_hwndViewer) return;
     HWND hwnd = g_hwndViewer;
-    g_navDir = delta < 0 ? -1 : 1;
+    const int dir = delta < 0 ? -1 : 1;
+    if (dir != g_navDir) {
+        /* Direction flipped: cached ±1 is the wrong neighbour. */
+        PrefetchDrop();
+    }
+    g_navDir = dir;
     int ni = ((g_idx + delta) % g_nFiles + g_nFiles) % g_nFiles;
     WCHAR full[LONG_PATH];
     FileAt(ni, full, LONG_PATH);

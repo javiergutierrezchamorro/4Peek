@@ -131,6 +131,17 @@ static const Str g_en[] = {
     { L"Title", L"Title" },
     { L"Author", L"Author" },
     { L"Duration", L"Duration" },
+    { L"Artist", L"Artist" },
+    { L"Album", L"Album" },
+    { L"Genre", L"Genre" },
+    { L"SampleRate", L"Sample rate" },
+    { L"Channels", L"Channels" },
+    { L"Bitrate", L"Bit rate" },
+    { L"VideoWidth", L"Width" },
+    { L"VideoHeight", L"Height" },
+    { L"FrameRate", L"Frame rate" },
+    { L"VideoBitrate", L"Video bit rate" },
+    { L"Comment", L"Comment" },
     { L"Dimensions", L"Dimensions" },
     { L"Pages", L"Pages" },
     { L"Sheets", L"Sheets" },
@@ -329,6 +340,17 @@ static void ApplyBuiltinSpanish()
         { L"Title", L"Título" },
         { L"Author", L"Autor" },
         { L"Duration", L"Duración" },
+        { L"Artist", L"Artista" },
+        { L"Album", L"Álbum" },
+        { L"Genre", L"Género" },
+        { L"SampleRate", L"Frecuencia de muestreo" },
+        { L"Channels", L"Canales" },
+        { L"Bitrate", L"Tasa de bits" },
+        { L"VideoWidth", L"Ancho" },
+        { L"VideoHeight", L"Alto" },
+        { L"FrameRate", L"Fotogramas/s" },
+        { L"VideoBitrate", L"Tasa de bits de vídeo" },
+        { L"Comment", L"Comentario" },
         { L"Dimensions", L"Dimensiones" },
         { L"Pages", L"Páginas" },
     { L"Sheets", L"Hojas" },
@@ -1617,12 +1639,6 @@ static int PgoTrain()
     return ok ? 0 : 1;
 }
 
-static DWORD WINAPI WicWarmWorker(LPVOID)
-{
-    WicPrewarmCodecs();
-    return 0;
-}
-
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
 {
     if (cmdLine) {
@@ -1683,12 +1699,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR cmdLine, int)
     if (UpdateAutoDue()) UpdateStart(FALSE); /* throttled background check; never blocks startup */
     /* Hover on unless the user disabled it in Options (default is on). */
     HoverSetEnabled(g_settings.HoverCards);
-    /* Prewarm (yunhuaCN/QuickPeek, peekie): boot the PDF preview surrogate in
-       the background NOW, so the first PDF peek skips its start-up entirely. */
-    PdfWarm(); /* native renderer: no prevhost.exe needed for PDF */
-    /* Optional image codecs off the UI thread so the first Space is not the
-       first WIC CreateComponentEnumerator. */
-    QueueUserWorkItem(WicWarmWorker, nullptr, WT_EXECUTEDEFAULT);
+    /* Cold start: no PDF/WIC prewarm. Codecs initialize on first image/PDF use. */
     /* Viewer is created on first Space — not at startup. */
     TrimWorkingSet();
 

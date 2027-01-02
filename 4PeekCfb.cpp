@@ -261,9 +261,14 @@ static bool WordDocText(const Cfb& c, size_t maxChars, std::wstring& out)
 {
     std::vector<u8> word, table;
     if (!c.Stream(L"WordDocument", word) || word.size() < 64) return false;
-    if (R16(word.data()) != 0xA5EC) return false; /* FIB signature */
+    {
+        const u16 sig = R16(word.data());
+        /* 0xA5EC = Word 97+, 0xA5DC = Word 6/95 (piece table often still BIFF-like) */
+        if (sig != 0xA5EC && sig != 0xA5DC) return false;
+    }
     const u16 flags = R16(word.data() + 10);
-    if (flags & 0x8100u) return false; /* encrypted / obfuscated */
+    if (flags & 0x0100u) return false; /* fEncrypted */
+    if (flags & 0x8000u) return false; /* fObfuscated */
     const std::wstring tableName = (flags & 0x0200u) ? L"1Table" : L"0Table";
     if (!c.Stream(tableName, table, 32u << 20)) return false;
 
@@ -344,11 +349,13 @@ static void PptWalk(const u8* p, size_t n, size_t maxChars, std::wstring& out, b
         const u8* body = p + i + 8;
         if ((vi & 0x000F) == 0x000F) { /* container record: recurse */
             PptWalk(body, len, maxChars, out, first, depth + 1);
-        } else if (type == 0x0FA0 || type == 0x0FA8) { /* TextChars / TextBytes */
+        } else if (type == 0x0FA0 || type == 0x0FA8 || type == 0x0FD9) {
+            /* TextCharsAtom / TextBytesAtom / CString (often UTF-16) */
             std::wstring t;
             const size_t remaining = maxChars - out.size();
-            const size_t take = std::min<size_t>(len, remaining * (type == 0x0FA0 ? 2u : 1u));
-            if (type == 0x0FA0)
+            const bool wide = (type == 0x0FA0) || (type == 0x0FD9 && (len % 2) == 0);
+            const size_t take = std::min<size_t>(len, remaining * (wide ? 2u : 1u));
+            if (wide)
                 for (size_t k = 0; k + 2 <= take; k += 2) PutCfb(t, R16(body + k));
             else
                 Cp1252(t, body, take);

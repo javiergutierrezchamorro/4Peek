@@ -251,6 +251,36 @@ BOOL IsCoreImageExt(const WCHAR* path)
     return FALSE;
 }
 
+
+/* Audio / video: no native decode (no MF graph). Shell properties + thumbnail
+   (album art / poster frame) give an Explorer-like details card. */
+BOOL IsMediaPath(const WCHAR* path)
+{
+    const WCHAR* e = PathFindExtensionW(path);
+    if (!e || !e[0]) return FALSE;
+    static const WCHAR* med[] = {
+        /* audio */
+        L".mp3", L".wav", L".flac", L".m4a", L".aac", L".ogg", L".oga", L".opus",
+        L".wma", L".aiff", L".aif", L".aifc", L".mid", L".midi", L".ape", L".wv",
+        L".caf", L".amr", L".ac3", L".dts",
+        /* video */
+        L".mp4", L".m4v", L".mkv", L".avi", L".mov", L".wmv", L".webm", L".mpg",
+        L".mpeg", L".m2ts", L".mts", L".ts", L".3gp", L".3g2", L".flv", L".f4v",
+        L".vob", L".ogv", L".asf", L".rm", L".rmvb",
+        nullptr
+    };
+    static const ExtBucketIndex idx = [] {
+        size_t n = 0;
+        while (med[n]) ++n;
+        return ExtBucketIndex(med, n);
+    }();
+    const unsigned b = ExtBucket(e[1]);
+    const unsigned short stop = (unsigned short)(idx.begin[b] + idx.count[b]);
+    for (unsigned short k = idx.begin[b]; k < stop; ++k)
+        if (!_wcsicmp(e, med[idx.order[k]])) return TRUE;
+    return FALSE;
+}
+
 void WicPrewarmCodecs()
 {
     InitOnceExecuteOnce(&g_wicOnce, [](PINIT_ONCE, PVOID, PVOID*) -> BOOL {
@@ -259,22 +289,49 @@ void WicPrewarmCodecs()
     }, nullptr, nullptr);
 }
 
+/* Kind-from-extension: one PathFindExtension, then bucketed tables.
+   Image / font / pdf / text-ext share the same e; OOX and compound names
+   still need the full path (tar.gz, dbf.gz). */
 Kind DetectKind(const WCHAR* path)
 {
+    if (!path || !path[0]) return K_FALLBACK;
+
+    /* Compound extensions before PathFindExtension. */
+    const size_t pathLen = wcslen(path);
+    if ((pathLen >= 7 && !_wcsicmp(path + pathLen - 7, L".tar.gz")) ||
+        (pathLen >= 4 && !_wcsicmp(path + pathLen - 4, L".tgz")) ||
+        (pathLen >= 7 && !_wcsicmp(path + pathLen - 7, L".dbf.gz")) ||
+        (pathLen >= 9 && !_wcsicmp(path + pathLen - 9, L".dbf.gzip")))
+        return K_TEXT;
+
     const WCHAR* e = PathFindExtensionW(path);
     if (!e || !*e) return K_FALLBACK;
 
-    if (IsImageKindPath(path))
-        return K_IMAGE;
+    /* Images: core table + optional WIC (same as IsImageKindPath, e only). */
+    {
+        const ExtBucketIndex& idx = CoreImgIdx();
+        const unsigned b = ExtBucket(e[1]);
+        const unsigned short stop = (unsigned short)(idx.begin[b] + idx.count[b]);
+        for (unsigned short k = idx.begin[b]; k < stop; ++k)
+            if (!_wcsicmp(e, coreImg[idx.order[k]])) return K_IMAGE;
+        if (WicKnowsExt(e)) return K_IMAGE;
+    }
 
-    if (!_wcsicmp(e, L".otf") || !_wcsicmp(e, L".ttf") ||
-        !_wcsicmp(e, L".ttc") || !_wcsicmp(e, L".otc")) return K_FONT;
+    /* Fixed kind table (fonts, pdf, a few text aliases) — one bucket scan. */
+    static const struct { const WCHAR* ext; Kind k; } fixed[] = {
+        { L".otf", K_FONT }, { L".ttf", K_FONT }, { L".ttc", K_FONT }, { L".otc", K_FONT },
+        { L".pdf", K_PDF }, { L".ai", K_PDF }, /* Illustrator: PDF-compatible */
+        { L".lnk", K_TEXT }, { L".torrent", K_TEXT },
+        { L".xps", K_TEXT }, { L".oxps", K_TEXT },
+    };
+    static const ExtBucketIndex fixedIdx = [] {
+        const WCHAR* firsts[_countof(fixed)];
+        for (size_t i = 0; i < _countof(fixed); ++i) firsts[i] = fixed[i].ext;
+        return ExtBucketIndex(firsts, _countof(fixed));
+    }();
+    if (const auto* f = fixedIdx.Find(fixed, e))
+        return f->k;
 
-    if (!_wcsicmp(e, L".lnk") || !_wcsicmp(e, L".torrent")) return K_TEXT;
-
-    if (!_wcsicmp(e, L".pdf")) return K_PDF;
-    /* XPS/OXPS are OPC packages rendered by our reader (DocKindForPath) */
-    if (!_wcsicmp(e, L".xps") || !_wcsicmp(e, L".oxps")) return K_TEXT;
     if (IsZipListPath(path)) return K_FOLDER;
     if (OoxKindForPath(path) != OOX_NONE) return K_TEXT;
 
@@ -815,8 +872,8 @@ struct ShellThumbEntry {
     ULONGLONG tick;
     FILETIME written;       /* a modified file must not show its old picture */
 };
-/* 12 entries: enough for hover storms without holding 16 full bitmaps. */
-static ShellThumbEntry g_shellThumbLru[12] = {};
+/* 8 entries: hover storms covered without holding a dozen full thumbs. */
+static ShellThumbEntry g_shellThumbLru[PEEK_SHELL_THUMB_LRU] = {};
 static SRWLOCK g_shellThumbLock = SRWLOCK_INIT;
 
 static Gdiplus::Bitmap* ShellThumbLruGet(const WCHAR* path, int edge)
@@ -1854,7 +1911,7 @@ static BOOL LoadImageFileInternal(const WCHAR* path, Gdiplus::Bitmap** out,
 
     /* GIF: keep all frames so the viewer can animate (QuickPeek/Peekie).
        Scale only monsters — animating requires the untouched bitmap, and the
-       frame size is capped to bound decoded memory (8 MP ≈ 32 MB RGBA). */
+       frame size is capped to bound decoded memory (6 MP ≈ 24 MB RGBA). */
     if (e && !_wcsicmp(e, L".gif")) {
         GdiplusEnsure();
         WCHAR lp[LONG_PATH];
@@ -1866,11 +1923,14 @@ static BOOL LoadImageFileInternal(const WCHAR* path, Gdiplus::Bitmap** out,
         }
         if (full && full->GetLastStatus() == Gdiplus::Ok) {
             const UINT fw = full->GetWidth(), fh = full->GetHeight();
-            if (fw > 0 && fh > 0 && (ULONGLONG)fw * (ULONGLONG)fh <= 8000000ull) {
+            if (fw > 0 && fh > 0 && (ULONGLONG)fw * (ULONGLONG)fh <= PEEK_GIF_MAX_PIXELS) {
                 *out = full;
                 return TRUE;
             }
+            /* Oversized GIF: keep frame 0 scaled to maxEdge instead of failing. */
             delete full;
+            if (WicLoadScaled(path, out, maxEdge, orientOut)) return TRUE;
+            if (GdipLoadScaled(path, out, maxEdge)) return TRUE;
         } else {
             delete full;
         }
@@ -1938,7 +1998,7 @@ BOOL IsZipListPath(const WCHAR* path)
         L".3mf", L".kra", L".ora", L".sketch", L".zipx", L".odb",
         L".iso", L".chm",   /* own lister walkers (ISO9660/Joliet, ITSF/PMGL) */
         /* OOXML packages we do not fully render — package listing is free */
-        L".vsdx", L".vsdm", L".vstx", L".vstm",
+        L".vsdx", L".vsdm", L".vstx", L".vstm", L".xlsb", L".thmx",
         nullptr
     };
     const WCHAR* e = PathFindExtensionW(path);
@@ -1961,7 +2021,7 @@ BOOL IsSheetPath(const WCHAR* path)
     if (!path || !path[0]) return FALSE;
     static const WCHAR* exts[] = {
         L".xlsx", L".xlsm", L".xltx", L".xltm", L".xlam",
-        L".xls", L".xlt", L".ods", L".ots", L".fods", L".csv", L".tsv", L".tab", L".psv", L".dsv",
+        L".xls", L".xlt", L".xla", L".ods", L".ots", L".fods", L".sxc", L".stc", L".csv", L".tsv", L".tab", L".psv", L".dsv",
         L".dbf", L".accdb", L".mdb", L".ndjson", L".jsonl", L".json",
         L".sqlite", L".sqlite3", L".db", L".db3",
         L".slk", L".dif", nullptr
@@ -1990,7 +2050,8 @@ int DocKindForPath(const WCHAR* path)
     static const struct { const WCHAR* ext; int k; } t[] = {
         { L".docx", DOC_DOCX }, { L".docm", DOC_DOCX }, { L".dotx", DOC_DOCX }, { L".dotm", DOC_DOCX },
         { L".odt", DOC_ODT }, { L".ott", DOC_ODT }, { L".fodt", DOC_ODT }, { L".odm", DOC_ODT }, { L".oth", DOC_ODT },
-        { L".odp", DOC_ODP }, { L".otp", DOC_ODP },
+        { L".odp", DOC_ODP }, { L".otp", DOC_ODP }, { L".fodp", DOC_ODP },
+        { L".sxw", DOC_ODT }, { L".stw", DOC_ODT }, { L".sxi", DOC_ODP }, { L".sti", DOC_ODP },
         { L".rtf", DOC_RTF }, { L".md", DOC_MD }, { L".markdown", DOC_MD },
         { L".mdown", DOC_MD }, { L".mkd", DOC_MD }, { L".mkdn", DOC_MD }, { L".fb2", DOC_FB2 },
         { L".doc", DOC_WORD97 }, { L".dot", DOC_WORD97 },
@@ -2041,10 +2102,15 @@ OoxKind OoxKindForPath(const WCHAR* path)
         { L".odg", OOX_ODF_SLIDES }, { L".otg", OOX_ODF_SLIDES }, /* drawings: pages */
         { L".fodt", OOX_ODF_TEXT },  { L".fods", OOX_ODF_SHEET },  /* flat XML variants */
         { L".fodp", OOX_ODF_SLIDES },{ L".fodg", OOX_ODF_SLIDES },
+        /* OpenOffice.org 1.x / StarOffice: same content.xml layout */
+        { L".sxw", OOX_ODF_TEXT },   { L".stw", OOX_ODF_TEXT },   { L".sxg", OOX_ODF_TEXT },
+        { L".sxc", OOX_ODF_SHEET },  { L".stc", OOX_ODF_SHEET },
+        { L".sxi", OOX_ODF_SLIDES }, { L".sti", OOX_ODF_SLIDES },
+        { L".sxd", OOX_ODF_SLIDES }, { L".std", OOX_ODF_SLIDES },
         { L".epub", OOX_EPUB },
-        { L".ppt", OOX_PPT }, { L".pps", OOX_PPT }, { L".pot", OOX_PPT },
-        { L".xls", OOX_XLS }, { L".xlt", OOX_XLS },
-        { L".doc", OOX_DOC },
+        { L".ppt", OOX_PPT }, { L".pps", OOX_PPT }, { L".pot", OOX_PPT }, { L".ppa", OOX_PPT },
+        { L".xls", OOX_XLS }, { L".xlt", OOX_XLS }, { L".xla", OOX_XLS },
+        { L".doc", OOX_DOC }, { L".dot", OOX_DOC },
         { L".msg", OOX_MSG },
         { L".csv", OOX_CSV }, { L".tsv", OOX_CSV }, { L".tab", OOX_CSV }, { L".psv", OOX_CSV }, { L".dsv", OOX_CSV },
         { L".slk", OOX_CSV }, { L".dif", OOX_CSV },
@@ -2766,7 +2832,7 @@ struct DocCached {
     ULONGLONG size = 0, stamp = 0;
     int pageTw = 0, marTw = 0;
 };
-static DocCached g_docCache[3];
+static DocCached g_docCache[PEEK_DOC_CACHE_SLOTS];
 static unsigned g_docCacheNext = 0;
 static SRWLOCK g_docCacheLock = SRWLOCK_INIT;
 
@@ -2847,9 +2913,8 @@ BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marT
     if (!*out) return FALSE;
     memcpy(*out, rtf.c_str(), rtf.size() + 1);
     *n = rtf.size();
-    /* Cache only modest RTF (≤8 MiB): three slots of huge decks blow the
-       working set; the file on disk is still a cold load away. */
-    if (stamped && rtf.size() <= (8u << 20)) {
+    /* Cache only modest RTF (≤4 MiB): three slots stay under ~12 MiB total. */
+    if (stamped && rtf.size() <= PEEK_DOC_RTF_CACHE_MAX) {
         try {
             DocCached c;
             c.path = path; c.size = fileSize; c.stamp = fileStamp;
@@ -2861,7 +2926,7 @@ BOOL LoadDocRtf(const WCHAR* path, char** out, size_t* n, int* pageTw, int* marT
             }
             c.rtf.swap(rtf);
             AcquireSRWLockExclusive(&g_docCacheLock);
-            g_docCache[g_docCacheNext++ % 3] = std::move(c);
+            g_docCache[g_docCacheNext++ % PEEK_DOC_CACHE_SLOTS] = std::move(c);
             ReleaseSRWLockExclusive(&g_docCacheLock);
         } catch (...) { }
     }
@@ -3207,11 +3272,22 @@ void ReadFileDetails(const WCHAR* path, FileDetails* d, const FileMeta* meta)
 
     /* Explorer "Details" properties, when the type has them */
     static const struct { const WCHAR* name; const WCHAR* key; } pr[] = {
-        { L"System.Title",              L"Title" },
-        { L"System.Author",             L"Author" },
-        { L"System.Media.Duration",     L"Duration" },
-        { L"System.Image.Dimensions",   L"Dimensions" },
-        { L"System.Document.PageCount", L"Pages" },
+        { L"System.Title",                  L"Title" },
+        { L"System.Author",                 L"Author" },
+        { L"System.Media.Duration",         L"Duration" },
+        { L"System.Music.Artist",           L"Artist" },
+        { L"System.Music.AlbumTitle",       L"Album" },
+        { L"System.Music.Genre",            L"Genre" },
+        { L"System.Audio.SampleRate",       L"SampleRate" },
+        { L"System.Audio.ChannelCount",     L"Channels" },
+        { L"System.Audio.EncodingBitrate",  L"Bitrate" },
+        { L"System.Video.FrameWidth",       L"VideoWidth" },
+        { L"System.Video.FrameHeight",      L"VideoHeight" },
+        { L"System.Video.FrameRate",        L"FrameRate" },
+        { L"System.Video.EncodingBitrate",  L"VideoBitrate" },
+        { L"System.Image.Dimensions",       L"Dimensions" },
+        { L"System.Document.PageCount",     L"Pages" },
+        { L"System.Comment",                L"Comment" },
     };
     IShellItem2* psi = nullptr;
     if (FAILED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&psi))) || !psi) return;

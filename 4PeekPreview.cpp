@@ -241,27 +241,9 @@ static void RememberWarmed(REFCLSID clsid)
 
 void PreviewWarm(const WCHAR* path)
 {
-    if (!path || !path[0]) return;
-    WCHAR clsidStr[64];
-    if (!GetPreviewHandlerClsid(path, clsidStr, _countof(clsidStr))) return;
-    CLSID clsid;
-    if (FAILED(CLSIDFromString(clsidStr, &clsid))) return;
-    /* Already warmed this handler type this session — skip. */
-    if (AlreadyWarmed(clsid)) return;
-    if (InterlockedCompareExchange(&g_warmBusy, 1, 0) != 0)
-        return; /* one warm-up running: the next navigation retries */
-    WarmJob* j = (WarmJob*)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(WarmJob));
-    if (!j) { InterlockedExchange(&g_warmBusy, 0); return; }
-    j->clsid = clsid;
-    j->gen = InterlockedIncrement(&g_warmGen);
-    if (!QueueUserWorkItem(WarmWorker, j, WT_EXECUTEDEFAULT)) {
-        HeapFree(GetProcessHeap(), 0, j);
-        InterlockedExchange(&g_warmBusy, 0); /* never run it here — UI thread */
-        return;
-    }
-    /* Completion is reported to the UI thread. A failed surrogate activation
-       must remain retryable; merely queueing this work is not success. */
-    g_warmClsid = clsid;
+    /* No-op since 1.75: the handler host STA CoCreateInstance on OPEN is the
+       only path. A separate warm worker raced with OPEN and blocked F4 start. */
+    (void)path;
 }
 
 void PreviewWarmComplete(BOOL success, LONG gen)
@@ -272,7 +254,7 @@ void PreviewWarmComplete(BOOL success, LONG gen)
 
 BOOL PreviewWarmPending()
 {
-    return g_warmBusy != 0;
+    return FALSE; /* warm path retired */
 }
 
 /* ---------- handler host thread ----------

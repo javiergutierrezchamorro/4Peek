@@ -46,7 +46,18 @@ struct RtfOut {
         return (int)colors.size();
     }
     static void Esc(std::string& o, const std::wstring& t) {
-        for (wchar_t c : t) {
+        const size_t n = t.size();
+        for (size_t i = 0; i < n;) {
+            size_t j = i; /* plain ASCII goes in one block, not char by char */
+            while (j < n && t[j] >= 32 && t[j] < 127 && t[j] != L'\\' && t[j] != L'{' && t[j] != L'}') ++j;
+            if (j > i) {
+                const size_t at = o.size();
+                o.resize(at + (j - i));
+                char* d = &o[at];
+                while (i < j) *d++ = (char)t[i++];
+            }
+            if (i >= n) break;
+            const wchar_t c = t[i++];
             if (c == L'\n') o += "\\line ";           /* paragraphs stay paragraphs */
             else RtfEsc(o, c); /* shared unicode/brace/tab escape (4PeekRtfOut.h) */
         }
@@ -68,23 +79,42 @@ struct RtfOut {
         if (p.shade >= 0) Num("\\highlight", Color(p.shade));
         body += ' ';
     }
-    void Run(const RStyle& c, const std::wstring& t) {
+    void Run(const RStyle& c, const std::wstring& t) { RunTo(body, c, t); }
+
+    /* Word splits one sentence into many runs with the same look (spell check,
+       revision ids): they are merged into a single group, so RichEdit parses
+       and stores far fewer of them */
+    std::string head, lastHead;
+    const std::string* lastOut = nullptr;
+    size_t lastAt = 0, lastEnd = 0;
+    void RunTo(std::string& o, const RStyle& c, const std::wstring& t) {
         if (t.empty()) return;
-        body += '{';
-        Num("\\f", Font(c.font));
-        Num("\\fs", c.size > 0 ? c.size : 22);
-        if (c.b == 1) body += "\\b";
-        if (c.i == 1) body += "\\i";
-        if (c.u == 1) body += "\\ul";
-        if (c.s == 1) body += "\\strike";
-        if (c.caps == 1) body += "\\caps";
-        if (c.vert == 1) body += "\\super";
-        if (c.vert == 2) body += "\\sub";
-        if (c.color >= 0) Num("\\cf", Color(c.color));
-        if (c.high >= 0) Num("\\highlight", Color(c.high));
-        body += ' ';
-        Esc(body, t);
-        body += '}';
+        head.assign(1, '{');
+        RtfNum(head, "\\f", Font(c.font));
+        RtfNum(head, "\\fs", c.size > 0 ? c.size : 22);
+        if (c.b == 1) head += "\\b";
+        if (c.i == 1) head += "\\i";
+        if (c.u == 1) head += "\\ul";
+        if (c.s == 1) head += "\\strike";
+        if (c.caps == 1) head += "\\caps";
+        if (c.vert == 1) head += "\\super";
+        if (c.vert == 2) head += "\\sub";
+        if (c.color >= 0) RtfNum(head, "\\cf", Color(c.color));
+        if (c.high >= 0) RtfNum(head, "\\highlight", Color(c.high));
+        head += ' ';
+        /* self-checking: same buffer, nothing appended since, same header */
+        if (lastOut == &o && o.size() == lastEnd && lastEnd > lastAt && o.back() == '}' &&
+            head == lastHead && !o.compare(lastAt, head.size(), head)) {
+            o.pop_back();
+        } else {
+            lastAt = o.size();
+            o += head;
+            lastHead = head;
+            lastOut = &o;
+        }
+        Esc(o, t);
+        o += '}';
+        lastEnd = o.size();
     }
     /* png / jpeg after re-encoding (EMF/WMF/TIFF arrive via g_officeShrink,
        the same path the DOC/PPT converters use); size in twips */
@@ -153,6 +183,12 @@ struct RtfOut {
             o += ';';
         }
         o += "}";
+        size_t need = o.size() + body.size() + 8; /* one allocation for the copy */
+        for (const Ref& f : refs) {
+            const PicJobs::Job& j = pj.jobs[(size_t)f.job];
+            need += (j.ok ? j.out : j.src).size() * 2 + 96;
+        }
+        o.reserve(std::min<size_t>(need, body.size() + (17u << 20)));
         PicJobs::Splice(o, body, [&](size_t k) {
             if (k >= refs.size()) return;
             const PicJobs::Job& j = pj.jobs[(size_t)refs[k].job];
@@ -426,16 +462,24 @@ static bool DocxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw)
         if (ilvl < 0) ilvl = sl < 0 ? 0 : sl;
     };
 
+    /* a text box nests w:p inside w:p: park the anchoring paragraph */
+    struct Held {
+        std::string para, pStyleId;
+        RStyle pst, rst, direct;
+        int numId, ilvl;
+        bool styled, inRun, inHyperlink;
+    };
+    std::vector<Held> held;
+    int depth = 0;
+    std::wstring run;
+
     Xml x(doc); Tok t;
     while (x.Next(t) && r.body.size() + para.size() < (24u << 20) && parasOut < 6000) {
         if (!t.tag) {
             if (inText && !skip && !inDel) {
-                std::wstring w;
-                Decode(w, t.s, t.n);
-                std::string keep; keep.swap(r.body);
-                r.Run(rst, w);
-                para += r.body;
-                r.body.swap(keep);
+                run.clear(); /* keeps its capacity: no allocation per text node */
+                Decode(run, t.s, t.n);
+                r.RunTo(para, rst, run);
             }
             continue;
         }
@@ -444,8 +488,13 @@ static bool DocxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw)
         if (skip) continue;
         const bool open = !t.close;
         if (n == "p") {
-            if (open) { para.clear(); pStyleId.clear(); direct = RStyle(); numId = ilvl = -1; styled = false; }
-            if (open && !t.empty) continue;
+            if (open) {
+                if (depth > 0 && held.size() < 16)
+                    held.push_back({ para, pStyleId, pst, rst, direct, numId, ilvl, styled, inRun, inHyperlink });
+                para.clear(); pStyleId.clear(); direct = RStyle(); numId = ilvl = -1; styled = false;
+            }
+            if (open && !t.empty) { ++depth; continue; }
+            if (!open && depth > 0) --depth;
             paraStyle();
             RStyle p = pst;
             std::wstring label;
@@ -501,6 +550,14 @@ static bool DocxRtf(Zip& z, std::string& rtf, int* pageTw, int* marTw)
                     rows.back().back().rtf += s;
                 }
                 r.body.resize(paraStart);
+            }
+            if (depth > 0 && !held.empty() && held.size() >= (size_t)depth) {
+                Held& h = held.back();
+                para = std::move(h.para); pStyleId = std::move(h.pStyleId);
+                pst = h.pst; rst = h.rst; direct = h.direct;
+                numId = h.numId; ilvl = h.ilvl;
+                styled = h.styled; inRun = h.inRun; inHyperlink = h.inHyperlink;
+                held.pop_back();
             }
         }
         else if (n == "pPr") inPPr = open && !t.empty;
@@ -594,7 +651,8 @@ static void OdfProp(const Tok& t, OStyle& o)
 {
     RStyle& s = o.st;
     std::string v;
-    if (t.name == "text-properties") {
+    const bool legacy = t.name == "properties"; /* OpenOffice.org 1.x */
+    if (t.name == "text-properties" || legacy) {
         if (!(v = Attr(t, "fo:font-weight")).empty()) s.b = v == "bold" || atoi(v.c_str()) >= 600;
         if (!(v = Attr(t, "fo:font-style")).empty()) s.i = v != "normal";
         if (!(v = Attr(t, "style:text-underline-style")).empty()) s.u = v != "none";
@@ -610,7 +668,8 @@ static void OdfProp(const Tok& t, OStyle& o)
             if (v[0] == '\'') v = v.substr(1, v.size() - 2);
             s.font = Wide(v);
         }
-    } else if (t.name == "paragraph-properties") {
+    }
+    if (t.name == "paragraph-properties" || legacy) {
         if (!(v = Attr(t, "fo:text-align")).empty())
             s.jc = v == "center" ? 1 : v == "end" || v == "right" ? 2 : v == "justify" ? 3 : 0;
         s.li = Twips(Attr(t, "fo:margin-left"));
@@ -630,8 +689,10 @@ static void OdfProp(const Tok& t, OStyle& o)
         }
         if (!(v = Attr(t, "fo:background-color")).empty()) s.shade = HexRgb(v);
         if (Attr(t, "fo:break-before") == "page") s.brk = 1;
-    } else if (t.name == "table-column-properties") {
-        o.colW = Twips(Attr(t, "style:column-width"));
+    }
+    if (t.name == "table-column-properties" || legacy) {
+        const int w = Twips(Attr(t, "style:column-width"));
+        if (w != RStyle::NOVAL) o.colW = w;
     }
 }
 
@@ -699,12 +760,26 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
     char frameCls = 0; /* presentation:class: 'T' title, 'S' subtitle */
     bool inBody = false, inPara = false, bullet = false;
     size_t paraAt = 0;
+    std::vector<std::vector<RStyle>> outer; /* paragraphs around a nested one */
+    std::wstring notes, cite;
+    bool inNote = false, inCite = false;
     Xml x(doc); Tok t;
     while (x.Next(t) && r.body.size() < (24u << 20) && paras < 6000) {
         if (!t.tag) {
+            if (inNote) {
+                if (!skip && notes.size() < 65536) Decode(notes, t.s, t.n);
+                continue;
+            }
             if (inPara && !skip && !spans.empty()) {
                 std::wstring w;
                 Decode(w, t.s, t.n);
+                if (inCite) {
+                    cite = w;
+                    RStyle up = spans.back();
+                    up.vert = 1;
+                    r.Run(up, w);
+                    continue;
+                }
                 if (!marker.empty() && !w.empty()) { r.Run(spans.back(), marker); marker.clear(); }
                 r.Run(spans.back(), w);
             }
@@ -714,8 +789,18 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
         const bool open = !t.close;
         if (n == "body") inBody = open;
         if (!inBody) continue;
-        if (n == "annotation" || n == "tracked-changes") { if (!t.empty) skip += open ? 1 : -1; continue; }
+        if (n == "annotation" || n == "tracked-changes" || n == "binary-data") {
+            if (!t.empty) skip += open ? 1 : -1;
+            continue;
+        }
         if (skip) continue;
+        if (n == "note-citation") { inCite = open && !t.empty; continue; }
+        if (n == "note-body" && !t.empty) {
+            inNote = open;
+            if (open && notes.size() < 65536) { notes += L"\n[" + cite + L"] "; cite.clear(); }
+            continue;
+        }
+        if (inNote) continue;
         if (n == "page" && open && pagesTotal > 1) {
             /* slide header: "n / total" over a rule, same look as the PPTX view */
             ++pageIdx;
@@ -727,6 +812,17 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
         }
         if (n == "page" && open) slideAt = r.body.size();
         if (n == "p" || n == "h") {
+            if (open && inPara) { /* text box anchored inside a paragraph */
+                if (t.empty) continue;
+                r.body += "\\par\n";
+                if (!tables.empty()) {
+                    auto& rows = tables.back().rows;
+                    if (!rows.empty() && !rows.back().empty()) rows.back().back().rtf += r.body.substr(paraAt);
+                    r.body.resize(paraAt);
+                }
+                outer.push_back(spans);
+                inPara = false;
+            }
             if (open) {
                 RStyle p = defs.st;
                 if (n == "h") {
@@ -783,6 +879,14 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
                     auto& rows = tables.back().rows;
                     if (!rows.empty() && !rows.back().empty()) rows.back().back().rtf += r.body.substr(paraAt);
                     r.body.resize(paraAt);
+                }
+                if (!open && !outer.empty()) { /* resume the anchoring paragraph */
+                    spans = std::move(outer.back());
+                    outer.pop_back();
+                    paraAt = r.body.size();
+                    r.Para(spans.front());
+                    if (!tables.empty()) r.body += "\\intbl ";
+                    inPara = true;
                 }
             }
         }
@@ -853,6 +957,20 @@ static bool OdtRtf(const std::string& styleDoc, const std::string& doc, Zip* z, 
             tables.back().rows.back().push_back(c);
         }
     }
+    if (!notes.empty()) {
+        RStyle p = defs.st;
+        p.size = 18;
+        size_t at = 1; /* notes starts with a newline */
+        r.body += "\\pard\\sb240\\brdrt\\brdrs\\brdrw10\\par\n";
+        while (at < notes.size()) {
+            size_t end = notes.find(L'\n', at);
+            if (end == std::wstring::npos) end = notes.size();
+            r.Para(p);
+            r.Run(p, notes.substr(at, end - at));
+            r.body += "\\par\n";
+            at = end + 1;
+        }
+    }
     rtf = r.Finish();
     *pageTw = pw; *marTw = ml;
     return true;
@@ -867,7 +985,7 @@ static bool Fb2Rtf(const std::string& d, std::string& rtf)
     RStyle base; base.size = 23;
     int title = 0, bold = 0, ital = 0, skip = 0;
     bool inP = false;
-    while (x.Next(t) && r.body.size() < (8u << 20)) {
+    while (x.Next(t) && r.body.size() < (4u << 20)) {
         if (!t.tag) {
             if (inP && !skip) {
                 std::wstring w; Decode(w, t.s, t.n);
@@ -912,7 +1030,16 @@ static void MdInline(RtfOut& r, RStyle st, const std::wstring& s)
         else if ((c == L'*' || c == L'_') && i + 1 < s.size() && s[i + 1] == c) { flush(); st.b = st.b == 1 ? 0 : 1; ++i; }
         else if (c == L'*') { flush(); st.i = st.i == 1 ? 0 : 1; }
         else if (c == L'~' && i + 1 < s.size() && s[i + 1] == L'~') { flush(); st.s = st.s == 1 ? 0 : 1; ++i; }
-        else if (c == L'[') { /* [text](url) -> underlined text */
+        else if (c == L'!' && i + 1 < s.size() && s[i + 1] == L'[') {
+            /* ![alt](url) — show alt text in italics, no network fetch */
+            const size_t close = s.find(L"](", i + 2);
+            const size_t end = close == std::wstring::npos ? close : s.find(L')', close);
+            if (end == std::wstring::npos) { run += c; continue; }
+            flush();
+            RStyle im = st; im.i = 1; im.color = 0x59636E;
+            r.Run(im, s.substr(i + 2, close - (i + 2)));
+            i = end;
+        } else if (c == L'[') { /* [text](url) -> underlined text */
             const size_t close = s.find(L"](", i), end = close == std::wstring::npos ? close : s.find(L')', close);
             if (end == std::wstring::npos) { run += c; continue; }
             flush();
@@ -956,7 +1083,7 @@ static bool MarkdownRtf(const std::string& d, std::string& rtf)
         para(p, base, L"", pending);
         pending.clear();
     };
-    for (size_t at = 0; at < all.size() && r.body.size() < (8u << 20);) {
+    for (size_t at = 0; at < all.size() && r.body.size() < (4u << 20);) {
         size_t nl = all.find(L'\n', at);
         if (nl == std::wstring::npos) nl = all.size();
         const std::wstring line = all.substr(at, nl - at);

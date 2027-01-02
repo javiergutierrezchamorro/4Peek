@@ -290,9 +290,13 @@ static bool WordRtf(const Cfb& c, std::string& out, int* pageTw, int* marTw)
 {
     std::vector<u8> word, table, data;
     if (!c.Stream(L"WordDocument", word, 48u << 20) || word.size() < 256) return false;
-    if (R16(word.data()) != 0xA5EC) return false;
+    {
+        const u16 sig = R16(word.data());
+        if (sig != 0xA5EC && sig != 0xA5DC) return false;
+    }
     const u16 flags = R16(word.data() + 10);
-    if (flags & 0x8100u) return false; /* encrypted / obfuscated */
+    if (flags & 0x0100u) return false; /* fEncrypted */
+    if (flags & 0x8000u) return false; /* fObfuscated */
     if (!c.Stream((flags & 0x0200u) ? L"1Table" : L"0Table", table, 32u << 20)) return false;
     c.Stream(L"Data", data, 48u << 20);
 

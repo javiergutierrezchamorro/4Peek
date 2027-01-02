@@ -8,6 +8,7 @@
  * styled painter restarts marker state at every line, so nothing leaks.
  */
 #include "4PeekOoxml.h"
+#include "4PeekLimits.h"
 #include "4PeekRtfOut.h"
 #include <string.h>
 #include <stdlib.h>
@@ -478,6 +479,12 @@ static void Put(std::wstring& o, u32 c)
 static void Decode(std::wstring& o, const char* s, size_t n)
 {
     for (size_t i = 0; i < n;) {
+        size_t j = i; /* most text is printable ASCII: append it in one block */
+        while (j < n && (u8)s[j] >= 0x20 && (u8)s[j] < 0x80 && s[j] != '&') ++j;
+        if (j > i) {
+            o.append(s + i, s + j);
+            if ((i = j) >= n) break;
+        }
         u32 c = (u8)s[i++];
         if (c == '&') {
             const char* z = (const char*)memchr(s + i, ';', std::min<size_t>(n - i, 10));
@@ -754,7 +761,7 @@ static bool Docx(Zip& z, size_t maxChars, std::wstring& out)
             para.clear(); head = 0; level = -1;
         }
         else if (n == "tc") { row.push_back(cell); cell.clear(); }
-        else if (n == "tr") { if (grid.size() < 2000) grid.push_back(row); row.clear(); }
+        else if (n == "tr") { if (grid.size() < PEEK_SHEET_MAX_ROWS) grid.push_back(row); row.clear(); }
         else if (n == "tbl" && tables && !--tables) {
             EmitGrid(out, grid, maxChars, false, false);
             out += L'\n';
@@ -766,7 +773,7 @@ static bool Docx(Zip& z, size_t maxChars, std::wstring& out)
 
 /* ---------- Excel ---------- */
 
-static const size_t MAX_ROWS = 2000, MAX_COLS = 60;
+static const size_t MAX_ROWS = PEEK_SHEET_MAX_ROWS, MAX_COLS = PEEK_SHEET_MAX_COLS;
 
 /* serial day -> y/m/d (days_from_civil inverse) */
 static void Date(double v, std::wstring& o)
@@ -836,18 +843,30 @@ static bool XlsxGrid(Zip& z, OoxSheet& s)
         }
     }
     std::vector<bool> dates;
+    std::vector<signed char> pct; /* per xf: decimals of a % format, -1 = none */
     {
         const std::string s2 = z.Part("xl/styles.xml", 4u << 20);
         Xml x(s2); std::vector<int> own; bool xfs = false;
+        std::unordered_map<int, int> ownPct;
         while (x.Next(t)) {
             if (!t.tag) continue;
             if (t.name == "cellXfs") xfs = !t.close;
             else if (t.name == "numFmt" && !t.close) {
-                if (IsDateFormat(Attr(t, "formatCode"))) own.push_back(atoi(Attr(t, "numFmtId").c_str()));
+                const std::string code = Attr(t, "formatCode");
+                if (IsDateFormat(code)) own.push_back(atoi(Attr(t, "numFmtId").c_str()));
+                else if (code.find('%') != std::string::npos) {
+                    int dec = 0;
+                    size_t at = code.find('.');
+                    if (at != std::string::npos)
+                        while (++at < code.size() && (code[at] == '0' || code[at] == '#') && dec < 9) ++dec;
+                    ownPct[atoi(Attr(t, "numFmtId").c_str())] = dec;
+                }
             } else if (xfs && t.name == "xf" && !t.close) {
                 const int id = atoi(Attr(t, "numFmtId").c_str());
                 dates.push_back((id >= 14 && id <= 22) || (id >= 45 && id <= 47) ||
                                 std::find(own.begin(), own.end(), id) != own.end());
+                const auto p = ownPct.find(id);
+                pct.push_back((signed char)(id == 9 ? 0 : id == 10 ? 2 : p != ownPct.end() ? p->second : -1));
             }
         }
     }
@@ -893,7 +912,9 @@ static bool XlsxGrid(Zip& z, OoxSheet& s)
                 else if (type.empty() || type == "n") {
                     const double d = wcstod(val.c_str(), nullptr);
                     if (style < dates.size() && dates[style] && d >= 0 && d < 2958466) Date(d, cellv);
-                    else if (val.find(L'.') != std::wstring::npos) {
+                    else if (style < pct.size() && pct[style] >= 0 && std::isfinite(d) && std::fabs(d) < 1e12) {
+                        wchar_t b[48]; swprintf(b, 48, L"%.*f%%", (int)pct[style], d * 100.0); cellv = b;
+                    } else if (val.find(L'.') != std::wstring::npos) {
                         wchar_t b[40]; swprintf(b, 40, L"%.10g", d); cellv = b;
                     } else cellv = val;
                 } else cellv = val;
@@ -1031,9 +1052,17 @@ static bool OdfText(const std::string& doc, bool slides, size_t maxChars, std::w
             continue;
         }
         const std::string& n = t.name;
-        if (n == "annotation" || n == "tracked-changes") { if (!t.empty) skip += t.close ? -1 : 1; continue; }
+        /* notes nest paragraphs inside a paragraph; binary-data is the
+           base64 of flat-ODF pictures */
+        if (n == "annotation" || n == "tracked-changes" || n == "note-body" || n == "binary-data") {
+            if (!t.empty) skip += t.close ? -1 : 1;
+            continue;
+        }
         if (skip) continue;
         if (!t.close) {
+            if (text && n == "s") para.append(std::max(1, std::min(200, atoi(Attr(t, "text:c").c_str()))), L' ');
+            else if (text && n == "tab") para += L"    ";
+            else if (text && n == "line-break") para += L' ';
             if (n == "p" && !t.empty) text = true;
             else if (n == "h" && !t.empty) {
                 text = true;
@@ -1083,7 +1112,7 @@ static bool OdfText(const std::string& doc, bool slides, size_t maxChars, std::w
             cellv = false;
         }
         else if (n == "table-row") {
-            if (tables && !row.empty() && grid.size() < 2000) grid.push_back(row);
+            if (tables && !row.empty() && grid.size() < MAX_ROWS) grid.push_back(row);
             row.clear();
         }
         else if (n == "table" && tables && !--tables) {
@@ -1107,14 +1136,23 @@ static bool OdfSheet(const std::string& doc, OoxSheet& s)
     std::string vtype, vnum, vdate, vbool;
     int repCell = 0, repRow = 0; /* repeat attrs live on the OPEN tag only */
     bool cellv = false, inTable = false;
-    int sheets = 0;
+    int sheets = 0, skip = 0;
     while (x.Next(t)) {
         const std::string& n = t.name;
         if (!t.tag) {
-            if (cellv) Decode(cell, t.s, t.n);
+            if (cellv && !skip) Decode(cell, t.s, t.n);
             continue;
         }
+        /* cell comments (author, date, text) are not cell content */
+        if (n == "annotation" || n == "binary-data") {
+            if (!t.empty) skip += t.close ? -1 : 1;
+            continue;
+        }
+        if (skip) continue;
         if (!t.close) {
+            if (cellv && (n == "s" || n == "tab" || n == "line-break"))
+                cell.append(n == "s" ? std::max(1, std::min(200, atoi(Attr(t, "text:c").c_str()))) : 1, L' ');
+            else if (cellv && n == "p" && !cell.empty()) cell += L' '; /* multi-line cell */
             if (n == "table" && !inTable && s.names.size() >= 16) return sheets > 0;
             if (n == "table" && !inTable) {
                 inTable = true;
@@ -1155,7 +1193,12 @@ static bool OdfSheet(const std::string& doc, OoxSheet& s)
             if (cellv && vtype == "float" && !vnum.empty()) v.assign(vnum.begin(), vnum.end());
             else if (cellv && vtype == "date" && !vdate.empty()) IsoDate(v, vdate);
             else if (cellv && vtype == "boolean") v = vbool == "true" ? L"TRUE" : L"FALSE";
-            else if (cellv && vtype == "percentage" && !vnum.empty()) { v.assign(vnum.begin(), vnum.end()); v += L'%'; }
+            else if (cellv && vtype == "percentage" && cell.empty() && !vnum.empty()) {
+                /* the stored value is a fraction (0.25); prefer the shown text */
+                wchar_t b[40];
+                swprintf(b, 40, L"%.10g%%", strtod(vnum.c_str(), nullptr) * 100.0);
+                v = b;
+            }
             else { v = cell; if (v.size() > 1024) v.resize(1024); }
             int rep = repCell; /* the close tag carries no attributes */
             if (v.empty()) rep = std::min(rep, 1);
@@ -3382,7 +3425,11 @@ bool OoxSqliteToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet&
                     if (row.size() > 64) row.resize(64);
                     if (t.ipk >= 0 && t.ipk < (int)row.size() && row[t.ipk].empty() && rowid > 0)
                         row[t.ipk] = std::to_wstring(rowid);
-                    g.push_back(std::move(row));
+                    /* Skip fully empty data rows (avoids a blank line under column names). */
+                    bool any = false;
+                    for (const auto& c : row) { if (!c.empty()) { any = true; break; } }
+                    if (any || g.size() == 1)
+                        g.push_back(std::move(row));
                 }
                 return g.size() < 401; /* header + 400 rows */
             };
@@ -3887,7 +3934,8 @@ bool OoxToRtf(OoxRead read, void* ctx, unsigned long long size, int doc,
         if (!size || size > (24u << 20)) return false;
         std::string d((size_t)size, 0);
         if (!read(ctx, 0, d.data(), d.size())) return false;
-        if (doc == DOC_ODT) return OdtRtf(std::string(), d, nullptr, rtf, pageTw, marTw, false);
+        if (doc == DOC_ODT || doc == DOC_ODP) /* flat .fodt / .fodp */
+            return OdtRtf(std::string(), d, nullptr, rtf, pageTw, marTw, doc == DOC_ODP);
         if (doc == DOC_FB2) return Fb2Rtf(d, rtf);
         if (doc == DOC_MD) return MarkdownRtf(d, rtf);
         if (d.compare(0, 5, "{\\rtf")) return false;
@@ -4208,7 +4256,7 @@ bool OoxDbfToGrid(OoxRead read, void* ctx, unsigned long long size, OoxSheet& ou
         const u32 headerLen = R16(h + 8);
         const u32 recordLen = R16(h + 10);
         if (headerLen < 33 || headerLen > size || recordLen < 2 || recordLen > 65535) return false;
-        const u32 maxRows = 2000, maxCols = (u32)MAX_COLS;
+        const u32 maxRows = (u32)MAX_ROWS, maxCols = (u32)MAX_COLS;
         std::vector<u8> header(headerLen);
         if (!read(ctx, 0, header.data(), header.size())) return false;
         struct Field { std::wstring name; char type; u16 len; u16 dec; u32 off; };

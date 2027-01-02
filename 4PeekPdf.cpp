@@ -74,8 +74,8 @@ namespace Pdf = ABI::Windows::Data::Pdf;
 namespace Wf  = ABI::Windows::Foundation;
 using ABI::Windows::Storage::Streams::IRandomAccessStream;
 
-#define PDF_SLOTS 36 /* visible + prefetch; 36 keeps RSS bounded on long docs */
-#define PDF_CACHE_MAX (112u << 20) /* 112 MiB: warm pages without excess RSS */
+#define PDF_SLOTS PEEK_PDF_SLOTS
+#define PDF_CACHE_MAX PEEK_PDF_CACHE_MAX
 #define PDF_GAP   12
 #define PDF_RATIO_BLOCK 64
 
@@ -111,6 +111,7 @@ struct PdfDoc {
     long long cachedTotalHeight;
     SRWLOCK lock;                /* guards slots, byte count, ratios and Fenwick index */
     volatile LONG busyPre;       /* read-ahead lane; `busy` is the visible lane */
+    volatile LONG flight[2];     /* page + 1 being rendered per lane, 0 = idle */
     size_t cachedBytes;
     struct { int page, width; PageImg* img; } slot[PDF_SLOTS];
     double zoom;                 /* UI thread only */
@@ -709,6 +710,7 @@ static DWORD WINAPI PageWorker(LPVOID param)
         ReleaseSRWLockExclusive(&j.d->lock);
     }
     FreePage(bmp); /* remains owned here when the document was closed or cache is full */
+    InterlockedExchange(&j.d->flight[j.pre ? 1 : 0], 0);
     InterlockedExchange(j.pre ? &j.d->busyPre : &j.d->busy, 0);
     if (stored && InterlockedCompareExchange(&j.d->dead, 0, 0) == 0)
         PostMessageW(j.notify, WM_PDF_PAGE, 0, 0);
@@ -724,19 +726,24 @@ static void QueuePage(PdfDoc* d, int page, int width, HWND notify, BOOL pre)
 {
     if (!d || InterlockedCompareExchange(&d->dead, 0, 0) != 0) return;
     volatile LONG* lane = pre ? &d->busyPre : &d->busy;
+    /* never render one page twice: the other lane may already be on it */
+    if (InterlockedCompareExchange(&d->flight[pre ? 0 : 1], 0, 0) == page + 1) return;
     if (InterlockedCompareExchange(lane, 1, 0)) return;
+    InterlockedExchange(&d->flight[pre ? 1 : 0], page + 1);
     PageJob* j = (PageJob*)HeapAlloc(GetProcessHeap(), 0, sizeof(PageJob));
     if (j) {
         *j = { d, page, width, notify, pre };
         InterlockedIncrement(&d->ref);
         if (QueueUserWorkItem(PageWorker, j, WT_EXECUTELONGFUNCTION)) return;
         HeapFree(GetProcessHeap(), 0, j);
+        InterlockedExchange(&d->flight[pre ? 1 : 0], 0);
         /* Drop the worker reference only after resetting the lane. PdfClose
            may have released the owner's reference while this job was pending. */
         InterlockedExchange(lane, 0);
         PdfRelease(d);
         return;
     }
+    InterlockedExchange(&d->flight[pre ? 1 : 0], 0);
     InterlockedExchange(lane, 0);
 }
 
@@ -824,6 +831,7 @@ void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scr
     }
 
     int want = -1, after = -1, before = -1, shown = 0;
+    int want2 = -1;          /* second visible page still to render */
     size_t shownBytes = 0;   /* cache used by what is on screen */
     BOOL wantBlank = FALSE;  /* the wanted page has nothing to show yet */
     float afterRatio = 0, beforeRatio = 0;
@@ -867,7 +875,10 @@ void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scr
                         const RECT pr = { x, drawY, x + w, drawY + h };
                         FillRect(dc, &pr, paper);
                     }
-                    if (have != renderW && want < 0) { want = (int)i; wantBlank = !bmp; }
+                    if (have != renderW) {
+                        if (want < 0) { want = (int)i; wantBlank = !bmp; }
+                        else if (want2 < 0) want2 = (int)i;
+                    }
                 } else {
                     after = have == renderW ? (int)d->pages : (int)i;
                     afterRatio = d->ratio[i];
@@ -879,35 +890,41 @@ void PdfPaint(PdfDoc* d, HDC dc, const RECT& cr, int dpi, int* scrollX, int* scr
         RestoreDC(dc, saved);
     }
     ReleaseSRWLockShared(&d->lock);
-    /* Read ahead only if it fits next to the visible pages. Otherwise it evicts
-       one of them, which is re-rendered, which evicts the read-ahead: forever.
-       Prefer the page the user is scrolling toward (tracked via scroll delta). */
+    /* The second lane works at the same time as the visible one: first on
+       another visible page, else on the neighbour the user is scrolling to.
+       Read ahead only if it fits next to the visible pages: otherwise it
+       evicts one of them, which is re-rendered, which evicts the read-ahead. */
     static int s_lastScrollY = 0;
-    const int scrollDelta = *scrollY - s_lastScrollY;
+    static bool s_goUp = false; /* a repaint without movement keeps the direction */
+    if (*scrollY != s_lastScrollY) s_goUp = *scrollY < s_lastScrollY;
     s_lastScrollY = *scrollY;
-    BOOL pre = FALSE;
-    if (want < 0 && shown < PDF_SLOTS) {
-        /* scrolling up -> warm the previous page; otherwise the next one */
-        const BOOL goUp = scrollDelta < 0;
+    int next = want2;
+    if (next < 0 && shown < PDF_SLOTS) {
         int candidate = -1;
         float candRatio = 0;
-        if (goUp && before >= 0) { candidate = before; candRatio = beforeRatio; }
+        if (s_goUp && before >= 0) { candidate = before; candRatio = beforeRatio; }
         else if (after >= 0 && after < (int)d->pages) { candidate = after; candRatio = afterRatio; }
         else if (before >= 0) { candidate = before; candRatio = beforeRatio; }
         if (candidate >= 0) {
+            /* a cached neighbour needs no render (QueuePage would redo it) */
+            BOOL cached = FALSE;
+            AcquireSRWLockShared(&d->lock);
+            for (const auto& slot : d->slot)
+                if (slot.img && slot.page == candidate && slot.width == renderW) cached = TRUE;
+            ReleaseSRWLockShared(&d->lock);
             const double px = (double)renderW * (double)renderW * (double)candRatio;
-            if (shownBytes + (size_t)(MinVal(px, 8000000.0) * 4.0) <= PDF_CACHE_MAX) {
-                want = candidate;
-                pre = TRUE;
-            }
+            const size_t est = (size_t)(MinVal(px, 8000000.0) * 4.0);
+            const size_t pending = want >= 0 ? est : 0; /* visible page still to come */
+            if (!cached && shownBytes + pending + est <= PDF_CACHE_MAX) next = candidate;
         }
     }
     /* heavy pages (scans, vector art): a blank page gets a quick 40 % render
        first; its repaint then asks for the sharp one */
     int askW = renderW;
-    if (wantBlank && !pre && renderW > 500 && InterlockedCompareExchange(&d->lastMs, 0, 0) > 150)
+    if (wantBlank && renderW > 500 && InterlockedCompareExchange(&d->lastMs, 0, 0) > 150)
         askW = renderW * 2 / 5;
-    if (want >= 0) QueuePage(d, want, askW, notify, pre);
+    if (want >= 0) QueuePage(d, want, askW, notify, FALSE);
+    if (next >= 0) QueuePage(d, next, renderW, notify, TRUE);
 }
 
 /* One tiny render, so the graphics device and the font stack that the first
